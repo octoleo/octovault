@@ -587,21 +587,49 @@ ov_vault_status() {
 }
 
 ov_vault_verify_recovery_passphrase() {
-    local record=$1 rc=0
+    local record=$1 rc=0 key status failure=''
     [[ $(ov_vault_field "$record" auth) != gpg ]] || ov_fail invalid_auth 'FIDO2 enrollment needs a passphrase-protected Tomb key.'
     ov_vault_password
     [[ -n $OV_VAULT_PASSWORD ]] || ov_fail password_required 'Enter the existing recovery passphrase before adding a FIDO2 key.'
     ov_vault_plain_key "$record"
+    key=$OV_VAULT_MATERIALIZED_KEY
+    # Tomb removes the public PGP armor when burying a key in an image and
+    # restores it when opening that vault. GPG needs the same representation;
+    # prepare it only for this check, without changing the carrier or key.
+    if [[ $(ov_vault_field "$record" auth) == image ]] &&
+        ! LC_ALL=C grep -aq '^-----BEGIN PGP MESSAGE-----[[:space:]]*$' "$key"; then
+        key="$OV_VAULT_TEMP_DIR/verify-image.key"
+        {
+            printf '%s\n\n' '-----BEGIN PGP MESSAGE-----'
+            cat -- "$OV_VAULT_MATERIALIZED_KEY"
+            printf '\n%s\n' '-----END PGP MESSAGE-----'
+        } > "$key"
+    fi
     ov_secret_fd "$OV_VAULT_PASSWORD"
     ov_vault_temporary
+    status="$OV_VAULT_TEMP_DIR/verify-gpg.status"
     install -d -m 0700 "$OV_VAULT_TEMP_DIR/verify-gpg"
     timeout --signal=TERM --kill-after=2 30 gpg --no-options --homedir "$OV_VAULT_TEMP_DIR/verify-gpg" \
         --batch --no-tty --pinentry-mode loopback --passphrase-fd "$OV_SECRET_FD" \
-        --output /dev/null --decrypt "$OV_VAULT_MATERIALIZED_KEY" >/dev/null 2>&1 || rc=$?
+        --status-fd 3 --output /dev/null --decrypt "$key" 3> "$status" >/dev/null 2>&1 || rc=$?
     ov_secret_close
     gpgconf --homedir "$OV_VAULT_TEMP_DIR/verify-gpg" --kill all >/dev/null 2>&1 || true
-    rm -f -- "$OV_VAULT_MATERIALIZED_KEY"
-    ((rc==0)) || ov_fail invalid_password 'The recovery passphrase could not unlock this Tomb key. The FIDO2 enrollment was not saved.'
+    if ((rc==124 || rc==137)); then
+        failure=verification_timeout
+    elif ((rc!=0)); then
+        failure=key_verification_failed
+        if LC_ALL=C grep -Eq '^\[GNUPG:\] (BAD_PASSPHRASE( |$)|ERROR symkey_decrypt\.maybe_error 11_BAD_PASSPHRASE$)' "$status"; then
+            failure=invalid_password
+        fi
+    elif ! LC_ALL=C grep -qx '\[GNUPG:\] DECRYPTION_OKAY' "$status"; then
+        failure=key_verification_failed
+    fi
+    rm -f -- "$OV_VAULT_MATERIALIZED_KEY" "$key" "$status"
+    case $failure in
+        invalid_password) ov_fail invalid_password 'The recovery passphrase could not unlock this Tomb key. The FIDO2 enrollment was not saved.' ;;
+        verification_timeout) ov_fail verification_timeout 'Tomb key verification timed out. The FIDO2 enrollment was not saved.' ;;
+        key_verification_failed) ov_fail key_verification_failed 'OctoVault could not verify the Tomb key format or complete GPG decryption. The FIDO2 enrollment was not saved.' ;;
+    esac
 }
 
 ov_vault_validate_fido2() {
