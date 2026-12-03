@@ -140,6 +140,15 @@ static const char *str(JsonObject *o, const char *key) {
   JsonNode *n = json_object_get_member(o, key);
   return n && JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING ? json_node_get_string(n) : "";
 }
+static char *format_backup_run_time(const char *value) {
+  GDateTime *instant=value&&*value?g_date_time_new_from_iso8601(value,NULL):NULL;
+  if(!instant)return g_strdup("Unknown time");
+  GDateTime *local=g_date_time_to_local(instant);
+  char *formatted=local?g_date_time_format(local,"%d %b %Y, %H:%M"):NULL;
+  if(local)g_date_time_unref(local);
+  g_date_time_unref(instant);
+  return formatted?formatted:g_strdup("Unknown time");
+}
 static gboolean boolean(JsonObject *o, const char *key) {
   if (!o || !json_object_has_member(o, key)) return FALSE;
   JsonNode *n = json_object_get_member(o,key);
@@ -1845,7 +1854,7 @@ static void show_record(App*app,JsonObject*record,gint collection){
       JsonObject*check=json_object_get_object_member(record,"last_check");char*state=g_strdup_printf("Last %s check: %s · %s",boolean(check,"read_data")?"full data":"repository",boolean(check,"successful")?"Passed":"Failed",str(check,"at"));append_text(inside,state,boolean(check,"successful")?"dim-label":"error");g_free(state);
     }else append_text(inside,"Repository has not yet been checked by OctoVault.","dim-label");
   }else if(collection==3&&json_object_has_member(record,"last_run")&&JSON_NODE_HOLDS_OBJECT(json_object_get_member(record,"last_run"))){
-    JsonObject*last=json_object_get_object_member(record,"last_run");char*state=g_strdup_printf("Last run: %s · %s",str(last,"status"),str(last,"finished_at"));append_text(inside,state,"dim-label");g_free(state);
+    JsonObject*last=json_object_get_object_member(record,"last_run");char*finished=format_backup_run_time(str(last,"finished_at"));char*state=g_strdup_printf("Last run: %s · %s",str(last,"status"),finished);append_text(inside,state,"dim-label");g_free(state);g_free(finished);
   }
   GtkWidget*more=gtk_menu_button_new();gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(more),"view-more-symbolic");gtk_widget_set_tooltip_text(more,"More actions");gtk_accessible_update_property(GTK_ACCESSIBLE(more),GTK_ACCESSIBLE_PROPERTY_LABEL,"More actions",-1);gtk_widget_set_valign(more,GTK_ALIGN_START);gtk_box_append(heading,more);
   GtkWidget*popover=gtk_popover_new();GtkBox*menu=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,2));margin(GTK_WIDGET(menu),6);
