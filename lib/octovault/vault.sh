@@ -552,6 +552,16 @@ ov_vault_protected_locations() (
 
 ov_vault_status() {
     local record=$1 status=closed usage='null' mountpoint
+    local pending='[]' id locations
+    id=$(ov_vault_field "$record" id)
+    if [[ -n $id ]]; then
+        pending=$(ov_migration_list "$id" | jq '[.[] | select(.stage != "complete" and .stage != "rolled_back")]')
+    fi
+    if [[ ${OV_VAULT_INVENTORY_BUSY:-false} == true ]]; then
+        jq --argjson pending "$pending" \
+            '. + {status:"unknown",status_reason:"operation_in_progress",usage:null,pending_migrations:$pending,protected_locations:null}' <<< "$record"
+        return
+    fi
     mountpoint=$(ov_vault_active_mount "$record")
     if ov_vault_is_open "$record"; then
         status=open
@@ -570,11 +580,6 @@ ov_vault_status() {
                 ;;
             *) status=unknown ;;
         esac
-    fi
-    local pending='[]' id locations
-    id=$(ov_vault_field "$record" id)
-    if [[ -n $id ]]; then
-        pending=$(ov_migration_list "$id" | jq '[.[] | select(.stage != "complete" and .stage != "rolled_back")]')
     fi
     locations=$(ov_vault_protected_locations "$record")
     jq --arg status "$status" --argjson usage "$usage" --argjson pending "$pending" --argjson locations "$locations" \

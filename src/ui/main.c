@@ -36,6 +36,7 @@ struct App {
   GtkWidget *job_box, *cancel, *refresh;
   GtkToggleButton *navigation[6];
   JsonNode *collections[4];
+  gboolean collection_pending[4], collection_failed[4], collection_refresh_again[4];
   GPtrArray *activity;
   char *page;
   char *screenshot;
@@ -99,8 +100,10 @@ struct Form {
 
 typedef struct { App *app; char *operation, *title; JsonObject *record; } Action;
 static const char *collection_names[] = { "vault", "destination", "repository", "backup" };
+static const char *collection_labels[] = { "vaults", "destinations", "repositories", "backup plans" };
 static void render_page(App *app);
 static void refresh_all(App *app);
+static void refresh_collection(App *app,gint collection);
 static void open_form(App *app, const char *operation, const char *title, JsonObject *record);
 static void start_operation(App *app, const char *op, JsonObject *params, const char *title, gint collection, gboolean acknowledge);
 static void result_window(App *app, const char *title, JsonNode *node, gboolean reveal, gboolean acknowledge);
@@ -628,6 +631,25 @@ static void finish_creation_form(Operation *operation,const char *error){
 static gboolean useful_result(const char *op) {
   return strstr(op,".get")||strstr(op,".snapshots")||strstr(op,".files")||strstr(op,".find")||strstr(op,".diff")||strstr(op,".stats")||strstr(op,".history")||strstr(op,".search")||strstr(op,".recovery")||strstr(op,".forget")||strstr(op,".check")||strstr(op,".test")||!strcmp(op,"migration.list");
 }
+static gboolean collection_refresh_begin(App *app,guint collection) {
+  if(app->collection_pending[collection]){
+    app->collection_refresh_again[collection]=TRUE;
+    return FALSE;
+  }
+  app->collection_pending[collection]=TRUE;
+  app->collection_failed[collection]=FALSE;
+  return TRUE;
+}
+static void collection_refresh_complete(App *app,guint collection,JsonNode *payload,GError **error) {
+  app->collection_pending[collection]=FALSE;
+  if(!*error&&(!payload||!JSON_NODE_HOLDS_ARRAY(payload)))
+    g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_INVALID_DATA,"The service did not return a valid saved-record list.");
+  app->collection_failed[collection]=*error!=NULL;
+  if(*error)return;
+  JsonNode *loaded=json_node_copy(payload);
+  g_clear_pointer(&app->collections[collection],json_node_free);
+  app->collections[collection]=loaded;
+}
 static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
   (void)source;Operation *o=data;App *app=o->app;GError *error=NULL;
   JsonNode *response=g_task_propagate_pointer(G_TASK(result),&error);
@@ -641,6 +663,7 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
       g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_FAILED,*message?message:"The operation could not be completed.");
     }else if(json_object_has_member(root,"data"))payload=json_object_get_member(root,"data");
   }else if(response)g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_INVALID_DATA,"The service returned an invalid operation response.");
+  if(o->collection>=0)collection_refresh_complete(app,o->collection,payload,&error);
   if(error&&!strcmp(o->op,"vault.open")){
     if(!o->setup_window&&app->shared_password&&!g_queue_find_custom(app->pending_unlocks,o->record_id,(GCompareFunc)g_strcmp0))g_queue_push_head(app->pending_unlocks,g_strdup(o->record_id));
     clear_shared_unlock(app);
@@ -669,7 +692,8 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
   else if(guided){if(!error)refresh_all(app);g_clear_error(&error);}
   else if(error){
     if(o->background){
-      if(o->collection==0){add_activity(app,error->message);if(!strcmp(app->page,"Dashboard")||!strcmp(app->page,"Vaults")){render_page(app);append_text(app->body,"The system service is unavailable or did not complete this request. Install OctoVault's system package, then use Refresh. See Activity for details.","error");}}
+      char *message=g_strdup_printf("Could not refresh %s: %s",collection_labels[o->collection],error->message);
+      add_activity(app,message);g_free(message);render_page(app);
     }else{
       char *details=operation_error_details(o,failure);char *activity=g_strdup_printf("%s\n%s",error->message,details);
       add_activity(app,activity);g_free(activity);g_free(details);
@@ -678,8 +702,7 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
     }
     g_clear_error(&error);
   }else if(o->background){
-    if(app->collections[o->collection])json_node_free(app->collections[o->collection]);
-    app->collections[o->collection]=payload?json_node_copy(payload):NULL;render_page(app);
+    render_page(app);
     if(o->collection==0)g_idle_add(drain_unlocks,app);
   }else{
     char *message;
@@ -703,13 +726,19 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
     refresh_all(app);
   }
   if(response)json_node_free(response);
+  gint collection=o->collection;
   operation_free(o);
   access_update_header(app);
+  if(collection>=0&&app->collection_refresh_again[collection]){
+    app->collection_refresh_again[collection]=FALSE;
+    refresh_collection(app,collection);
+  }
   if(app->priority_lock&&!app->active){JsonObject*params=g_steal_pointer(&app->priority_lock);start_operation(app,"vault.close",params,"Lock vault",-1,FALSE);json_object_unref(params);}
   g_idle_add(drain_unlocks,app);
 }
 static void start_operation(App *app,const char *op,JsonObject *params,const char *title,gint collection,gboolean acknowledge) {
   gboolean background=collection>=0||!strcmp(op,"access.status");
+  if(collection>=0&&!collection_refresh_begin(app,collection))return;
   if(!background&&access_record_requires_system(app,op,params)){access_require(app,"access.grant");return;}
   if(!background&&!g_str_has_prefix(op,"access.")&&!access_require(app,op))return;
   if(!background&&app->active){
@@ -725,14 +754,21 @@ static void start_operation(App *app,const char *op,JsonObject *params,const cha
   o->reveal=!strcmp(op,"repository.recovery");g_mutex_init(&o->mutex);
   if(!o->background){app->active=o;gtk_label_set_text(app->job_label,title);gtk_progress_bar_set_fraction(app->progress,0);gtk_widget_set_visible(app->job_box,TRUE);add_activity(app,title);}
   access_update_header(app);
+  if(collection>=0)render_page(app);
   GTask *task=g_task_new(NULL,NULL,operation_done,o);g_task_set_task_data(task,o,NULL);g_task_run_in_thread(task,operation_thread);g_object_unref(task);
 }
 static void cancel_job(GtkButton *button,gpointer data) {
   (void)button;App *app=data;if(app->active){g_atomic_int_set(&app->active->cancelled,1);gtk_label_set_text(app->job_label,"Cancelling safely…");}
 }
+static void refresh_collection(App *app,gint collection) {
+  char *op=g_strconcat(collection_names[collection],".list",NULL);
+  JsonObject *params=json_object_new();
+  start_operation(app,op,params,"Refresh",collection,FALSE);
+  json_object_unref(params);g_free(op);
+}
 static void refresh_all(App *app) {
   if(app->smoke)return;
-  for(gint i=0;i<4;i++){char *op=g_strconcat(collection_names[i],".list",NULL);JsonObject *p=json_object_new();start_operation(app,op,p,"Refresh",i,FALSE);json_object_unref(p);g_free(op);}
+  for(gint i=0;i<4;i++)refresh_collection(app,i);
 }
 static void refresh_clicked(GtkButton *b,gpointer data){(void)b;refresh_all(data);access_request_status(data,FALSE);}
 
@@ -1575,6 +1611,12 @@ static JsonArray *vault_protected_locations(JsonObject*record){
   JsonNode*n=record&&json_object_has_member(record,"protected_locations")?json_object_get_member(record,"protected_locations"):NULL;
   return n&&JSON_NODE_HOLDS_ARRAY(n)?json_node_get_array(n):NULL;
 }
+static gboolean vault_status_unknown(JsonObject *record){return !strcmp(str(record,"status"),"unknown");}
+static const char *vault_status_notice(JsonObject *record){
+  if(!vault_status_unknown(record))return NULL;
+  if(!strcmp(str(record,"status_reason"),"operation_in_progress"))return "Another operation is running, so this vault's current lock state and linked folders have not been checked. Its saved registration is still available. Use Refresh after the operation finishes.";
+  return "This vault's current lock state could not be checked. Its saved registration is still available. Use Refresh to check its status.";
+}
 static char *vault_browse_path(JsonObject*record){
   JsonArray*locations=vault_protected_locations(record);
   if(!strcmp(str(record,"status"),"open")&&locations&&json_array_get_length(locations)==1){
@@ -1768,13 +1810,14 @@ static void show_record(App*app,JsonObject*record,gint collection){
   if(collection==0){
     const char*status=str(record,"status");if(!*status)status=str(record,"state");
     if(!*status)status=boolean(record,"open")?"Open":"Locked";
-    char*human=humanize(status);summary=g_strdup_printf("%s · %s",human,str(record,"file"));g_free(human);
+    char*human=vault_status_unknown(record)?g_strdup("Status not checked"):humanize(status);summary=g_strdup_printf("%s · %s",human,str(record,"file"));g_free(human);
   }else if(collection==1){char*type=choice_label(str(record,"type"));summary=g_strdup_printf("%s · %s",type,*str(record,"host")?str(record,"host"):*str(record,"endpoint")?str(record,"endpoint"):str(record,"path"));g_free(type);}
   else if(collection==2)summary=g_strdup(str(record,"repository"));
   else{char*trigger=choice_label(str(record,"trigger"));summary=g_strdup_printf("%s%s%s",trigger,*str(record,"calendar")?" · ":"",str(record,"calendar"));g_free(trigger);}
   append_text(titles,summary,"dim-label");g_free(summary);
   if(*str(record,"id"))append_text(titles,!strcmp(str(record,"execution_scope"),"personal")?"Access: personal":"Access: management","dim-label");
   if(collection==0){
+    const char *notice=vault_status_notice(record);if(notice)append_text(inside,notice,"dim-label");
     if(*str(record,"last_opened_at")){char*last=g_strdup_printf("Last opened %s by %s",str(record,"last_opened_at"),str(record,"last_opened_by"));append_text(inside,last,"dim-label");g_free(last);}
     JsonArray*locations=vault_protected_locations(record);
     if(!strcmp(str(record,"status"),"open")){
@@ -1809,11 +1852,11 @@ static void show_record(App*app,JsonObject*record,gint collection){
   GtkWidget*menu_scroll=action_menu_scroll(menu);gtk_popover_set_child(GTK_POPOVER(popover),menu_scroll);gtk_menu_button_set_popover(GTK_MENU_BUTTON(more),popover);
   GtkBox*buttons=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8));gtk_box_append(inside,GTK_WIDGET(buttons));
   if(collection==0){
-    gboolean opened=!strcmp(str(record,"status"),"open");
+    gboolean opened=!strcmp(str(record,"status"),"open"),unknown=vault_status_unknown(record);
     if(opened)gtk_box_append(buttons,action_button(app,vault_browse_label(record),"ui.browse-vault",record,!strcmp(vault_browse_label(record),"Browse files")?"suggested-action":NULL));
-    else gtk_box_append(buttons,action_button(app,"Unlock","vault.open",record,"suggested-action"));
-    GtkWidget*lock=action_button(app,"Lock","vault.close",record,NULL);gtk_widget_set_sensitive(lock,opened);gtk_box_append(buttons,lock);
-    GtkWidget*protect=action_button(app,"Protect a folder or file…","migration.add",record,opened&&vault_protected_locations(record)&&!json_array_get_length(vault_protected_locations(record))?"suggested-action":NULL);gtk_widget_set_sensitive(protect,opened);if(!opened)gtk_widget_set_tooltip_text(protect,"Unlock this vault before protecting a folder or file.");gtk_box_append(buttons,protect);
+    else{GtkWidget*unlock=action_button(app,"Unlock","vault.open",record,"suggested-action");gtk_widget_set_sensitive(unlock,!unknown);if(unknown)gtk_widget_set_tooltip_text(unlock,"Refresh this vault's status after the current operation finishes.");gtk_box_append(buttons,unlock);}
+    GtkWidget*lock=action_button(app,"Lock","vault.close",record,NULL);gtk_widget_set_sensitive(lock,opened||unknown);gtk_box_append(buttons,lock);
+    GtkWidget*protect=action_button(app,"Protect a folder or file…","migration.add",record,opened&&vault_protected_locations(record)&&!json_array_get_length(vault_protected_locations(record))?"suggested-action":NULL);gtk_widget_set_sensitive(protect,opened);if(!opened)gtk_widget_set_tooltip_text(protect,unknown?"Refresh this vault's status before protecting a folder or file.":"Unlock this vault before protecting a folder or file.");gtk_box_append(buttons,protect);
     add_menu_action(menu,app,"Details","vault.get",record);add_menu_action(menu,app,"Automation & scripts…","vault.update",record);
     if(!openpgp_auth(str(record,"auth")))add_menu_action(menu,app,has_fido(record)?"Replace FIDO2 security key…":"Add FIDO2 security key…","ui.fido-enroll",record);
     add_menu_action(menu,app,"Change passphrase…","vault.passwd",record);add_menu_action(menu,app,"Replace key…","vault.setkey",record);add_menu_action(menu,app,"Export key…","vault.key-export",record);add_menu_action(menu,app,"Increase capacity…","vault.resize",record);
@@ -1830,9 +1873,29 @@ static void show_record(App*app,JsonObject*record,gint collection){
     add_menu_action(menu,app,"Backup history","backup.history",record);add_menu_action(menu,app,"Remove plan…","backup.remove",record);
   }
 }
-static guint collection_count(App*app,guint i){JsonNode*n=app->collections[i];return n&&JSON_NODE_HOLDS_ARRAY(n)?json_array_get_length(json_node_get_array(n)):0;}
+static gint collection_count(App*app,guint i){JsonNode*n=app->collections[i];return n&&JSON_NODE_HOLDS_ARRAY(n)?(gint)json_array_get_length(json_node_get_array(n)):-1;}
+static char *collection_summary(App *app,guint collection) {
+  gint count=collection_count(app,collection);
+  if(count<0)return g_strdup_printf("%s: %s",collection_labels[collection],
+    app->collection_pending[collection]?"loading…":app->collection_failed[collection]?"unavailable":"not loaded");
+  return g_strdup_printf("%d %s%s",count,collection_labels[collection],
+    app->collection_pending[collection]?" (refreshing)":app->collection_failed[collection]?" (last known)":"");
+}
+static const char *collection_notice(App *app,guint collection) {
+  gboolean loaded=collection_count(app,collection)>=0;
+  if(app->collection_pending[collection])return loaded?"Refreshing… Showing the last loaded records.":"Loading saved records…";
+  if(app->collection_failed[collection])return loaded?
+    "Refresh failed. Showing the last loaded records; their current status could not be checked. Use Refresh to try again. See Activity for details.":
+    "Could not load this list. Its contents are unknown. Use Refresh to try again. See Activity for details.";
+  return loaded?NULL:"This list has not been loaded. Use Refresh to try again.";
+}
 static void collection_cards(App*app,gint i,const char*empty){
-  JsonNode*n=app->collections[i];if(!collection_count(app,i)){append_text(app->body,empty,"dim-label");return;}
+  const char *notice=collection_notice(app,i);
+  if(notice)append_text(app->body,notice,app->collection_failed[i]?"error":"dim-label");
+  gint count=collection_count(app,i);
+  if(count<0)return;
+  if(!count){if(!notice)append_text(app->body,empty,"dim-label");return;}
+  JsonNode*n=app->collections[i];
   JsonArray*a=json_node_get_array(n);for(guint j=0;j<json_array_get_length(a);j++){JsonNode*item=json_array_get_element(a,j);if(JSON_NODE_HOLDS_OBJECT(item))show_record(app,json_node_get_object(item),i);}
 }
 static void theme_changed(GtkDropDown*drop,GParamSpec*pspec,gpointer data){(void)pspec;App*app=data;guint i=gtk_drop_down_get_selected(drop);app->preferred_theme=i;adw_style_manager_set_color_scheme(adw_style_manager_get_default(),i==1?ADW_COLOR_SCHEME_FORCE_LIGHT:i==2?ADW_COLOR_SCHEME_FORCE_DARK:ADW_COLOR_SCHEME_DEFAULT);save_preferences(app);}
@@ -1871,7 +1934,9 @@ static void render_page(App*app){
   GtkBox*toolbar=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8));gtk_box_append(app->body,GTK_WIDGET(toolbar));
   if(!strcmp(app->page,"Dashboard")){
     append_text(app->body,"Your protected data, at a glance","title-1");
-    char*summary=g_strdup_printf("%u vaults · %u backup plans · %u repositories · %u destinations",collection_count(app,0),collection_count(app,3),collection_count(app,2),collection_count(app,1));append_text(app->body,summary,"title-3");g_free(summary);
+    char *vaults=collection_summary(app,0),*plans=collection_summary(app,3),*repositories=collection_summary(app,2),*destinations=collection_summary(app,1);
+    char*summary=g_strdup_printf("%s · %s · %s · %s",vaults,plans,repositories,destinations);append_text(app->body,summary,"title-3");g_free(summary);
+    g_free(vaults);g_free(plans);g_free(repositories);g_free(destinations);
     gtk_box_append(toolbar,action_button(app,"Create vault…","vault.create",NULL,"suggested-action"));gtk_box_append(toolbar,action_button(app,"Create backup…","ui.backup-setup",NULL,NULL));
     append_text(app->body,"Vaults","title-2");collection_cards(app,0,"Create or import a vault to protect folders and files.");
     append_text(app->body,"Backup plans","title-2");collection_cards(app,3,"Choose Create backup to connect storage, save recovery information, and select your files.");
@@ -1994,6 +2059,7 @@ static gboolean drain_unlocks(gpointer data){
   if(app->active||app->automatic_prompt||app->access_status_pending||!app->collections[0])return G_SOURCE_REMOVE;
   if(g_queue_is_empty(app->pending_unlocks)){clear_shared_unlock(app);return G_SOURCE_REMOVE;}
   JsonObject *record=registered_vault(app,g_queue_peek_head(app->pending_unlocks));
+  if(record&&vault_status_unknown(record))return G_SOURCE_REMOVE;
   gboolean needs_system=record&&access_record_requires_system(app,"vault.open",record);
   if(!access_can(app,"vault.open")||needs_system){
     clear_shared_unlock(app);
@@ -2016,6 +2082,17 @@ static void smoke_unlinked_vault_card(App*app){
   JsonObject*usage=json_object_new();json_object_set_int_member(usage,"total",9700000000LL);json_object_set_int_member(usage,"available",9200000000LL);json_object_set_object_member(record,"usage",usage);
   JsonArray*vaults=json_array_new();json_array_add_object_element(vaults,record);if(app->collections[0])json_node_free(app->collections[0]);app->collections[0]=json_node_new(JSON_NODE_ARRAY);json_node_take_array(app->collections[0],vaults);gtk_toggle_button_set_active(app->navigation[1],TRUE);
   GString*text=g_string_new(NULL);smoke_label_text(GTK_WIDGET(app->body),text);const char*protection=strstr(text->str,"No folders or files are linked to this vault."),*capacity=strstr(text->str,"Space available for files:");g_assert_nonnull(protection);g_assert_nonnull(capacity);g_assert_true(protection<capacity);g_assert_null(strstr(text->str," available of "));g_assert_nonnull(strstr(text->str,"This number does not show whether a folder is protected."));g_string_free(text,TRUE);
+}
+static void smoke_unknown_vault_card(App *app){
+  GtkBox *saved_body=app->body;app->body=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,0));g_object_ref_sink(app->body);
+  JsonObject *record=json_object_new();json_object_set_string_member(record,"id","busy-vault");json_object_set_string_member(record,"name","Documents");json_object_set_string_member(record,"status","unknown");json_object_set_string_member(record,"status_reason","operation_in_progress");json_object_set_null_member(record,"usage");json_object_set_null_member(record,"protected_locations");
+  show_record(app,record,0);
+  GString *text=g_string_new(NULL);smoke_label_text(GTK_WIDGET(app->body),text);
+  g_assert_nonnull(strstr(text->str,"Status not checked"));g_assert_nonnull(strstr(text->str,"Another operation is running"));g_assert_null(strstr(text->str,"No folders or files are linked"));g_assert_null(strstr(text->str,"Space available for files"));g_string_free(text,TRUE);
+  GtkWidget *card=gtk_widget_get_first_child(GTK_WIDGET(app->body));GtkWidget *inside=gtk_widget_get_first_child(card);GtkWidget *buttons=gtk_widget_get_last_child(inside);
+  GtkWidget *unlock=gtk_widget_get_first_child(buttons),*lock=gtk_widget_get_next_sibling(unlock),*protect=gtk_widget_get_next_sibling(lock);
+  g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(unlock)),==,"Unlock");g_assert_false(gtk_widget_get_sensitive(unlock));g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(lock)),==,"Lock");g_assert_true(gtk_widget_get_sensitive(lock));g_assert_false(gtk_widget_get_sensitive(protect));
+  json_object_unref(record);g_object_unref(app->body);app->body=saved_body;
 }
 static void smoke_action_menu(App*app){
   GtkBox*menu=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,2));margin(GTK_WIDGET(menu),6);
@@ -2164,7 +2241,7 @@ static int command_line(GApplication*application,GApplicationCommandLine*command
     for(guint i=0;i<6;i++)gtk_toggle_button_set_active(app->navigation[i],TRUE);
     const char *ops[]={"vault.create","vault.import","vault.update","vault.open","vault.close","vault.resize","vault.passwd","vault.setkey","vault.key-export","vault.search","migration.add","destination.save","repository.create","repository.import","repository.check","repository.files","repository.find","repository.diff","repository.restore","repository.forget","repository.password","repository.copy","backup.save"};
     for(guint i=0;i<G_N_ELEMENTS(ops);i++){open_form(app,ops[i],ops[i],NULL);GListModel*windows=gtk_window_get_toplevels();guint count=g_list_model_get_n_items(windows);if(count>1){GtkWindow*w=g_list_model_get_item(windows,count-1);if(w!=app->window){if(!strcmp(ops[i],"vault.create"))smoke_vault_creation(g_object_get_data(G_OBJECT(w),"form"));gtk_window_destroy(w);}g_object_unref(w);}}
-    smoke_shared_and_fido_forms(app);smoke_compact_forms(app);smoke_advanced_defaults(app);smoke_protection_form(app);smoke_recovery_form(app);smoke_action_menu(app);backup_setup_smoke(app);smoke_access_lifecycle(app);
+    smoke_shared_and_fido_forms(app);smoke_compact_forms(app);smoke_advanced_defaults(app);smoke_protection_form(app);smoke_recovery_form(app);smoke_action_menu(app);backup_setup_smoke(app);smoke_access_lifecycle(app);smoke_unknown_vault_card(app);
     gtk_toggle_button_set_active(app->navigation[0],TRUE);
     if(app->screenshot_vault)smoke_unlinked_vault_card(app);
     if(app->screenshot_unlock||app->screenshot_lock){

@@ -3,7 +3,7 @@
 # Exercise native client/daemon framing, identity handling, jobs and cancellation.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-for command in pkg-config cc dbus-run-session jq gdbus; do
+for command in pkg-config cc dbus-run-session jq gdbus timeout; do
     command -v "$command" >/dev/null || { printf 'Required test dependency missing: %s\n' "$command" >&2; exit 1; }
 done
 work=$(mktemp -d)
@@ -11,9 +11,43 @@ trap 'rm -rf "$work"' EXIT
 cat > "$work/backend" <<'BACKEND'
 #!/usr/bin/env bash
 set -euo pipefail
+work=$(dirname -- "$0")
 request=$(cat)
 case $(jq -r .op <<<"$request") in
-    backup.run) printf '{"stage":"backup","message":"Backing up","percent":10}\n' >&2; sleep 20 ;;
+    backup.run)
+        printf '{"stage":"backup","message":"Backing up","percent":10}\n' >&2
+        if jq -e '.params.hold == true' <<<"$request" >/dev/null; then
+            : > "$work/backup-started"
+            until [[ -e $work/release-backup ]]; do sleep .05; done
+        else sleep 20; fi
+        ;;
+    vault.list|destination.list|repository.list|backup.list)
+        if jq -e '.params.hold == true' <<<"$request" >/dev/null; then
+            if [[ -e $work/hold-reader-shutdown ]]; then
+                trap ': > "$work/reader-termination-started"; until [[ -e $work/release-reader-shutdown ]]; do sleep .01; done; : > "$work/reader-exited"; exit 143' TERM
+                : > "$work/reader-started"
+            fi
+            printf '%s\n' "$(jq -r .op <<<"$request")" >> "$work/inventory-started"
+            until [[ -e $work/release-inventory ]]; do sleep .05; done
+        fi
+        ;;
+    vault.close)
+        if [[ -e $work/hold-reader-shutdown ]]; then
+            : > "$work/close-started"
+            [[ -e $work/reader-exited ]] || : > "$work/close-before-reader-exit"
+            until [[ -e $work/release-close ]]; do sleep .01; done
+        fi
+        ;;
+    backup.save)
+        if [[ -e $work/backup-started && ! -e $work/release-backup ]]; then : > "$work/write-during-backup"; fi
+        if ! mkdir "$work/mutating" 2>/dev/null; then : > "$work/overlapping-writes"; exit 1; fi
+        printf 'write\n' >> "$work/writes-started"
+        sleep .05
+        rmdir "$work/mutating"
+        ;;
+    repository.recovery|diagnostic.list)
+        if [[ -e $work/backup-started && ! -e $work/release-backup ]]; then : > "$work/ordinary-read-during-backup"; fi
+        ;;
     vault.search) printf 'non JSON private diagnostic\n' >&2; printf 'not JSON'; exit 1 ;;
 esac
 jq -cn --argjson request "$request" --arg uid "$1" '{ok:true,data:{uid:$uid,request:$request}}'
@@ -88,6 +122,93 @@ id=$(sed -n "s/^('\([^']*\)',)$/\1/p" <<<"$reply")
 timeout 10 "$work/cli" --json vault close --id x | jq -e '.ok and .data.request.op == "vault.close"' >/dev/null
 [[ $(cat "$work/priority-called") == "$(id -u)" ]]
 "$work/cli" --json job get "$id" | jq -e '.state == "cancelled"' >/dev/null
+# A long backup and a full operation queue must not hide saved inventory.
+# Hold all four inventory workers to exercise their independent capacity bound.
+stage='reading inventory while the ordinary operation queue is full'
+submit() {
+    local reply
+    reply=$(gdbus call --session --dest io.vdm.OctoVault1 --object-path /io/vdm/OctoVault1 \
+        --method io.vdm.OctoVault1.Submit "$1") || return
+    sed -n "s/^('\([^']*\)',)$/\1/p" <<<"$reply"
+}
+backup=$(submit '{"op":"backup.run","params":{"hold":true}}')
+[[ -n $backup ]]
+for _ in {1..40}; do [[ ! -e $work/backup-started ]] || break; sleep .05; done
+[[ -e $work/backup-started ]]
+ordinary=()
+for operation in repository.recovery diagnostic.list {1..13}; do
+    [[ $operation == repository.recovery || $operation == diagnostic.list ]] || operation=backup.save
+    id=$(submit "$(jq -cn --arg op "$operation" '{op:$op,params:{}}')")
+    [[ -n $id ]]; ordinary+=("$id")
+done
+if submit '{"op":"backup.save","params":{}}' >"$work/queue-full" 2>"$work/queue-error"; then exit 1; fi
+grep -q 'io.vdm.OctoVault1.Busy' "$work/queue-error"
+inventory=()
+for operation in vault.list destination.list repository.list backup.list; do
+    id=$(submit "$(jq -cn --arg op "$operation" '{op:$op,params:{hold:true}}')")
+    [[ -n $id ]]; inventory+=("$id")
+done
+for _ in {1..40}; do
+    [[ ! -f $work/inventory-started || $(wc -l <"$work/inventory-started") != 4 ]] || break
+    sleep .05
+done
+[[ -f $work/inventory-started && $(wc -l <"$work/inventory-started") == 4 ]]
+if submit '{"op":"vault.list","params":{}}' >"$work/read-full" 2>"$work/read-error"; then exit 1; fi
+grep -q 'io.vdm.OctoVault1.Busy' "$work/read-error"
+"$work/cli" --json job get "$backup" | jq -e '.state == "running"' >/dev/null
+for id in "${ordinary[@]}"; do "$work/cli" --json job get "$id" | jq -e '.state == "queued"' >/dev/null; done
+: > "$work/release-inventory"
+for id in "${inventory[@]}"; do
+    for _ in {1..40}; do
+        result=$("$work/cli" --json job get "$id")
+        [[ $(jq -r .state <<<"$result") == succeeded ]] && break
+        sleep .05
+    done
+    jq -e '.state == "succeeded" and .result.ok' <<<"$result" >/dev/null
+done
+for collection in vault destination repository backup; do
+    timeout 5 "$work/cli" --json "$collection" list | jq -e .ok >/dev/null
+done
+"$work/cli" --json job get "$backup" | jq -e '.state == "running"' >/dev/null
+[[ ! -e $work/write-during-backup && ! -e $work/ordinary-read-during-backup && ! -e $work/writes-started ]]
+stage='preserving mutation serialization after concurrent inventory reads'
+: > "$work/release-backup"
+for id in "$backup" "${ordinary[@]}"; do
+    for _ in {1..80}; do
+        result=$("$work/cli" --json job get "$id")
+        [[ $(jq -r .state <<<"$result") == succeeded ]] && break
+        sleep .05
+    done
+    jq -e '.state == "succeeded" and .result.ok' <<<"$result" >/dev/null
+done
+[[ ! -e $work/overlapping-writes && $(wc -l <"$work/writes-started") == 13 ]]
+# A reader can hold files inside a live mount. Cancel and drain it before
+# unmounting, and exclude new inventory until the priority close finishes.
+stage='draining inventory before priority vault locking'
+rm -- "$work/release-inventory"
+: > "$work/hold-reader-shutdown"
+reader=$(submit '{"op":"vault.list","params":{"hold":true}}')
+for _ in {1..40}; do [[ ! -e $work/reader-started ]] || break; sleep .05; done
+[[ -e $work/reader-started ]]
+close=$(submit '{"op":"vault.close","params":{"id":"x"}}')
+for _ in {1..40}; do [[ ! -e $work/reader-termination-started ]] || break; sleep .05; done
+[[ -e $work/reader-termination-started && ! -e $work/close-started ]]
+if submit '{"op":"destination.list","params":{}}' >"$work/close-gate" 2>"$work/close-gate-error"; then exit 1; fi
+grep -q 'io.vdm.OctoVault1.Busy' "$work/close-gate-error"
+: > "$work/release-reader-shutdown"
+for _ in {1..40}; do [[ ! -e $work/close-started ]] || break; sleep .05; done
+[[ -e $work/close-started && ! -e $work/close-before-reader-exit ]]
+"$work/cli" --json job get "$reader" | jq -e '.state == "cancelled"' >/dev/null
+if submit '{"op":"vault.list","params":{}}' >"$work/close-gate" 2>"$work/close-gate-error"; then exit 1; fi
+grep -q 'io.vdm.OctoVault1.Busy' "$work/close-gate-error"
+: > "$work/release-close"
+for _ in {1..40}; do
+    result=$("$work/cli" --json job get "$close")
+    [[ $(jq -r .state <<<"$result") == succeeded ]] && break
+    sleep .05
+done
+jq -e '.state == "succeeded" and .result.ok' <<<"$result" >/dev/null
+: > "$work/release-inventory"
 # Complete results do not consume the active-job allowance; repeated dashboard refresh works.
 stage='repeated dashboard refresh after completed jobs'
 for _ in {1..20}; do "$work/cli" --json vault list | jq -e .ok >/dev/null; done

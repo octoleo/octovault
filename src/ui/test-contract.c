@@ -451,9 +451,92 @@ static void test_login_unlock_authorization_contract(void)
     g_assert_null(access_startup_scope(&app));g_queue_push_tail(app.pending_unlocks,g_strdup("vault"));g_assert_cmpstr(access_startup_scope(&app),==,"system");app.access_startup_attempted=TRUE;g_assert_null(access_startup_scope(&app));g_queue_free_full(app.pending_unlocks,g_free);json_object_unref(app.access_state);
 }
 
+static void test_inventory_failure_preserves_records(void)
+{
+    App app={0};GError *error=NULL;
+    for(guint i=0;i<G_N_ELEMENTS(app.collections);i++)g_assert_cmpint(collection_count(&app,i),==,-1);
+    g_assert_true(collection_refresh_begin(&app,0));
+    char *summary=collection_summary(&app,0);
+    g_assert_cmpstr(summary,==,"vaults: loading…");g_free(summary);
+    g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_BUSY,"The job limit was reached.");
+    collection_refresh_complete(&app,0,NULL,&error);
+    g_assert_cmpint(collection_count(&app,0),==,-1);
+    g_assert_nonnull(strstr(collection_notice(&app,0),"contents are unknown"));
+    summary=collection_summary(&app,0);
+    g_assert_cmpstr(summary,==,"vaults: unavailable");g_free(summary);g_clear_error(&error);
+
+    g_assert_true(collection_refresh_begin(&app,0));
+    JsonNode *payload=parse_json("[{\"id\":\"saved-vault\",\"name\":\"Documents\"}]",&error);
+    g_assert_no_error(error);collection_refresh_complete(&app,0,payload,&error);json_node_free(payload);
+    g_assert_no_error(error);g_assert_cmpint(collection_count(&app,0),==,1);
+    g_assert_null(collection_notice(&app,0));
+    JsonNode *saved=app.collections[0];
+    g_assert_true(collection_refresh_begin(&app,0));
+    g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_TIMED_OUT,"The request timed out.");
+    collection_refresh_complete(&app,0,NULL,&error);
+    g_assert_true(app.collections[0]==saved);g_assert_cmpint(collection_count(&app,0),==,1);
+    summary=collection_summary(&app,0);
+    g_assert_cmpstr(summary,==,"1 vaults (last known)");g_free(summary);
+    g_assert_nonnull(strstr(collection_notice(&app,0),"last loaded records"));g_clear_error(&error);
+
+    /* A successful reply with a missing or malformed list cannot erase inventory. */
+    g_assert_true(collection_refresh_begin(&app,0));
+    payload=parse_json("{}",&error);g_assert_no_error(error);
+    collection_refresh_complete(&app,0,payload,&error);json_node_free(payload);
+    g_assert_error(error,G_IO_ERROR,G_IO_ERROR_INVALID_DATA);
+    g_assert_true(app.collections[0]==saved);g_clear_error(&error);
+
+    /* Only a successful, explicit empty list can report a confirmed zero. */
+    g_assert_true(collection_refresh_begin(&app,0));
+    payload=parse_json("[]",&error);g_assert_no_error(error);
+    collection_refresh_complete(&app,0,payload,&error);json_node_free(payload);
+    g_assert_no_error(error);g_assert_cmpint(collection_count(&app,0),==,0);
+    g_assert_null(collection_notice(&app,0));
+    summary=collection_summary(&app,0);g_assert_cmpstr(summary,==,"0 vaults");g_free(summary);
+    json_node_free(app.collections[0]);
+}
+
+static void test_inventory_refresh_coalescing(void)
+{
+    App app={0};GError *error=NULL;
+    g_assert_true(collection_refresh_begin(&app,2));
+    for(guint i=0;i<20;i++)g_assert_false(collection_refresh_begin(&app,2));
+    g_assert_true(app.collection_pending[2]);g_assert_true(app.collection_refresh_again[2]);
+    g_assert_false(app.collection_pending[0]);g_assert_false(app.collection_refresh_again[0]);
+    g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_BUSY,"The job limit was reached.");
+    collection_refresh_complete(&app,2,NULL,&error);
+    g_assert_false(app.collection_pending[2]);g_assert_true(app.collection_failed[2]);
+    char *summary=collection_summary(&app,2);
+    g_assert_cmpstr(summary,==,"repositories: unavailable");g_free(summary);g_clear_error(&error);
+    /* The completion callback consumes one follow-up, regardless of duplicate requests. */
+    app.collection_refresh_again[2]=FALSE;
+    g_assert_true(collection_refresh_begin(&app,2));
+    g_assert_false(app.collection_failed[2]);g_assert_false(app.collection_refresh_again[2]);
+    collection_refresh_complete(&app,2,NULL,&error);
+    g_assert_error(error,G_IO_ERROR,G_IO_ERROR_INVALID_DATA);
+    g_assert_false(app.collection_pending[2]);g_clear_error(&error);
+}
+
+static void test_unknown_vault_status_keeps_registration(void)
+{
+    App app={0};app.smoke=TRUE;app.pending_unlocks=g_queue_new();GError *error=NULL;
+    JsonNode *payload=parse_json("[{\"id\":\"saved-vault\",\"name\":\"Documents\",\"status\":\"unknown\",\"status_reason\":\"operation_in_progress\",\"usage\":null,\"protected_locations\":null}]",&error);
+    g_assert_no_error(error);collection_refresh_complete(&app,0,payload,&error);json_node_free(payload);g_assert_no_error(error);
+    g_assert_cmpint(collection_count(&app,0),==,1);g_assert_null(collection_notice(&app,0));
+    JsonObject *record=registered_vault(&app,"saved-vault");g_assert_nonnull(record);g_assert_true(vault_status_unknown(record));g_assert_null(vault_protected_locations(record));
+    g_assert_nonnull(strstr(vault_status_notice(record),"Another operation is running"));
+    g_queue_push_tail(app.pending_unlocks,g_strdup("saved-vault"));
+    g_assert_cmpint(drain_unlocks(&app),==,G_SOURCE_REMOVE);g_assert_cmpuint(g_queue_get_length(app.pending_unlocks),==,1);g_assert_false(app.automatic_prompt);
+    json_object_set_string_member(record,"status","closed");g_assert_false(vault_status_unknown(record));g_assert_null(vault_status_notice(record));
+    g_queue_free_full(app.pending_unlocks,g_free);json_node_free(app.collections[0]);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/ui/inventory-failure-preserves-records",test_inventory_failure_preserves_records);
+    g_test_add_func("/ui/inventory-refresh-coalescing",test_inventory_refresh_coalescing);
+    g_test_add_func("/ui/unknown-vault-keeps-registration",test_unknown_vault_status_keeps_registration);
     g_test_add_func("/ui/fido-shared-key-contract",test_fido_and_shared_key_contract);
     g_test_add_func("/ui/login-unlock-authorization",test_login_unlock_authorization_contract);
     g_test_add_func("/ui/protected-location-browsing",test_protected_location_browsing);

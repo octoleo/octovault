@@ -23,6 +23,7 @@ static guint card_timeout_id;
 static gchar *card_identity;
 static gchar *session_client;
 static guint pending_jobs;
+static gboolean idle_pending;
 static gchar *login_session_path;
 static gboolean session_known, desktop_active, logind_locked = TRUE, screensaver_locked;
 static gboolean login_offered, was_locked, resume_pending;
@@ -95,6 +96,7 @@ static void end_session_response(void) {
 static void event_job_free(EventJob *job) {
     if (job->release_inhibitor && job->inhibitor_generation == inhibitor_generation) release_inhibitor();
     if (job->end_session) end_session_response();
+    if (g_str_equal(job->event, "idle")) idle_pending = FALSE;
     g_free(job->id); g_free(job->event); g_free(job);
     if (pending_jobs > 0) pending_jobs--;
     if (exiting && pending_jobs == 0) g_main_loop_quit(loop);
@@ -108,6 +110,7 @@ static void poll_finished(GObject *source, GAsyncResult *async, gpointer data) {
     GError *error = NULL;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), async, &error);
     gboolean finished = FALSE;
+    gboolean idle = g_str_equal(job->event, "idle");
     if (reply) {
         const gchar *document;
         JsonParser *parser = json_parser_new();
@@ -146,12 +149,19 @@ static void poll_finished(GObject *source, GAsyncResult *async, gpointer data) {
         g_object_unref(parser); g_variant_unref(reply);
     } else {
         g_warning("Could not obtain OctoVault event status: %s", error->message);
-        g_error_free(error); finished = TRUE;
+        /* A status timeout does not cancel the job whose ID we already have. */
+        finished = !(idle && (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
+            g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY) ||
+            g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMEOUT) ||
+            g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMED_OUT)));
+        g_error_free(error);
     }
-    if (finished || g_get_monotonic_time() >= job->deadline) {
+    /* An idle timeout must not forget a queued backend job and allow another
+     * timer tick to submit a duplicate. Logout still has its bounded wait. */
+    if (finished || ((!idle || exiting) && g_get_monotonic_time() >= job->deadline)) {
         if (!finished) g_warning("OctoVault desktop event %s is still running; the system guard determines sleep eligibility.", job->event);
         event_job_free(job);
-    } else g_timeout_add(150, poll_job, job);
+    } else g_timeout_add(idle ? 1000 : 150, poll_job, job);
 }
 
 static gboolean poll_job(gpointer data) {
@@ -178,6 +188,10 @@ static void event_submitted(GObject *source, GAsyncResult *async, gpointer data)
 
 static void submit_event(const gchar *event, const gchar *uuid, guint64 idle,
                          gboolean release_after, gboolean end_session) {
+    if (g_str_equal(event, "idle")) {
+        if (idle_pending) return;
+        idle_pending = TRUE;
+    }
     JsonBuilder *builder = json_builder_new();
     JsonGenerator *generator = json_generator_new();
     JsonNode *root;

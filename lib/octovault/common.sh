@@ -129,15 +129,29 @@ ov_save() {
 }
 ov_list() {
     ov_collection "$1"
-    local files=() file
+    local files=() records=() file record descriptor
     if [[ -d $OV_ROOT/$1 ]]; then
         while IFS= read -r -d '' file; do
             [[ ! -L $file ]] || ov_fail unsafe_state 'Unsafe record file.'
             files+=("$file")
         done < <(find "$OV_ROOT/$1" -maxdepth 1 -type f -name '*.json' -print0)
     fi
-    if ((${#files[@]})); then jq -sce 'map(select(type == "object" and .schema_version == 1)) | sort_by(.name // .id)' "${files[@]}";
-    else printf '[]\n'; fi
+    for file in "${files[@]}"; do
+        # Writers publish records by atomic rename. Keep an open descriptor so
+        # a concurrent replacement cannot expose a partial record; a record
+        # removed before opening simply no longer belongs in this inventory.
+        if ! { exec {descriptor}<"$file"; } 2>/dev/null; then
+            [[ ! -e $file && ! -L $file ]] && continue
+            ov_fail storage_error 'Cannot read a saved record.'
+        fi
+        if ! record=$(jq -c 'select(type == "object" and .schema_version == 1)' <&"$descriptor"); then
+            exec {descriptor}<&-
+            ov_fail invalid_state 'A saved record is damaged.'
+        fi
+        exec {descriptor}<&-
+        [[ -z $record ]] || records+=("$record")
+    done
+    printf '%s\n' "${records[@]}" | jq -sc 'sort_by(.name // .id)'
 }
 ov_session_init() {
     local session=$1 value
@@ -267,7 +281,27 @@ ov_init() {
     [[ ! -L /var/lib/octovault && ! -L /var/lib/octovault/users && ! -L $OV_ROOT ]] || ov_fail unsafe_state 'Unsafe application state path.'
     install -d -m 0700 /var/lib/octovault /var/lib/octovault/users "$OV_ROOT"
     install -d -m 0700 /run/octovault
-    exec {OV_LOCK_FD}>"$OV_ROOT/operation.lock"
-    flock -w 300 "$OV_LOCK_FD" || ov_fail busy 'Another operation is still running. Try again when it completes.'
     export OV_UID OV_USER OV_HOME OV_ROOT
+}
+# shellcheck disable=SC2034 # Busy state is consumed by the sourced vault adapter.
+ov_operation_lock() {
+    # Saved records are published atomically. Vault live-status probes also
+    # read inside mounted filesystems, so protect them from concurrent unmounts
+    # without waiting behind a backup to show the saved registrations.
+    OV_VAULT_INVENTORY_BUSY=false
+    case "$1" in destination.list|repository.list|backup.list) return ;; esac
+    exec {OV_LOCK_FD}>"$OV_ROOT/operation.lock"
+    if [[ $1 == vault.list ]]; then
+        local status=0
+        flock -sn "$OV_LOCK_FD" || status=$?
+        if ((status)); then
+            exec {OV_LOCK_FD}>&-
+            unset OV_LOCK_FD
+            ((status == 1)) || ov_fail storage_error 'Cannot check the saved vault status safely.'
+            OV_VAULT_INVENTORY_BUSY=true
+        fi
+        return
+    fi
+    # Every other operation retains the exclusive per-user lock.
+    flock -w 300 "$OV_LOCK_FD" || ov_fail busy 'Another operation is still running. Try again when it completes.'
 }
