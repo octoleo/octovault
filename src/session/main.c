@@ -26,7 +26,7 @@ static guint pending_jobs;
 static gboolean idle_pending;
 static gchar *login_session_path;
 static gboolean session_known, desktop_active, logind_locked = TRUE, screensaver_locked;
-static gboolean login_offered, was_locked, resume_pending;
+static gboolean login_offered, login_retry, was_locked, resume_pending;
 static guint64 desktop_generation;
 static GHashTable *pending_unlock_ids;
 
@@ -111,6 +111,7 @@ static void poll_finished(GObject *source, GAsyncResult *async, gpointer data) {
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), async, &error);
     gboolean finished = FALSE;
     gboolean idle = g_str_equal(job->event, "idle");
+    gboolean keep_tracking = idle || g_str_equal(job->event, "login");
     if (reply) {
         const gchar *document;
         JsonParser *parser = json_parser_new();
@@ -150,18 +151,19 @@ static void poll_finished(GObject *source, GAsyncResult *async, gpointer data) {
     } else {
         g_warning("Could not obtain OctoVault event status: %s", error->message);
         /* A status timeout does not cancel the job whose ID we already have. */
-        finished = !(idle && (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
+        finished = !(keep_tracking && (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
             g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY) ||
             g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMEOUT) ||
             g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMED_OUT)));
         g_error_free(error);
     }
-    /* An idle timeout must not forget a queued backend job and allow another
-     * timer tick to submit a duplicate. Logout still has its bounded wait. */
-    if (finished || ((!idle || exiting) && g_get_monotonic_time() >= job->deadline)) {
+    /* Keep known idle/login jobs through slow backups: forgetting them can
+     * duplicate idle work or lose the only login unlock offer. Logout still
+     * has its bounded wait. */
+    if (finished || ((!keep_tracking || exiting) && g_get_monotonic_time() >= job->deadline)) {
         if (!finished) g_warning("OctoVault desktop event %s is still running; the system guard determines sleep eligibility.", job->event);
         event_job_free(job);
-    } else g_timeout_add(idle ? 1000 : 150, poll_job, job);
+    } else g_timeout_add(keep_tracking ? 1000 : 150, poll_job, job);
 }
 
 static gboolean poll_job(gpointer data) {
@@ -178,6 +180,10 @@ static void event_submitted(GObject *source, GAsyncResult *async, gpointer data)
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), async, &error);
     if (!reply) {
         g_warning("OctoVault event %s was not accepted: %s", job->event, error->message);
+        /* Service activation can still be in progress at desktop startup.
+         * Retry the offer without disabling subsequent screen-lock handling. */
+        if (g_str_equal(job->event, "login") && job->desktop_generation == desktop_generation)
+            login_retry = TRUE;
         notify_failure(job->event);
         g_error_free(error); event_job_free(job); return;
     }
@@ -241,8 +247,7 @@ static void launch_pending_unlocks(void) {
         if (!g_spawn_async(NULL, (gchar **)argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, &error)) {
             g_warning("Could not display the vault unlock prompt: %s", error->message);
             g_error_free(error);
-        }
-        g_hash_table_iter_replace(&iter, GINT_TO_POINTER(1));
+        } else g_hash_table_iter_replace(&iter, GINT_TO_POINTER(1));
     }
 }
 
@@ -254,8 +259,9 @@ static void desktop_state_changed(void) {
         submit_event("screen-lock", NULL, 0, FALSE, FALSE);
     }
     if (!desktop_ready()) { was_locked = locked; return; }
-    if (!login_offered) {
+    if (!login_offered || login_retry) {
         login_offered = TRUE;
+        login_retry = FALSE;
         submit_event("login", NULL, 0, FALSE, FALSE);
     } else if (was_locked) submit_event("screen-unlock", NULL, 0, FALSE, FALSE);
     was_locked = FALSE;
@@ -298,6 +304,36 @@ static gchar *primary_display_path(GVariant *properties) {
     return result;
 }
 
+static gboolean graphical_session_properties(GVariant *properties) {
+    guint32 uid;
+    const gchar *user_path, *type, *class;
+    return g_variant_lookup(properties, "User", "(u&o)", &uid, &user_path) &&
+        uid == (guint32)getuid() &&
+        g_variant_lookup(properties, "Type", "&s", &type) &&
+        (g_str_equal(type, "wayland") || g_str_equal(type, "x11")) &&
+        g_variant_lookup(properties, "Class", "&s", &class) &&
+        (g_str_equal(class, "user") || g_str_has_prefix(class, "user-"));
+}
+
+static gboolean refresh_graphical_session(void) {
+    if (!login_session_path) return FALSE;
+    GVariant *reply = g_dbus_connection_call_sync(system_bus, "org.freedesktop.login1", login_session_path,
+        "org.freedesktop.DBus.Properties", "GetAll", g_variant_new("(s)", "org.freedesktop.login1.Session"),
+        G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
+    if (reply) {
+        GVariant *properties;
+        g_variant_get(reply, "(@a{sv})", &properties);
+        gboolean graphical = graphical_session_properties(properties);
+        if (graphical) session_properties(properties);
+        g_variant_unref(properties); g_variant_unref(reply);
+        if (graphical) return TRUE;
+    }
+    session_known = desktop_active = FALSE;
+    logind_locked = TRUE;
+    g_clear_pointer(&login_session_path, g_free);
+    return FALSE;
+}
+
 static gboolean refresh_session_state(gpointer data) {
     GVariant *reply;
     (void)data;
@@ -308,9 +344,12 @@ static gboolean refresh_session_state(gpointer data) {
             G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
         if (reply) { g_variant_get(reply, "(o)", &login_session_path); g_variant_unref(reply); }
     }
+    if (refresh_graphical_session()) return G_SOURCE_CONTINUE;
     if (!login_session_path) {
         /* XDG autostart is often launched by the systemd user manager rather
-         * than inside a logind session. Follow that user's primary display. */
+         * than inside a graphical session. Newer logind also registers the
+         * manager itself as a session, so a successful PID lookup is not
+         * sufficient. Follow that user's primary graphical display. */
         reply = g_dbus_connection_call_sync(system_bus, "org.freedesktop.login1", "/org/freedesktop/login1",
             "org.freedesktop.login1.Manager", "GetUserByPID", g_variant_new("(u)", (guint32)getpid()),
             G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
@@ -329,20 +368,7 @@ static gboolean refresh_session_state(gpointer data) {
             }
         }
     }
-    if (login_session_path) {
-        reply = g_dbus_connection_call_sync(system_bus, "org.freedesktop.login1", login_session_path,
-            "org.freedesktop.DBus.Properties", "GetAll", g_variant_new("(s)", "org.freedesktop.login1.Session"),
-            G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
-        if (reply) {
-            GVariant *properties;
-            g_variant_get(reply, "(@a{sv})", &properties);
-            session_properties(properties);
-            g_variant_unref(properties); g_variant_unref(reply);
-        } else {
-            session_known = FALSE;
-            g_clear_pointer(&login_session_path, g_free);
-        }
-    }
+    refresh_graphical_session();
     return G_SOURCE_CONTINUE;
 }
 

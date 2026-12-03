@@ -7,4 +7,3 @@ TryExec=octovault-session
 Terminal=false
 NoDisplay=true
 X-GNOME-Autostart-enabled=true
-X-GNOME-Autostart-Phase=Applications

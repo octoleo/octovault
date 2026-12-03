@@ -3,10 +3,12 @@
 #include <json-glib/json-glib.h>
 static void test_bus_call(GDBusConnection *, const gchar *, const gchar *, const gchar *, const gchar *, GVariant *, const GVariantType *, GDBusCallFlags, gint, GCancellable *, GAsyncReadyCallback, gpointer);
 static GVariant *test_bus_finish(GDBusConnection *, GAsyncResult *, GError **);
+static GVariant *test_bus_call_sync(GDBusConnection *, const gchar *, const gchar *, const gchar *, const gchar *, GVariant *, const GVariantType *, GDBusCallFlags, gint, GCancellable *, GError **);
 static guint test_timeout_add(guint, GSourceFunc, gpointer);
 static gboolean test_spawn(const gchar *, gchar **, gchar **, GSpawnFlags, GSpawnChildSetupFunc, gpointer, GPid *, GError **);
 #define g_dbus_connection_call test_bus_call
 #define g_dbus_connection_call_finish test_bus_finish
+#define g_dbus_connection_call_sync test_bus_call_sync
 #define g_timeout_add test_timeout_add
 #define g_spawn_async test_spawn
 #define main observer_main
@@ -14,6 +16,7 @@ static gboolean test_spawn(const gchar *, gchar **, gchar **, GSpawnFlags, GSpaw
 #undef main
 #undef g_dbus_connection_call
 #undef g_dbus_connection_call_finish
+#undef g_dbus_connection_call_sync
 #undef g_timeout_add
 #undef g_spawn_async
 static GPtrArray *events, *launches;
@@ -25,10 +28,35 @@ static GError *next_error;
 static guint poll_delay;
 static GSourceFunc scheduled_poll;
 static gpointer scheduled_data;
+static gboolean spawn_fails;
+static guint spawn_attempts;
+typedef struct {
+    const gchar *method, *path;
+    GVariant *reply;
+} SyncCall;
+static GQueue sync_calls = G_QUEUE_INIT;
+static void expect_sync(const gchar *method, const gchar *path, GVariant *reply) {
+    SyncCall *call = g_new0(SyncCall, 1);
+    call->method = method; call->path = path;
+    call->reply = reply ? g_variant_ref_sink(reply) : NULL;
+    g_queue_push_tail(&sync_calls, call);
+}
+static GVariant *test_bus_call_sync(GDBusConnection *connection, const gchar *name, const gchar *path, const gchar *interface, const gchar *method, GVariant *parameters, const GVariantType *reply_type, GDBusCallFlags flags, gint timeout, GCancellable *cancel, GError **error) {
+    (void)connection; (void)interface; (void)reply_type; (void)flags; (void)timeout; (void)cancel; (void)error;
+    g_assert_cmpstr(name, ==, "org.freedesktop.login1");
+    SyncCall *call = g_queue_pop_head(&sync_calls);
+    g_assert_nonnull(call);
+    g_assert_cmpstr(method, ==, call->method); g_assert_cmpstr(path, ==, call->path);
+    if (parameters) g_variant_unref(g_variant_ref_sink(parameters));
+    GVariant *reply = call->reply; g_free(call); return reply;
+}
 static void test_bus_call(GDBusConnection *connection, const gchar *name, const gchar *path, const gchar *interface, const gchar *method, GVariant *parameters, const GVariantType *reply_type, GDBusCallFlags flags, gint timeout, GCancellable *cancel, GAsyncReadyCallback callback, gpointer data) {
     (void)connection; (void)name; (void)path; (void)interface; (void)reply_type;
     (void)flags; (void)timeout; (void)cancel;
     g_variant_ref_sink(parameters);
+    if (g_str_equal(method, "Notify")) {
+        g_assert_null(callback); g_assert_null(data); g_variant_unref(parameters); return;
+    }
     if (g_str_equal(method, "Submit")) {
         const gchar *document;
         g_variant_get(parameters, "(&s)", &document);
@@ -75,8 +103,10 @@ static void run_poll(void) {
     g_assert_cmpint(callback(data), ==, G_SOURCE_REMOVE);
 }
 static gboolean test_spawn(const gchar *directory, gchar **argv, gchar **environment, GSpawnFlags flags, GSpawnChildSetupFunc setup, gpointer data, GPid *pid, GError **error) {
-    (void)directory; (void)environment; (void)flags; (void)setup; (void)data; (void)pid; (void)error;
+    (void)directory; (void)environment; (void)flags; (void)setup; (void)data; (void)pid;
     g_assert_cmpstr(argv[0], ==, "/usr/bin/octovault-gtk"); g_assert_cmpstr(argv[1], ==, "--unlock");
+    spawn_attempts++;
+    if (spawn_fails) { g_set_error_literal(error, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED, "Test launch failure"); return FALSE; }
     g_ptr_array_add(launches, g_strdup(argv[2])); return TRUE;
 }
 static void properties(gboolean active, gboolean locked) {
@@ -90,9 +120,12 @@ static void screen(gboolean locked) {
 }
 static void reset(void) {
     g_assert_null(held_job); g_assert_null(scheduled_poll); g_assert_cmpuint(pending_jobs, ==, 0);
-    session_known = desktop_active = screensaver_locked = login_offered = was_locked = resume_pending = exiting = FALSE;
+    g_assert_true(g_queue_is_empty(&sync_calls));
+    g_clear_pointer(&login_session_path, g_free);
+    session_known = desktop_active = screensaver_locked = login_offered = login_retry = was_locked = resume_pending = exiting = FALSE;
     logind_locked = TRUE; desktop_generation = pending_jobs = 0;
     idle_pending = hold_requests = FALSE; poll_delay = 0;
+    spawn_fails = FALSE; spawn_attempts = 0;
     g_hash_table_remove_all(pending_unlock_ids); g_ptr_array_set_size(events, 0); g_ptr_array_set_size(launches, 0);
 }
 static void login_waits_for_desktop(void) {
@@ -135,6 +168,126 @@ static void primary_display_checks_owner(void) {
     g_variant_builder_add(&builder, "{sv}", "Display", g_variant_new("(so)", "c1", "/org/freedesktop/login1/session/c1"));
     value = g_variant_ref_sink(g_variant_builder_end(&builder));
     g_assert_null(primary_display_path(value)); g_variant_unref(value);
+}
+static GVariant *session_reply(const gchar *type, const gchar *class, guint32 uid, gboolean active, gboolean locked) {
+    GVariantBuilder builder; g_variant_builder_init(&builder, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&builder, "{sv}", "User", g_variant_new("(uo)", uid, "/org/freedesktop/login1/user/test"));
+    g_variant_builder_add(&builder, "{sv}", "Type", g_variant_new_string(type));
+    g_variant_builder_add(&builder, "{sv}", "Class", g_variant_new_string(class));
+    g_variant_builder_add(&builder, "{sv}", "Active", g_variant_new_boolean(active));
+    g_variant_builder_add(&builder, "{sv}", "LockedHint", g_variant_new_boolean(locked));
+    return g_variant_new("(a{sv})", &builder);
+}
+static GVariant *display_reply(guint32 uid, const gchar *id, const gchar *path) {
+    GVariantBuilder builder; g_variant_builder_init(&builder, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&builder, "{sv}", "UID", g_variant_new_uint32(uid));
+    g_variant_builder_add(&builder, "{sv}", "Display", g_variant_new("(so)", id, path));
+    return g_variant_new("(a{sv})", &builder);
+}
+static void expect_manager_session(void) {
+    expect_sync("GetSessionByPID", "/org/freedesktop/login1", g_variant_new("(o)", "/org/freedesktop/login1/session/manager"));
+    expect_sync("GetAll", "/org/freedesktop/login1/session/manager", session_reply("unspecified", "manager", getuid(), TRUE, FALSE));
+    expect_sync("GetUserByPID", "/org/freedesktop/login1", g_variant_new("(o)", "/org/freedesktop/login1/user/test"));
+}
+static void manager_session_follows_graphical_display(void) {
+    reset(); hold_requests = TRUE;
+    expect_manager_session();
+    expect_sync("GetAll", "/org/freedesktop/login1/user/test", display_reply(getuid(), "desktop", "/org/freedesktop/login1/session/desktop"));
+    expect_sync("GetAll", "/org/freedesktop/login1/session/desktop", session_reply("wayland", "user", getuid(), TRUE, FALSE));
+    g_assert_cmpint(refresh_session_state(NULL), ==, G_SOURCE_CONTINUE);
+    g_assert_true(g_queue_is_empty(&sync_calls));
+    g_assert_cmpstr(login_session_path, ==, "/org/freedesktop/login1/session/desktop");
+    g_assert_cmpuint(events->len, ==, 1); g_assert_cmpstr(g_ptr_array_index(events, 0), ==, "login");
+    g_assert_cmpuint(launches->len, ==, 0);
+    respond(g_variant_new("(s)", "login-job"), NULL);
+    respond(g_variant_new("(s)", "{\"state\":\"succeeded\",\"result\":{\"data\":{\"unlock_requests\":[\"documents\"]}}}"), NULL);
+    g_assert_cmpuint(launches->len, ==, 1); g_assert_cmpstr(g_ptr_array_index(launches, 0), ==, "documents");
+    expect_sync("GetAll", "/org/freedesktop/login1/session/desktop", session_reply("wayland", "user", getuid(), TRUE, FALSE));
+    refresh_session_state(NULL);
+    g_assert_true(g_queue_is_empty(&sync_calls)); g_assert_cmpuint(events->len, ==, 1); g_assert_cmpuint(launches->len, ==, 1);
+}
+static void display_discovery_waits_and_checks_owner(void) {
+    reset();
+    expect_manager_session();
+    expect_sync("GetAll", "/org/freedesktop/login1/user/test", display_reply(getuid(), "", "/"));
+    refresh_session_state(NULL);
+    g_assert_false(session_known); g_assert_null(login_session_path); g_assert_cmpuint(events->len, ==, 0);
+    expect_manager_session();
+    expect_sync("GetAll", "/org/freedesktop/login1/user/test", display_reply(getuid() + 1, "other", "/org/freedesktop/login1/session/other"));
+    refresh_session_state(NULL);
+    g_assert_false(session_known); g_assert_null(login_session_path); g_assert_cmpuint(events->len, ==, 0);
+    expect_manager_session();
+    expect_sync("GetAll", "/org/freedesktop/login1/user/test", display_reply(getuid(), "other", "/org/freedesktop/login1/session/other"));
+    expect_sync("GetAll", "/org/freedesktop/login1/session/other", session_reply("wayland", "user", getuid() + 1, TRUE, FALSE));
+    refresh_session_state(NULL);
+    g_assert_false(session_known); g_assert_null(login_session_path); g_assert_cmpuint(events->len, ==, 0);
+    g_assert_true(g_queue_is_empty(&sync_calls));
+}
+static void direct_graphical_session_waits_for_unlock(void) {
+    reset();
+    expect_sync("GetSessionByPID", "/org/freedesktop/login1", g_variant_new("(o)", "/org/freedesktop/login1/session/desktop"));
+    expect_sync("GetAll", "/org/freedesktop/login1/session/desktop", session_reply("x11", "user", getuid(), TRUE, TRUE));
+    refresh_session_state(NULL);
+    g_assert_true(session_known); g_assert_cmpuint(events->len, ==, 0);
+    expect_sync("GetAll", "/org/freedesktop/login1/session/desktop", session_reply("x11", "user", getuid(), TRUE, FALSE));
+    refresh_session_state(NULL);
+    g_assert_cmpuint(events->len, ==, 1); g_assert_cmpstr(g_ptr_array_index(events, 0), ==, "login");
+    g_assert_true(g_queue_is_empty(&sync_calls));
+}
+static void login_submission_failure_retries(void) {
+    reset(); hold_requests = TRUE;
+    properties(TRUE, FALSE); properties(TRUE, FALSE);
+    g_assert_cmpuint(events->len, ==, 1);
+    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*event login was not accepted*");
+    respond(NULL, "org.freedesktop.DBus.Error.ServiceUnknown"); g_test_assert_expected_messages();
+    g_assert_true(login_offered); g_assert_true(login_retry); g_assert_cmpuint(pending_jobs, ==, 0);
+    properties(TRUE, TRUE); g_assert_cmpuint(events->len, ==, 2);
+    g_assert_cmpstr(g_ptr_array_index(events, 1), ==, "screen-lock");
+    respond(g_variant_new("(s)", "screen-lock-job"), NULL);
+    respond(g_variant_new("(s)", "{\"state\":\"succeeded\"}"), NULL);
+    g_assert_true(login_retry); g_assert_cmpuint(pending_jobs, ==, 0);
+    properties(TRUE, FALSE); g_assert_cmpuint(events->len, ==, 3);
+    g_assert_cmpstr(g_ptr_array_index(events, 2), ==, "login");
+    g_assert_false(login_retry);
+    respond(g_variant_new("(s)", "retried-login-job"), NULL);
+    respond(g_variant_new("(s)", "{\"state\":\"succeeded\",\"result\":{\"data\":{\"unlock_requests\":[\"documents\"]}}}"), NULL);
+    g_assert_true(login_offered); g_assert_cmpuint(launches->len, ==, 1);
+    properties(TRUE, FALSE); g_assert_cmpuint(events->len, ==, 3); g_assert_cmpuint(launches->len, ==, 1);
+}
+static void failed_prompt_launch_retries(void) {
+    reset(); properties(TRUE, FALSE);
+    g_hash_table_insert(pending_unlock_ids, g_strdup("documents"), NULL);
+    spawn_fails = TRUE;
+    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*Could not display the vault unlock prompt*");
+    launch_pending_unlocks(); g_test_assert_expected_messages();
+    g_assert_cmpuint(launches->len, ==, 0); g_assert_cmpuint(spawn_attempts, ==, 1);
+    spawn_fails = FALSE; properties(TRUE, FALSE); properties(TRUE, FALSE);
+    g_assert_cmpuint(launches->len, ==, 1); g_assert_cmpuint(spawn_attempts, ==, 2);
+}
+static void delayed_login_job_keeps_unlock_offer(void) {
+    reset(); hold_requests = TRUE; properties(TRUE, FALSE);
+    respond(g_variant_new("(s)", "slow-login-job"), NULL);
+    held_job->deadline = g_get_monotonic_time() - G_TIME_SPAN_SECOND;
+    respond(g_variant_new("(s)", "{\"state\":\"queued\"}"), NULL);
+    g_assert_cmpuint(pending_jobs, ==, 1); g_assert_cmpuint(poll_delay, ==, 1000);
+    properties(TRUE, FALSE); g_assert_cmpuint(events->len, ==, 1);
+    run_poll();
+    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*Could not obtain OctoVault event status*");
+    respond_with_error(NULL, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "Timeout reached"));
+    g_test_assert_expected_messages();
+    g_assert_cmpuint(pending_jobs, ==, 1);
+    g_assert_cmpstr(((EventJob *)scheduled_data)->id, ==, "slow-login-job");
+    properties(TRUE, FALSE); g_assert_cmpuint(events->len, ==, 1);
+    run_poll();
+    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*Could not obtain OctoVault event status*");
+    respond(NULL, "org.freedesktop.DBus.Error.NoReply"); g_test_assert_expected_messages();
+    g_assert_cmpuint(pending_jobs, ==, 1); g_assert_cmpuint(launches->len, ==, 0);
+    run_poll();
+    respond(g_variant_new("(s)", "{\"state\":\"succeeded\",\"result\":{\"data\":{\"unlock_requests\":[\"documents\"]}}}"), NULL);
+    g_assert_cmpuint(pending_jobs, ==, 0); g_assert_null(scheduled_poll);
+    properties(TRUE, FALSE);
+    g_assert_cmpuint(events->len, ==, 1); g_assert_cmpuint(launches->len, ==, 1);
+    g_assert_cmpstr(g_ptr_array_index(launches, 0), ==, "documents");
 }
 static void idle_jobs_are_coalesced_until_completion(void) {
     reset(); hold_requests = TRUE;
@@ -226,6 +379,17 @@ static void event_deadlines_still_release_shutdown(void) {
     g_test_assert_expected_messages();
     g_assert_false(idle_pending); g_assert_cmpuint(pending_jobs, ==, 0); g_assert_null(scheduled_poll);
     g_main_loop_unref(loop); loop = NULL;
+
+    reset(); hold_requests = TRUE; properties(TRUE, FALSE);
+    respond(g_variant_new("(s)", "login-during-exit"), NULL);
+    held_job->deadline = g_get_monotonic_time() - G_TIME_SPAN_SECOND;
+    loop = g_main_loop_new(NULL, FALSE); exiting = TRUE;
+    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*event login is still running*");
+    respond(g_variant_new("(s)", "{\"state\":\"queued\"}"), NULL);
+    g_test_assert_expected_messages();
+    g_assert_cmpuint(pending_jobs, ==, 0); g_assert_null(scheduled_poll);
+    g_assert_cmpuint(launches->len, ==, 0);
+    g_main_loop_unref(loop); loop = NULL;
 }
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL); events = g_ptr_array_new_with_free_func(g_free); launches = g_ptr_array_new_with_free_func(g_free);
@@ -235,9 +399,15 @@ int main(int argc, char **argv) {
     g_test_add_func("/session/unlock-request-gating", requests_wait_and_launch_once);
     g_test_add_func("/session/resume-waits-for-unlock", resume_waits_for_unlock);
     g_test_add_func("/session/user-manager-display", primary_display_checks_owner);
+    g_test_add_func("/session/manager-session-graphical-login", manager_session_follows_graphical_display);
+    g_test_add_func("/session/display-discovery-ownership", display_discovery_waits_and_checks_owner);
+    g_test_add_func("/session/direct-graphical-session", direct_graphical_session_waits_for_unlock);
+    g_test_add_func("/session/login-submission-retry", login_submission_failure_retries);
+    g_test_add_func("/session/prompt-launch-retry", failed_prompt_launch_retries);
+    g_test_add_func("/session/delayed-login-keeps-unlock-offer", delayed_login_job_keeps_unlock_offer);
     g_test_add_func("/session/idle-coalesces-until-completion", idle_jobs_are_coalesced_until_completion);
     g_test_add_func("/session/idle-errors-allow-retry", idle_errors_allow_retry);
     g_test_add_func("/session/idle-status-timeouts-keep-tracking", idle_status_timeouts_keep_tracking);
     g_test_add_func("/session/deadlines-release-shutdown", event_deadlines_still_release_shutdown);
-    int status = g_test_run(); g_ptr_array_unref(events); g_ptr_array_unref(launches); g_hash_table_unref(pending_unlock_ids); return status;
+    int status = g_test_run(); g_ptr_array_unref(events); g_ptr_array_unref(launches); g_hash_table_unref(pending_unlock_ids); g_free(login_session_path); return status;
 }
