@@ -12,17 +12,19 @@ Download the `.deb` and checksum manifest matching **your Ubuntu release and CPU
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu24.04
-sudo apt install ./octovault_1.3.1_ubuntu24.04_amd64.deb
+sudo apt install ./octovault_1.3.2_ubuntu24.04_amd64.deb
 ```
 
 **Ubuntu 26.04:**
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu26.04
-sudo apt install ./octovault_1.3.1_ubuntu26.04_amd64.deb
+sudo apt install ./octovault_1.3.2_ubuntu26.04_amd64.deb
 ```
 
 APT installs the required encryption, backup, desktop, and system-integration dependencies. The checksum detects damaged or changed downloads; it is not an independent publisher signature. A downloaded Debian package does not enroll the computer into an automatic update repository.
+
+After upgrading an existing installation, log out and back in once, then open OctoVault. This loads the updated desktop event observer and application; the package restarts a previously running system service. Existing vault registrations, backup plans, credentials, and protected data are retained.
 
 Launch **OctoVault** from GNOME, or run `octovault-gtk`. Run both interfaces as your regular user. Running `sudo octovault` selects the root account's configuration, not your normal account; an administrator approving your request does not become the owner of your vaults or backups.
 

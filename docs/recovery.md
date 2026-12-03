@@ -95,6 +95,8 @@ Close applications using the vault and retry normal locking. Requesting forced l
 
 Package upgrades retain private state under `/var/lib/octovault`, including personal access grants, and do not intentionally close vaults or remove repositories. A restarted service requires a new authorization session. Existing record execution scope remains unchanged; records without an explicit scope retain system access. Installing a newer compatible package upgrades the application through Debian's package manager. Removing or purging OctoVault retains encrypted data, secrets, and configuration. Generated backup timers are disabled so they do not repeatedly invoke missing software; reinstall and synchronize schedules to restore them.
 
+After installing an updated package, log out and back in once, then reopen OctoVault so both the desktop event observer and application use the updated code. The package restarts a previously running system service, but it does not replace processes already running in your desktop session. Normal configured logout and login policies still apply.
+
 Copying `/var/lib/octovault` alone is not a portable credentials migration. Encrypted systemd credentials can be bound to the original host and TPM. Use your saved recovery information to register repositories on the replacement system. If you intentionally migrate the original operating system and its host credential keys, assess that migration's security implications separately.
 
 Personal access grants match local account names and numeric user IDs. Have an administrator review enrollment on the replacement computer; copying an access-policy file is not a substitute for checking that the intended local accounts exist and have the correct permissions.
