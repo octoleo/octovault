@@ -20,6 +20,7 @@ request=$(head -c 1048577)
 ((${#request} <= 1048576)) || ov_fail request_too_large 'Request exceeds the supported size.'
 jq -e 'type=="object" and (.op|type=="string") and ((.params // {})|type=="object")' <<<"$request" >/dev/null || ov_fail invalid_request 'Invalid operation request.'
 OV_OP=$(jq -r .op <<<"$request")
+ov_operation_lock "$OV_OP"
 # shellcheck disable=SC2034 # Shared request consumed by sourced adapters.
 OV_PARAMS=$(jq -c '.params // {}' <<<"$request")
 jq -e 'has("execution_scope") or has("scope")' <<< "$OV_PARAMS" >/dev/null &&

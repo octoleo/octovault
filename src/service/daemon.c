@@ -24,6 +24,7 @@
 #define RESULT_TTL 300
 #define MAX_JOBS 64
 #define MAX_OWNER_JOBS 16
+#define MAX_OWNER_INVENTORY_JOBS 4
 #define MAX_PROGRESS_LINE 8192
 
 typedef struct {
@@ -37,7 +38,7 @@ typedef struct {
     GString *output, *errors;
     JsonNode *result;
     gboolean stdin_done, stdout_done, stderr_done, process_done, success, cancelled, overflow, priority;
-    gboolean requires_session, one_shot, auth_invalidated;
+    gboolean requires_session, one_shot, auth_invalidated, inventory;
     guint kill_timer;
     GPid pid;
 } Job;
@@ -295,14 +296,16 @@ static void start_next(guint32 uid)
 {
     if (shutting_down) return;
     GHashTableIter iter; gpointer value; Job *next = NULL;
+    gboolean inventory_running = FALSE;
     g_hash_table_iter_init(&iter, jobs);
     while (g_hash_table_iter_next(&iter, NULL, &value)) {
         Job *j = value;
         if (j->uid != uid || terminal(j)) continue;
+        if (j->inventory) { inventory_running = TRUE; continue; }
         if (g_str_equal(j->state, "running")) return;
         if (!next || (j->priority && !next->priority) || (j->priority == next->priority && j->created < next->created)) next = j;
     }
-    if (next) start_job(next);
+    if (next && (!next->priority || !inventory_running)) start_job(next);
 }
 
 static gboolean has_close_policy(guint32 uid, const gchar *event)
@@ -356,13 +359,33 @@ static gboolean closes_vaults(guint32 uid, const gchar *op, const gchar *request
     g_object_unref(parser); return closes;
 }
 
+static gboolean inventory_read(const gchar *op)
+{
+    return g_str_equal(op, "vault.list") || g_str_equal(op, "destination.list") ||
+        g_str_equal(op, "repository.list") || g_str_equal(op, "backup.list");
+}
+
 static void submit_authorized(Pending *p)
 {
     if (shutting_down) { dbus_error(p, "Unavailable", "The service is stopping."); return; }
+    gboolean inventory = inventory_read(p->op);
     guint count = 0;
     GHashTableIter iter; gpointer value;
     g_hash_table_iter_init(&iter, jobs);
-    while (g_hash_table_iter_next(&iter, NULL, &value)) if (((Job *)value)->uid == p->uid && !terminal(value)) count++;
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        Job *j = value;
+        if (j->uid != p->uid || terminal(j)) continue;
+        if (inventory && j->priority) {
+            dbus_error(p, "Busy", "Vault locking is in progress. Refresh when it finishes."); return;
+        }
+        if (j->inventory == inventory) count++;
+    }
+    if (count >= (inventory ? MAX_OWNER_INVENTORY_JOBS : MAX_OWNER_JOBS)) {
+        dbus_error(p, "Busy", inventory ?
+            "Inventory requests are already running. Wait briefly, then refresh." :
+            "The operation queue is full. Wait for a running operation to finish, then try again.");
+        return;
+    }
     if (g_hash_table_size(jobs) >= MAX_JOBS) {
         Job *oldest = NULL;
         g_hash_table_iter_init(&iter, jobs);
@@ -372,8 +395,8 @@ static void submit_authorized(Pending *p)
         }
         if (oldest) g_hash_table_remove(jobs, oldest->id);
     }
-    if (count >= MAX_OWNER_JOBS || g_hash_table_size(jobs) >= MAX_JOBS) {
-        dbus_error(p, "Busy", "The job limit was reached. Completed jobs expire after five minutes."); return;
+    if (g_hash_table_size(jobs) >= MAX_JOBS) {
+        dbus_error(p, "Busy", "The service has reached its job limit. Wait for a running operation to finish, then try again."); return;
     }
     Job *j = g_new0(Job, 1);
     j->id = g_uuid_string_random(); j->uid = p->uid; j->op = g_strdup(p->op);
@@ -382,7 +405,7 @@ static void submit_authorized(Pending *p)
     j->display_user_path = g_strdup(p->display_user_path); j->display_revision = p->display_revision;
     j->one_shot = p->one_shot;
     j->policy_revision = p->policy_revision; j->sender_revision = p->sender_revision; j->session_revision = p->session_revision;
-    j->request = g_steal_pointer(&p->request); j->state = g_strdup("queued");
+    j->request = g_steal_pointer(&p->request); j->state = g_strdup("queued"); j->inventory = inventory;
     j->priority = closes_vaults(j->uid, j->op, j->request);
     j->stage = g_strdup("queued"); j->message = g_strdup("Waiting to start"); j->percent = -1;
     j->created = g_get_monotonic_time(); j->created_at = g_get_real_time() / G_USEC_PER_SEC;
@@ -400,17 +423,23 @@ static void submit_authorized(Pending *p)
         pending_free(p); return;
     }
     if (j->priority) {
+        /* Inventory can hold files inside a vault; finish cancelling readers
+         * before start_next permits the priority worker to unmount it. */
         g_hash_table_iter_init(&iter, jobs);
         while (g_hash_table_iter_next(&iter, NULL, &value)) {
             Job *running = value;
             if (running->uid == j->uid && !terminal(running) && running->process &&
-                g_str_equal(running->op, "backup.run")) {
+                (running->inventory || g_str_equal(running->op, "backup.run"))) {
                 running->cancelled = TRUE;
                 stop_process(running);
             }
         }
     }
-    start_next(j->uid); pending_free(p);
+    /* Saved inventory has its own bounded workers; long backups keep their
+     * serialized operation queue without blocking dashboard reads. */
+    if (j->inventory) start_job(j);
+    else start_next(j->uid);
+    pending_free(p);
 }
 
 static gboolean config_read(const gchar *op)
