@@ -62,6 +62,7 @@ case "$OV_OP" in
     diagnostic.list) ov_ok "$(ov_list diagnostics | jq 'sort_by(.created_at) | reverse')" ;;
     diagnostic.get) ov_load diagnostics "$(ov_require id)"; ov_ok "$OV_RECORD" ;;
     system.info)
-        ov_ok "$(jq -cn --arg version '1.0.0' --arg owner "$OV_USER" --arg tomb "$(tomb --version 2>/dev/null | head -n1 || true)" --arg restic "$(restic version 2>/dev/null || true)" '{version:$version,owner:$owner,tomb:$tomb,restic:$restic}')" ;;
+        version=$(<"$OV_LIB/VERSION")
+        ov_ok "$(jq -cn --arg version "$version" --arg owner "$OV_USER" --arg tomb "$(tomb --version 2>/dev/null | head -n1 || true)" --arg restic "$(restic version 2>/dev/null || true)" '{version:$version,owner:$owner,tomb:$tomb,restic:$restic}')" ;;
     *) ov_fail unsupported_operation 'This operation is not supported.' ;;
 esac

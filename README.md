@@ -12,14 +12,14 @@ Download the `.deb` and checksum manifest matching **your Ubuntu release and CPU
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu24.04
-sudo apt install ./octovault_1.3.3_ubuntu24.04_amd64.deb
+sudo apt install ./octovault_1.3.4_ubuntu24.04_amd64.deb
 ```
 
 **Ubuntu 26.04:**
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu26.04
-sudo apt install ./octovault_1.3.3_ubuntu26.04_amd64.deb
+sudo apt install ./octovault_1.3.4_ubuntu26.04_amd64.deb
 ```
 
 APT installs the required encryption, backup, desktop, and system-integration dependencies. The checksum detects damaged or changed downloads; it is not an independent publisher signature. A downloaded Debian package does not enroll the computer into an automatic update repository.

@@ -23,7 +23,10 @@ apt-get install --yes "$package"
 test -f /usr/lib/udev/rules.d/60-fido-id.rules
 grep -q ID_SECURITY_TOKEN /usr/lib/udev/rules.d/70-uaccess.rules
 apt-get install --yes --reinstall "$package"
-/usr/bin/octovault --version
+version=$(dpkg-deb --field "$package" Version)
+[[ $(/usr/bin/octovault --version) == "OctoVault $version" ]]
+/usr/libexec/octovault/backend 0 <<< '{"op":"system.info"}' |
+    jq -e --arg version "$version" '.ok and .data.version == $version' >/dev/null
 test -x /usr/bin/octovault-gtk
 test -x /usr/libexec/octovault/daemon
 test -f /usr/share/applications/io.vdm.OctoVault.desktop
