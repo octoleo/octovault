@@ -59,7 +59,12 @@ trap cleanup EXIT
 OV_UID=$(id -u); OV_USER=$(id -un); OV_HOME="$WORK/home"; OV_ROOT="$WORK/state"
 mkdir -p "$OV_HOME" "$OV_ROOT"
 export OV_UID OV_USER OV_HOME OV_ROOT
-if [[ ${1:-} != --integration ]]; then ov_as_user() { "$@"; }; fi
+if [[ ${1:-} != --integration ]]; then
+    ov_as_user() { "$@"; }
+    # Unit tests simulate a host without swap. Active swap is exercised by
+    # test-vault-swap.sh and the explicitly disposable mount integration.
+    ov_vault_swap_active() { printf 'false\n'; }
+fi
 ov_progress() { :; }
 assert_equal() { [[ $1 == "$2" ]] || { printf 'Expected [%s], got [%s]\n' "$2" "$1" >&2; exit 1; }; }
 assert_fails() { if ( "$@" ) >/dev/null 2>&1; then printf 'Expected failure: %s\n' "$*" >&2; exit 1; fi; }
