@@ -148,6 +148,29 @@ static const Spec *find_spec(const Spec *spec,const char *key)
     return NULL;
 }
 
+static void test_vault_swap_policy(void)
+{
+    const char *setup[]={"vault.create","vault.import","vault.update"};
+    for(guint i=0;i<G_N_ELEMENTS(setup);i++){
+        g_assert_true(advanced_field(setup[i],"swap_policy"));
+        g_assert_cmpstr(find_spec(specifications(setup[i]),"swap_policy")->options,==,"ask|ignore|disable");
+    }
+    const char *unlock[]={"vault.open","migration.add","migration.recover"};
+    for(guint i=0;i<G_N_ELEMENTS(unlock);i++){
+        g_assert_false(advanced_field(unlock[i],"swap_policy"));
+        g_assert_cmpstr(find_spec(specifications(unlock[i]),"swap_policy")->options,==,"ignore|disable");
+    }
+    JsonObject *record=json_object_new();
+    g_assert_false(vault_needs_swap_choice(record));
+    json_object_set_boolean_member(record,"swap_active",TRUE);
+    g_assert_true(vault_needs_swap_choice(record));
+    json_object_set_string_member(record,"swap_policy","ignore");
+    g_assert_false(vault_needs_swap_choice(record));
+    json_object_set_string_member(record,"swap_policy","ask");
+    g_assert_true(vault_needs_swap_choice(record));
+    json_object_unref(record);
+}
+
 static void test_guided_creation_fields(void)
 {
     const Spec *create=specifications("vault.create");
@@ -425,6 +448,10 @@ static void test_protected_location_browsing(void)
     char*path=vault_browse_path(record);g_assert_cmpstr(path,==,container);g_free(path);g_assert_cmpstr(vault_browse_label(record),==,"Open vault folder");
     JsonArray*locations=json_array_new();json_object_set_array_member(record,"protected_locations",locations);
     path=vault_browse_path(record);g_assert_cmpstr(path,==,container);g_free(path);g_assert_cmpstr(vault_browse_label(record),==,"Open vault folder");
+    json_object_set_boolean_member(record,"has_contents",TRUE);
+    path=vault_browse_path(record);g_assert_cmpstr(path,==,container);g_free(path);
+    g_assert_cmpstr(vault_browse_label(record),==,"Browse files");
+    json_object_set_null_member(record,"has_contents");
     JsonObject*location=json_object_new();json_object_set_string_member(location,"source",documents);json_object_set_boolean_member(location,"active",TRUE);json_array_add_object_element(locations,location);
     path=vault_browse_path(record);g_assert_cmpstr(path,==,documents);g_free(path);g_assert_cmpstr(vault_browse_label(record),==,"Browse files");
     json_object_set_string_member(location,"source",file);path=vault_browse_path(record);g_assert_cmpstr(path,==,documents);g_free(path);
@@ -433,6 +460,52 @@ static void test_protected_location_browsing(void)
     json_object_set_string_member(location,"source",documents);json_array_add_object_element(locations,json_object_ref(location));path=vault_browse_path(record);g_assert_cmpstr(path,==,container);g_free(path);
     json_array_remove_element(locations,1);json_object_set_string_member(record,"status","closed");path=vault_browse_path(record);g_assert_cmpstr(path,==,container);g_free(path);
     json_object_unref(record);g_assert_cmpint(g_unlink(file),==,0);g_assert_cmpint(g_rmdir(documents),==,0);g_assert_cmpint(g_rmdir(container),==,0);g_assert_cmpint(g_rmdir(base),==,0);g_free(file);g_free(documents);g_free(container);g_free(base);
+}
+
+static void test_live_vault_monitor(void)
+{
+    App app={0};
+    GError *error=NULL;
+    char *path=g_dir_make_tmp("octovault-monitor-XXXXXX",&error);
+    g_assert_no_error(error);
+    JsonObject *record=json_object_new();
+    json_object_set_string_member(record,"status","open");
+    json_object_set_string_member(record,"mountpoint",path);
+    JsonArray *records=json_array_new();
+    json_array_add_object_element(records,record);
+    watch_open_vaults(&app,records);
+    GFileMonitor *watch=g_hash_table_lookup(app.vault_monitors,path);
+    g_assert_nonnull(watch);
+    /* Discard the initial recheck. The next request must come from the file change. */
+    g_clear_handle_id(&app.vault_monitor_refresh,g_source_remove);
+    watch_open_vaults(&app,records);
+    g_assert_true(watch==g_hash_table_lookup(app.vault_monitors,path));
+    g_assert_cmpuint(app.vault_monitor_refresh,==,0);
+    char *file=g_build_filename(path,"bind-hooks",NULL);
+    g_assert_true(g_file_set_contents(file,"Documents Documents\n",-1,&error));
+    g_assert_no_error(error);
+    gint64 deadline=g_get_monotonic_time()+3*G_TIME_SPAN_SECOND;
+    while(!app.vault_monitor_refresh&&g_get_monotonic_time()<deadline){
+        g_main_context_iteration(NULL,FALSE);
+        g_usleep(1000);
+    }
+    g_assert_cmpuint(app.vault_monitor_refresh,!=,0);
+    g_clear_handle_id(&app.vault_monitor_refresh,g_source_remove);
+    json_object_set_string_member(record,"status","unknown");
+    json_object_set_string_member(record,"status_reason","operation_in_progress");
+    watch_open_vaults(&app,records);
+    g_assert_true(watch==g_hash_table_lookup(app.vault_monitors,path));
+    g_assert_cmpuint(app.vault_monitor_refresh,!=,0);
+    g_clear_handle_id(&app.vault_monitor_refresh,g_source_remove);
+    json_object_remove_member(record,"status_reason");
+    json_object_set_string_member(record,"status","closed");
+    watch_open_vaults(&app,records);
+    g_assert_cmpuint(g_hash_table_size(app.vault_monitors),==,0);
+    g_hash_table_unref(app.vault_monitors);
+    json_array_unref(records);
+    g_assert_cmpint(g_unlink(file),==,0);
+    g_assert_cmpint(g_rmdir(path),==,0);
+    g_free(file);g_free(path);
 }
 
 static void test_fido_and_shared_key_contract(void)
@@ -540,6 +613,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/fido-shared-key-contract",test_fido_and_shared_key_contract);
     g_test_add_func("/ui/login-unlock-authorization",test_login_unlock_authorization_contract);
     g_test_add_func("/ui/protected-location-browsing",test_protected_location_browsing);
+    g_test_add_func("/ui/live-vault-monitor",test_live_vault_monitor);
     g_test_add_func("/ui/migration-recovery-contract",test_migration_recovery_contract);
     g_test_add_func("/ui/request-round-trip", test_request_round_trip);
     g_test_add_func("/ui/nested-policies", test_nested_policies);
@@ -547,6 +621,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/readable-recovery", test_readable_recovery);
     g_test_add_func("/ui/openpgp-card-selection", test_openpgp_card_selection);
     g_test_add_func("/ui/usable-encryption-keys", test_usable_encryption_keys);
+    g_test_add_func("/ui/vault-swap-policy", test_vault_swap_policy);
     g_test_add_func("/ui/guided-creation-fields", test_guided_creation_fields);
     g_test_add_func("/ui/guided-creation-validation", test_guided_creation_validation);
     g_test_add_func("/ui/decimal-size-serialization", test_decimal_size_serialization);

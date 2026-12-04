@@ -132,7 +132,7 @@ OV_PARAMS=$(jq -n --arg directory "$OV_HOME" --arg recipient "$ENCRYPTION!" \
     '{name:"New vault",directory:$directory,size_gb:0.050000000000000003,auth:"gpg",recipient:$recipient,require_token:true}')
 while read -r SCENARIO expected; do
     assert_failure "$expected" ov_vault_dispatch
-    [[ ! -e $OV_HOME/New\ vault.tomb && ! -e $OV_HOME/.local/share/octovault && ! -e $OV_ROOT/vaults && ! -e $WORK/allocation-called ]]
+    [[ ! -e $OV_HOME/New\ vault && ! -e $OV_HOME/.local/share/octovault && ! -e $OV_ROOT/vaults && ! -e $WORK/allocation-called ]]
 done <<'CASES'
 missing_public public_key_missing
 untrusted key_untrusted

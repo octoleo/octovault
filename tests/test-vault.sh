@@ -41,7 +41,7 @@ cleanup() {
                 cryptsetup close "$mapper"
             done
             losetup --detach "$loop"
-        done < <(for container in "$OV_HOME/"*.tomb; do
+        done < <(for container in "$OV_HOME/"*; do
             [[ ! -f $container ]] || losetup --noheadings --output NAME --associated "$container" 2>/dev/null
         done)
     fi
@@ -393,7 +393,8 @@ test_native_protection_status() (
     local status_mountpoint="$OV_HOME/status-vault" source="$OV_HOME/Original file" record status
     local MOCK_STATUS_OPEN=true MOCK_STATUS_EXPOSED=true
     mkdir -p "$status_mountpoint" "$OV_HOME/Unmapped folder"
-    printf 'direct vault data\n' > "$status_mountpoint/direct-file"
+    mkdir -p "$status_mountpoint"/{lost+found,.octovault,.recoll}
+    touch "$status_mountpoint"/{.last,.tty,.uid,.host,.noindex,.updatedb,.swish,.swishrc,.cleanexit}
     touch "$OV_HOME/status.tomb"
     record=$(jq -n --arg mount "$status_mountpoint" --arg file "$OV_HOME/status.tomb" \
         '{id:"statusvault",mountpoint:$mount,file:$file}')
@@ -403,8 +404,19 @@ test_native_protection_status() (
     ov_vault_attached() { return 1; }
     findmnt() { [[ $* == *"--mountpoint $source"* ]]; }
     status=$(ov_vault_status "$record")
-    jq -e '.status == "open" and .protected_locations == []' <<< "$status" >/dev/null
-    [[ -f $status_mountpoint/direct-file ]]
+    jq -e '.status == "open" and .protected_locations == [] and .has_contents == false and .exec_hook_state == "missing"' <<< "$status" >/dev/null
+    printf 'direct vault data\n' > "$status_mountpoint/direct-file"
+    mkdir "$status_mountpoint/.hidden folder"
+    printf 'private\n' > "$status_mountpoint/.hidden folder/child"
+    ln -s '/nonexistent/test/link' "$status_mountpoint/"$'unusual\nname'
+    printf '#!/bin/sh\n' > "$status_mountpoint/exec-hooks"
+    chmod 0700 "$status_mountpoint/exec-hooks"
+    status=$(ov_vault_status "$record")
+    jq -e '.has_contents == true and .protected_locations == [] and .exec_hook_state == "executable"' <<< "$status" >/dev/null
+    chmod 0600 "$status_mountpoint/exec-hooks"
+    rm -- "$status_mountpoint/"$'unusual\nname'
+    status=$(ov_vault_status "$record")
+    jq -e '.has_contents == true and .exec_hook_state == "non_executable"' <<< "$status" >/dev/null
     # Historical completion is not a current native mapping.
     ov_migration_save statusvault historicalstatus \
         '{"migration_id":"historicalstatus","relative":"OldDocuments","stage":"complete"}'
@@ -419,9 +431,9 @@ test_native_protection_status() (
         '.protected_locations == [{source:$source,relative:"ProtectedFile",active:true},
           {source:$inactive,relative:"MissingFolder",active:false}]' <<< "$status" >/dev/null
     MOCK_STATUS_EXPOSED=false
-    status=$(ov_vault_status "$record"); jq -e '.protected_locations == null' <<< "$status" >/dev/null
+    status=$(ov_vault_status "$record"); jq -e '.protected_locations == null and .exec_hook_state == null and .has_contents == null' <<< "$status" >/dev/null
     MOCK_STATUS_EXPOSED=true; MOCK_STATUS_OPEN=false
-    status=$(ov_vault_status "$record"); jq -e '.status == "closed" and .protected_locations == null' <<< "$status" >/dev/null
+    status=$(ov_vault_status "$record"); jq -e '.status == "closed" and .protected_locations == null and .has_contents == null' <<< "$status" >/dev/null
     MOCK_STATUS_OPEN=true
     for status in 'invalid three fields' '../outside Documents' 'Documents ../outside'; do
         printf '%s\n' "$status" > "$status_mountpoint/bind-hooks"
@@ -741,8 +753,8 @@ test_guided_creation() (
     local record key id original_key count cover="$OV_HOME/cover.bmp" image_hash
     record=$(jq .data "$WORK/guided-response"); key=$(jq -r .key_file <<< "$record"); id=$(jq -r .id <<< "$record")
     original_key=$key
-    assert_equal "$(jq -r .file <<< "$record")" "$OV_HOME/Personal files.tomb"
-    assert_equal "$(cat "$WORK/guided-locked-path")" "$OV_HOME/Personal files.tomb"
+    assert_equal "$(jq -r .file <<< "$record")" "$OV_HOME/Personal files"
+    assert_equal "$(cat "$WORK/guided-locked-path")" "$OV_HOME/Personal files"
     assert_equal "$key" "$OV_HOME/.local/share/octovault/keys/$id/vault.key"
     assert_equal "$(jq -r '.key_managed,.key_reused,.creation_state' <<< "$record")" $'true\nfalse\nready'
     assert_equal "$(stat -c %a -- "$key")" 600
@@ -810,7 +822,7 @@ test_guided_creation() (
     local params
     for params in \
         '{"name":"../escape"}' '{"name":"."}' '{"name":".."}' \
-        '{"name":"bad\nname"}' '{"name":"Conflicting paths","file":"/another.tomb"}' \
+        '{"name":"bad\nname"}' '{"name":"trailing\n"}' '{"name":"nul\u0000"}' '{"name":"Conflicting paths","file":"/another.tomb"}' \
         '{"name":"Missing key","use_existing_key":true}' \
         '{"name":"Not a boolean","use_existing_key":"true"}' \
         '{"name":"Missing picture","auth":"image"}' \
@@ -826,6 +838,116 @@ test_guided_creation() (
     printf 'ok - guided folder creation, managed permissions, existing keys, cover preservation, recoverable carrier failures and pre-allocation validation\n'
 )
 
+# Run only inside the explicitly disposable runner that provided this directory.
+test_active_swap_unlock() (
+    local id=$1 fixture base_params=$OV_PARAMS
+    [[ ${CI:-} == true && ${OCTOVAULT_DISPOSABLE_TEST:-} == 1 ]] || return 1
+    [[ $(awk 'END {print NR}' /proc/swaps) == 1 ]] || return 1
+    fixture=$(mktemp "$OCTOVAULT_TEST_SWAP_DIR/swap.XXXXXXXX")
+    trap 'swapoff "$fixture" 2>/dev/null || :; rm -f -- "$fixture"' EXIT
+    dd if=/dev/zero of="$fixture" bs=1M count=32 status=none
+    mkswap "$fixture" >/dev/null
+    swapon "$fixture"
+    OV_OP=vault.open
+    if (ov_vault_dispatch) > "$WORK/swap-response"; then
+        printf 'An undecided vault opened with active swap.\n' >&2
+        return 1
+    fi
+    jq -e '.error.code == "swap_policy_required"' "$WORK/swap-response" >/dev/null
+    OV_PARAMS=$(jq '.swap_policy="ignore"' <<< "$base_params")
+    ov_vault_dispatch > "$WORK/swap-response"
+    jq -e '.data.status=="open" and .data.swap_policy=="ignore"' "$WORK/swap-response" >/dev/null
+    awk -v path="$fixture" '$1 == path {found=1} END {exit !found}' /proc/swaps
+    OV_OP=vault.close; OV_PARAMS=$(jq -n --arg id "$id" '{id:$id}')
+    ov_vault_dispatch >/dev/null
+    OV_OP=vault.update; OV_PARAMS=$(jq '.swap_policy="disable"' <<< "$OV_PARAMS")
+    ov_vault_dispatch >/dev/null
+    OV_OP=vault.open; OV_PARAMS=$base_params
+    ov_vault_dispatch > "$WORK/swap-response"
+    jq -e '.data.status=="open" and .data.swap_policy=="disable"' "$WORK/swap-response" >/dev/null
+    [[ $(awk 'END {print NR}' /proc/swaps) == 1 ]]
+    OV_OP=vault.close
+    ov_vault_dispatch >/dev/null
+    [[ $(awk 'END {print NR}' /proc/swaps) == 1 ]]
+    printf 'ok - real Tomb unlock with active swap, remembered choices and swap remaining off after lock\n'
+)
+
+# Exercise both entry points against the distribution's installed Tomb.
+# Only the copied fixture is opened with the raw CLI, with its own mountpoint.
+test_portable_tomb() {
+    local id=$1 key=$2 selection="$OV_HOME/selected-script" after="$OV_HOME/after-script"
+    local target="$OV_HOME/PortableTarget" raw_mount="$OV_HOME/portable-mount" copy="$OV_HOME/standalone"
+    local mountpoint status unlock gid raw_env
+    gid=$(id -g "$OV_USER")
+    ov_resource_unlock
+    OV_PARAMS=$(jq -n --arg id "$id" '{id:$id,filename:"portable"}')
+    OV_OP=vault.rename; ov_vault_dispatch > "$WORK/renamed.json"
+    assert_equal "$(jq -er .data.file "$WORK/renamed.json")" "$OV_HOME/portable"
+    [[ -f $OV_HOME/portable && ! -e $OV_HOME/reuse.tomb ]]
+
+    unlock=$(jq -n --arg id "$id" '{id:$id,password:"OctoVault-replacement-75%-pass"}')
+    ov_resource_unlock
+    OV_PARAMS=$unlock; OV_OP=vault.open; ov_vault_dispatch > "$WORK/open-portable.json"
+    mountpoint=$(jq -er .data.mountpoint "$WORK/open-portable.json")
+    ov_as_user mkdir "$target" "$mountpoint/Mapped" "$raw_mount"
+    printf 'portable payload\n' | ov_as_user tee "$mountpoint/Mapped/data" >/dev/null
+    printf 'Mapped PortableTarget\n' | ov_as_user tee "$mountpoint/bind-hooks" >/dev/null
+    cat <<'HOOK' | ov_as_user tee "$selection" >/dev/null
+#!/bin/sh
+set -eu
+case "$1" in
+    open) test -f "$HOME/PortableTarget/data" ;;
+    close) test -f "$2/Mapped/data" && test -n "$3" && test -n "$4" && test -n "$5" ;;
+    *) exit 22 ;;
+esac
+printf '%s %s %s\n' "$1" "$(id -u)" "$2" >> "$HOME/portable-events"
+HOOK
+    cat <<'HOOK' | ov_as_user tee "$after" >/dev/null
+#!/bin/sh
+set -eu
+test "$1" = after_close
+if findmnt -rn --mountpoint "$2" >/dev/null; then exit 1; fi
+printf '%s %s %s\n' "$1" "$(id -u)" "$2" >> "$HOME/portable-events"
+HOOK
+    ov_as_user chmod 0700 "$selection" "$after"
+    OV_PARAMS=$(jq -n --arg id "$id" --arg sel "$selection" --arg after "$after" \
+        '{id:$id,native_scripts:{open:$sel,close:$sel},hooks:{after_close:$after},trust_native_hooks:true}')
+    OV_OP=vault.update; ov_vault_dispatch > "$WORK/portable-status.json"
+    status=$(jq -ec .data "$WORK/portable-status.json")
+    jq -e --arg mount "$mountpoint" --arg target "$target" \
+        '.has_contents and .exec_hook_state=="managed" and
+         (.native_scripts.open | startswith($mount+"/")) and (.native_scripts.close | startswith($mount+"/")) and
+         any(.protected_locations[]; .source==$target and .relative=="Mapped" and (.active|not))' <<< "$status" >/dev/null
+    ov_as_user rm "$selection"
+    OV_PARAMS=$unlock; OV_OP=vault.close; ov_vault_dispatch >/dev/null
+    OV_OP=vault.open; ov_vault_dispatch >/dev/null
+    assert_equal "$(cat "$target/data")" 'portable payload'
+    OV_OP=vault.close; ov_vault_dispatch >/dev/null
+    [[ ! -e $target/data ]]
+    printf '%s\n' "close $OV_UID $mountpoint" "after_close $OV_UID $mountpoint" \
+        "open $OV_UID $mountpoint" "close $OV_UID $mountpoint" "after_close $OV_UID $mountpoint" > "$WORK/expected-events"
+    cmp "$WORK/expected-events" "$OV_HOME/portable-events"
+    assert_equal "$(stat -c %u "$OV_HOME/portable-events")" "$OV_UID"
+
+    ov_as_user cp --reflink=auto "$OV_HOME/portable" "$copy"
+    # These are direct upstream commands with a disposable fixture passphrase.
+    # The stock executable inherits this privileged test process's UID. The
+    # OctoVault round trip above separately verifies its owner-UID contract.
+    raw_env=(env SUDO_USER="$OV_USER" SUDO_UID="$OV_UID" SUDO_GID="$gid" HOME="$OV_HOME")
+    "${raw_env[@]}" /usr/bin/tomb --no-color --unsafe --tomb-pwd OctoVault-replacement-75%-pass \
+        open "$copy" "$raw_mount" -k "$key" -o rw,noatime,nosuid,nodev -p >&2
+    assert_equal "$(cat "$target/data")" 'portable payload'
+    # No other fixture is open here. Verify the exact mount before allowing
+    # the stock close command to select the single open tomb on either release.
+    [[ $(findmnt -rn --mountpoint "$raw_mount" --output SOURCE) == /dev/mapper/tomb.standalone.* ]]
+    "${raw_env[@]}" /usr/bin/tomb --no-color close >&2
+    [[ ! -e $target/data ]]
+    assert_fails findmnt -rn --mountpoint "$raw_mount"
+    printf 'open 0 %s\nclose 0 %s\n' "$raw_mount" "$raw_mount" >> "$WORK/expected-events"
+    cmp "$WORK/expected-events" "$OV_HOME/portable-events"
+    printf 'ok - copy and rename, direct inventory, owner-UID hooks, external after-close, standalone Tomb opens and closes portable hooks and mappings\n'
+}
+
 integration() {
     [[ $EUID == 0 ]] || { printf 'Integration requires root.\n' >&2; exit 1; }
     for program in tomb cryptsetup losetup pinentry-octovault rsync; do command -v "$program" >/dev/null; done
@@ -837,7 +959,7 @@ integration() {
     OV_USER=$INTEGRATION_USER; OV_UID=$(id -u "$OV_USER")
     chown "$OV_UID:$(id -g "$OV_USER")" "$OV_HOME"
     chmod 0700 "$OV_HOME"
-    local response id file="$OV_HOME/ci.tomb" key source="$OV_HOME/Documents"
+    local response id file="$OV_HOME/ci" key source="$OV_HOME/Documents"
     OV_PARAMS=$(jq -n --arg directory "$OV_HOME" '{name:"ci",directory:$directory,size_gb:"0.05",auth:"key",password:"OctoVault-CI-only-passphrase",open_on:"manual"}')
     OV_OP=vault.create
     ov_vault_dispatch > "$WORK/response.json" || { cat "$WORK/response.json" >&2; return 1; }
@@ -850,6 +972,7 @@ integration() {
     assert_equal "$(stat -c %a "$key")" 600
     assert_equal "$(stat -c %a "$(dirname "$key")")" 700
     OV_PARAMS=$(jq -n --arg id "$id" '{id:$id,password:"OctoVault-CI-only-passphrase"}')
+    if [[ -n ${OCTOVAULT_TEST_SWAP_DIR:-} ]]; then test_active_swap_unlock "$id"; fi
     OV_OP=vault.open; ov_vault_dispatch >/dev/null
     local protected_mount protected_engine
     ov_load vaults "$id"
@@ -971,6 +1094,9 @@ PROBE
     for metadata in .uid .tty .host .last .cleanexit; do
         ov_as_user ln -sf "$guard" "$mountpoint/$metadata"
     done
+    OV_PARAMS=$(jq -n --arg id "$id" '{id:$id,trust_native_hooks:false}')
+    OV_OP=vault.update; ov_vault_dispatch >/dev/null
+    OV_PARAMS=$(jq -n --arg id "$id" '{id:$id,password:"OctoVault-CI-only-passphrase"}')
     printf '#!/bin/sh\ntouch "$HOME/untrusted-hook-ran"\n' | ov_as_user tee "$mountpoint/exec-hooks" >/dev/null
     ov_as_user chmod 0700 "$mountpoint/exec-hooks"
     OV_OP=vault.close; ov_vault_dispatch >/dev/null
@@ -1032,7 +1158,7 @@ PROBE
     assert_equal "$(sha256sum "$replacement")" "$existing_hash"
     OV_PARAMS=$(jq -n --arg id "$reused_id" '{id:$id,password:"OctoVault-replacement-75%-pass"}')
     OV_OP=vault.open; ov_vault_dispatch >/dev/null
-    # Every pinned container is named vault.tomb internally. Keep two open
+    # Pinned containers share an internal basename. Keep two open
     # together and close by verified mapper identity, never that shared label.
     ov_resource_unlock
     OV_PARAMS=$(jq -n --arg id "$id" '{id:$id,password:"OctoVault-replacement-75%-pass"}')
@@ -1078,6 +1204,8 @@ PROBE
     ov_load vaults "$id"; ov_vault_require_closed "$OV_RECORD"
     printf 'ok - real existing-key reuse creates another container without modifying the key\n'
     printf 'ok - force and normal close target one mapper while an identically named vault and its holder remain open\n'
+
+    test_portable_tomb "$reused_id" "$replacement"
 
     local auth carrier_id carrier_key cover="$OV_HOME/guided-cover.bmp" cover_hash
     ov_as_user "$WORK/cover-generator" --make-cover "$cover"; cover_hash=$(sha256sum "$cover")

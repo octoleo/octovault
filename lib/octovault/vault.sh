@@ -19,9 +19,15 @@ ov_vault_cleanup() {
 }
 
 ov_vault_alias() {
-    local id
+    local id directory
     id=$(ov_vault_field "$1" id); ov_id "$id"
-    printf '/run/octovault/containers/%s/%s/vault.tomb\n' "$OV_UID" "$id"
+    directory="/run/octovault/containers/$OV_UID/$id"
+    # A vault left open across an upgrade keeps its original kernel reference.
+    if [[ -f $directory/vault.tomb ]] && findmnt -rn --mountpoint "$directory/vault.tomb" >/dev/null 2>&1; then
+        printf '%s/vault.tomb\n' "$directory"
+    else
+        printf '%s/container\n' "$directory"
+    fi
 }
 
 # The kernel filesystem is mounted only beneath a root-owned directory. User
@@ -416,20 +422,26 @@ ov_vault_auth_check() {
     ov_ok "$(jq -n --arg recipient "$OV_VAULT_AUTH_RECIPIENT" --argjson token "$require_token" '{verified:true,recipient:$recipient,require_token:$token}')"
 }
 
-# The desktop selects a directory, while scripts may still supply the complete
-# container filename. Normalize once before acquiring the container lock.
+# Validate JSON before shell extraction: command substitutions strip trailing
+# newlines, and Bash variables cannot represent a NUL byte.
+ov_vault_validate_filename() {
+    jq -er --arg field "$1" '.[$field] | select(type=="string" and length>0 and length<=200 and
+        .!="." and .!=".." and (contains("/") | not) and (explode | all(. >= 32 and . != 127)))' <<< "$OV_PARAMS" >/dev/null ||
+        ov_fail invalid_name "Use a filename of up to 200 characters without slashes or control characters."
+}
+
+# The desktop selects a directory, while scripts may supply a complete path.
 ov_vault_create_path() {
     local name directory file
-    name=$(ov_require name)
-    [[ ${#name} -le 200 && $name != . && $name != .. && $name != */* && ! $name =~ [[:cntrl:]] ]] ||
-        ov_fail invalid_name "Use a vault name without slashes or control characters."
+    ov_vault_validate_filename name
+    name=$(ov_param name)
     directory=$(ov_param directory); file=$(ov_param file)
     [[ -z $directory || -z $file ]] || ov_fail invalid_path "Choose a storage folder or a complete container filename, not both."
     if [[ -n $directory ]]; then
         directory=$(ov_vault_user_path "$directory")
         [[ -d $directory ]] || ov_fail invalid_path "Select an existing folder in which to store the vault."
         ov_as_user test -w "$directory" || ov_fail permission_denied "The storage folder is not writable by your account."
-        if [[ $name == *.tomb ]]; then file="$directory/$name"; else file="$directory/$name.tomb"; fi
+        file="$directory/$name"
     else
         [[ -n $file ]] || ov_fail invalid_request "Choose the folder in which to store the vault."
     fi
@@ -508,31 +520,19 @@ ov_vault_selector() {
     printf '%s\n' "$selector"
 }
 
-ov_vault_unbind() {
-    local record=$1 mountpoint mapper mounts target
-    mountpoint=$(ov_vault_active_mount "$record")
-    mapper=$(findmnt -rn --mountpoint "$mountpoint" --output SOURCE) || return 1
-    mapper=${mapper%%\[*}
-    mounts=$(findmnt --json --list --source "$mapper" --output TARGET) || return 1
-    while IFS= read -r target; do
-        [[ $target == "$mountpoint" ]] && continue
-        umount -- "$target" >&2 || return 1
-    done < <(jq -r '.filesystems | sort_by(.target|length) | reverse | .[].target' <<< "$mounts")
-}
-
 # Report native mappings only while their metadata is visible. A missing
 # mapping file means no mapped locations, not that the container has no files.
 ov_vault_protected_locations() (
     local record=$1 mountpoint hook source relative active result='[]' i
     local -a bindings=()
-    ov_vault_is_exposed "$record" || { printf 'null\n'; return; }
     mountpoint=$(ov_vault_field "$record" mountpoint); hook="$mountpoint/bind-hooks"
     if [[ ! -e $hook && ! -L $hook ]]; then printf '[]\n'; return; fi
-    if [[ ! -f $hook || -L $hook ]] || ! ov_vault_read_binds "$hook" >/dev/null 2>&1; then
-        printf 'null\n'; return
-    fi
-    mapfile -d '' -t bindings < <(ov_vault_read_binds "$hook")
-    ((${#bindings[@]} % 2 == 0)) || { printf 'null\n'; return; }
+    if [[ ! -f $hook || -L $hook ]]; then printf 'null\n'; return; fi
+    # The empty terminator distinguishes a complete parse from partial output
+    # when a user replaces the native mapping file during an inventory read.
+    mapfile -d '' -t bindings < <(ov_vault_read_binds "$hook" 2>/dev/null && printf '\0')
+    if ((${#bindings[@]} % 2 != 1)) || [[ -n ${bindings[-1]} ]]; then printf 'null\n'; return; fi
+    unset 'bindings[-1]'
     # Invalid native paths make this read-only inspection unavailable. Do not
     # publish a failure report or modify the worker's first-error state.
     unset OV_ERROR_FILE
@@ -550,16 +550,33 @@ ov_vault_protected_locations() (
     printf '%s\n' "$result"
 )
 
+# Stop at the first user entry without traversing folders or exposing names.
+# A new vault may contain Tomb's visit records, indexes and filesystem metadata.
+ov_vault_has_contents() {
+    local found
+    if ! found=$(ov_as_user find "$1" -mindepth 1 -maxdepth 1 \
+        ! \( -name lost+found -o -name .octovault -o -name bind-hooks -o -name exec-hooks \
+        -o -name .uid -o -name .tty -o -name .host -o -name .last -o -name .noindex \
+        -o -name .recoll -o -name .updatedb -o -name .swish -o -name .swishrc \
+        -o -name .cleanexit \) -printf 1 -quit 2>/dev/null); then
+        printf 'null\n'
+    elif [[ $found == 1 ]]; then printf 'true\n'
+    else printf 'false\n'; fi
+}
+
 ov_vault_status() {
     local record=$1 status=closed usage='null' mountpoint
-    local pending='[]' id locations
+    local pending='[]' id locations=null has_contents=null scripts='{"exec_hook_state":null,"native_scripts":null}'
+    local active
+    active=$(ov_vault_swap_active) || active=null
+    record=$(jq --argjson active "$active" '.swap_active=$active' <<< "$record")
     id=$(ov_vault_field "$record" id)
     if [[ -n $id ]]; then
         pending=$(ov_migration_list "$id" | jq '[.[] | select(.stage != "complete" and .stage != "rolled_back")]')
     fi
     if [[ ${OV_VAULT_INVENTORY_BUSY:-false} == true ]]; then
         jq --argjson pending "$pending" \
-            '. + {status:"unknown",status_reason:"operation_in_progress",usage:null,pending_migrations:$pending,protected_locations:null}' <<< "$record"
+            '. + {status:"unknown",status_reason:"operation_in_progress",usage:null,pending_migrations:$pending,protected_locations:null,has_contents:null,exec_hook_state:null,native_scripts:null}' <<< "$record"
         return
     fi
     mountpoint=$(ov_vault_active_mount "$record")
@@ -581,9 +598,14 @@ ov_vault_status() {
             *) status=unknown ;;
         esac
     fi
-    locations=$(ov_vault_protected_locations "$record")
-    jq --arg status "$status" --argjson usage "$usage" --argjson pending "$pending" --argjson locations "$locations" \
-        '. + {status:$status,usage:$usage,pending_migrations:$pending,protected_locations:$locations}' <<< "$record"
+    if [[ $status == open ]] && ov_vault_is_exposed "$record"; then
+        mountpoint=$(ov_vault_field "$record" mountpoint)
+        has_contents=$(ov_vault_has_contents "$mountpoint")
+        locations=$(ov_vault_protected_locations "$record")
+        scripts=$(ov_vault_script_status "$mountpoint")
+    fi
+    jq --argjson has_contents "$has_contents" --argjson scripts "$scripts" --arg status "$status" --argjson usage "$usage" --argjson pending "$pending" --argjson locations "$locations" \
+        '. + $scripts + {status:$status,usage:$usage,pending_migrations:$pending,protected_locations:$locations,has_contents:$has_contents}' <<< "$record"
 }
 
 ov_vault_verify_recovery_passphrase() {
@@ -645,16 +667,66 @@ ov_vault_validate_fido2() {
     ' <<< "$record" >/dev/null || ov_fail invalid_fido2 'The FIDO2 enrollment is invalid for this vault.'
 }
 
+# /proc/swaps includes active partitions, files and zram devices.
+ov_vault_swap_active() {
+    awk 'END { print (NR > 1 ? "true" : "false") }' /proc/swaps
+}
+
+# Save the first choice under the operation lock, before migration or unlock
+# loads and updates the vault record. A stale dialog cannot replace a decision.
+ov_vault_remember_swap() {
+    jq -e 'has("swap_policy")' <<< "$OV_PARAMS" >/dev/null || return 0
+    local id=$1 choice policy record
+    ov_load vaults "$id"
+    record=$OV_RECORD
+    choice=$(ov_param swap_policy)
+    case $choice in ignore|disable) ;; *) ov_fail invalid_swap_policy "Choose whether to ignore or disable swap." ;; esac
+    policy=$(ov_vault_field "$record" swap_policy)
+    if [[ ${policy:-ask} != ask ]]; then
+        [[ $policy == "$choice" ]] || ov_fail swap_policy_changed "This vault's swap setting changed. Reopen the dialog to use the saved setting."
+        return 0
+    fi
+    [[ $choice != disable || ${OV_EXECUTION_SCOPE:-system} == system ]] ||
+        ov_fail admin_required "Disabling system swap requires administrator access."
+    record=$(jq --arg policy "$choice" --arg time "$(ov_now)" '.swap_policy=$policy | .updated_at=$time' <<< "$record")
+    ov_save vaults "$id" "$record"
+}
+
+ov_vault_swap_options() {
+    local policy=$1 active
+    local -n options=$2
+    options=()
+    case $policy in ask|ignore|disable) ;; *) ov_fail invalid_swap_policy "Choose a supported swap policy." ;; esac
+    active=$(ov_vault_swap_active) || ov_fail swap_status_failed "Could not read the system's active swap devices."
+    [[ $active == true ]] || return 0
+    case $policy in
+        ask) ov_fail swap_policy_required "System swap is active. Choose how this vault should handle swap, then unlock it." ;;
+        ignore) options=(-f) ;;
+        disable)
+            [[ ${OV_EXECUTION_SCOPE:-system} == system ]] ||
+                ov_fail admin_required "Disabling system swap requires administrator access."
+            ov_progress swap "Disabling system swap" 10
+            swapoff --all || ov_fail swapoff_failed "Could not disable all system swap. The operation stopped."
+            active=$(ov_vault_swap_active) || ov_fail swap_status_failed "Could not verify that all system swap is disabled."
+            [[ $active == false ]] || ov_fail swapoff_failed "System swap is still active. The operation stopped."
+            ;;
+    esac
+}
+
 ov_vault_validate_record() {
     local record=$1
     ov_record_scope "$record" >/dev/null
     ov_vault_validate_fido2 "$record"
+    if [[ ${OV_EXECUTION_SCOPE:-system} == personal && $(ov_vault_field "$record" swap_policy) == disable ]]; then
+        ov_fail admin_required "Configuring a vault to disable system swap requires administrator access."
+    fi
     if [[ ${OV_EXECUTION_SCOPE:-system} == personal && $(ov_vault_field "$record" force_close) == true ]]; then
         ov_fail admin_required 'Force locking can terminate other processes. Unlock administrator access to enable this policy.'
     fi
     jq -e '(.name|type=="string" and length>0 and length<=200) and
       (.file|type=="string") and (.key_file|type=="string") and
       (.auth|IN("key","gpg","image","text")) and
+      (.swap_policy == null or (.swap_policy|IN("ask","ignore","disable"))) and
       (.open_on|IN("manual","login","drive","token")) and
       ((.prompt_after_unlock//false)|type=="boolean") and ((.prompt_after_resume//false)|type=="boolean") and
       (.close_on|type=="array" and all(.[];IN("screen-lock","logout","sleep","shutdown"))) and
@@ -671,77 +743,15 @@ ov_vault_validate_record() {
     local hook
     while IFS= read -r hook; do
         [[ -z $hook ]] || ov_vault_user_path "$hook" >/dev/null
-    done < <(jq -r '.hooks | .open // empty, .close // empty, .after_close // empty' <<< "$record")
+    done < <(jq -r '.hooks.after_close // empty' <<< "$record")
 }
 
-# Tomb's native hook runner inherits root when Tomb is invoked by a service.
-# Always disable it; hooks are explicitly run as the requesting user below.
 # The immutable pinentry adapter reads a seekable inherited FD, never argv.
 ov_vault_tomb() {
     local password=${OV_VAULT_PASSWORD:-} rc=0 backend
     ov_vault_temporary
     install -d -m 0700 "$OV_VAULT_TEMP_DIR/gnupg"
-    # Tomb remains the encryption and mount engine. Its sourced interface
-    # lets us disable root metadata writes that otherwise follow symlinks
-    # inside imported filesystems. OctoVault records lifecycle metadata itself.
-    # shellcheck disable=SC2016 # This fixed script is parsed by zsh, not Bash.
-    local -a command=(/usr/bin/zsh -f -c '
-        source /usr/bin/tomb source || exit
-        TMPDIR=$OV_TOMB_TMP
-        _get_home() { print -r -- "$OV_TOMB_TMP"; }
-        _track_stat() { return 0; }
-        _restore_stat() { return 0; }
-        _update_control_file() { return 0; }
-        touch() {
-            [[ -n "$OV_TOMB_ENGINE" && "${@[-1]}" == "$OV_TOMB_ENGINE/.cleanexit" ]] && return 0
-            command touch "$@"
-        }
-        cat() {
-            local control_path
-            for control_path in "$@"; do
-                case "$control_path" in
-                    "$OV_TOMB_ENGINE/.last"|"$OV_TOMB_ENGINE/.uid"|"$OV_TOMB_ENGINE/.host"|"$OV_TOMB_ENGINE/.tty")
-                        return 1 ;;
-                esac
-            done
-            command cat "$@"
-        }
-        # Tomb 2.9 reads native metadata through its own mapfile helper.
-        # Route only that legacy helper through the same guarded reader.
-        if (( $+functions[_cat] )); then
-            _cat() { cat "$@"; }
-        fi
-        if [[ $1 == close || $1 == slam ]]; then
-            OPTS[--no-color]=1; OPTS[-n]=1
-            if (( $+functions[slam_tomb] )); then
-                # Noble ships Tomb 2.9, whose mount lookup accepts labels
-                # rather than mapper hashes. Never fall back to a label:
-                # two users can own vaults with identical filenames.
-                OV_TOMB_LEGACY_SOURCE=$(command findmnt -rn --mountpoint "$OV_TOMB_ENGINE" --output SOURCE) || exit 1
-                [[ "$OV_TOMB_LEGACY_SOURCE" == /dev/mapper/tomb.*."$2".* ]] || exit 1
-                list_tomb_mounts() {
-                    command findmnt -rn --mountpoint "$OV_TOMB_ENGINE" --output SOURCE,TARGET,FSTYPE,OPTIONS,LABEL |
-                        awk -v expected="$OV_TOMB_LEGACY_SOURCE" "\$1 == expected { print \$1 \";\" \$2 \";\" \$3 \";(\" \$4 \");[\" \$5 \"]\" }"
-                }
-                # OctoVault unbinds its verified exposures itself; legacy
-                # Tomb discovers binds by label and could touch another vault.
-                list_tomb_binds() { return 0; }
-                if [[ $1 == slam ]]; then
-                    # Legacy slam normally unmounts immediately after killing
-                    # holders. Keep the engine mounted until OctoVault removes
-                    # its verified bind exposures, then its normal-close retry
-                    # invokes the original umount_tomb in a fresh process.
-                    umount_tomb() { return 0; }
-                    slam_tomb "$2"
-                else umount_tomb "$2"; fi
-            else
-                [[ $1 == slam ]] && SLAM=1
-                umount_tomb "$2"
-            fi
-        else
-            main --no-color "$@"
-        fi
-    ' octovault)
+    local -a command=(/usr/bin/zsh -f /usr/lib/octovault/tomb-runtime.zsh)
     if [[ -n $password ]]; then
         [[ -x /usr/bin/pinentry-octovault ]] || ov_fail missing_dependency "OctoVault's secure passphrase adapter is missing."
         ov_vault_temporary
@@ -836,28 +846,56 @@ ov_vault_tomb_keyed() {
     return "$rc"
 }
 
-ov_vault_hooks() {
-    local record=$1 event=$2 mountpoint hook mapper device
+ov_vault_script_status() {
+    ov_as_user timeout --kill-after=1 3 bash "${BASH_SOURCE[0]%/*}/vault-scripts.sh" status "$1" ||
+        printf '%s\n' '{"exec_hook_state":null,"native_scripts":null}'
+}
+
+ov_vault_install_scripts() {
+    local record=$1 scripts=$2 mountpoint identity rc=0
+    jq -e 'type=="object" and ((keys - ["open","close"]) | length==0) and
+        all(.[]; type=="string" and (length==0 or (startswith("/") and (test("[[:cntrl:]]")|not)) ))' \
+        <<< "$scripts" >/dev/null || ov_fail invalid_hook 'Choose an absolute script path for each Tomb lifecycle event.'
     mountpoint=$(ov_vault_field "$record" mountpoint)
-    mapper=$(findmnt -rn --mountpoint "$mountpoint" --output SOURCE 2>/dev/null || true)
-    mapper=${mapper%%\[*}
-    device=$(cryptsetup status "$mapper" 2>/dev/null | awk '$1=="device:" {print $2}' || true)
-    if [[ $event != after_close && $(ov_vault_field "$record" trust_native_hooks) == true && -x $mountpoint/exec-hooks ]]; then
-        ov_as_user timeout --signal=TERM --kill-after=5 60 "$mountpoint/exec-hooks" "$event" "$mountpoint" \
-            "$(basename -- "$(ov_vault_field "$record" file)" .tomb)" "$device" "$mapper" >&2 ||
-            return 1
-    fi
-    hook=$(jq -r --arg event "$event" '.hooks[$event] // empty' <<< "$record")
+    identity=$(stat -Lc '%d:%i' -- "$mountpoint") &&
+        ov_vault_is_exposed "$record" || ov_fail vault_closed 'Unlock this vault before changing its native scripts.'
+    local current opening closing
+    current=$(ov_vault_script_status "$mountpoint")
+    # A partial API update keeps the other event's current in-vault copy.
+    opening=$(jq -r --argjson current "$current" '.open // $current.native_scripts.open // ""' <<< "$scripts")
+    closing=$(jq -r --argjson current "$current" '.close // $current.native_scripts.close // ""' <<< "$scripts")
+    ov_as_user bash "${BASH_SOURCE[0]%/*}/vault-scripts.sh" install "$mountpoint" "$identity" "$opening" "$closing" || rc=$?
+    case $rc in
+        0) ;;
+        3) ov_fail custom_hook 'This vault has a custom or modified exec-hooks file. Edit that file directly to preserve its behavior.' ;;
+        4) ov_fail invalid_hook 'Select a readable regular script file.' ;;
+        5) ov_fail vault_closed 'The mountpoint changed. Unlock and refresh the vault before changing its scripts.' ;;
+        *) ov_fail hook_failed 'Could not save the lifecycle scripts inside the vault.' ;;
+    esac
+}
+
+ov_vault_after_close() {
+    local record=$1 hook
+    hook=$(jq -r '.hooks.after_close // empty' <<< "$record")
     if [[ -n $hook ]]; then
-        ov_as_user timeout --signal=TERM --kill-after=5 60 "$hook" "$event" "$mountpoint" >&2 || return 1
+        ov_as_user timeout --signal=TERM --kill-after=5 60 "$hook" after_close "$(ov_vault_field "$record" mountpoint)" >&2 || return 1
     fi
+}
+
+ov_vault_bind_snapshot() {
+    local hook=$1 data
+    [[ -e $hook || -L $hook ]] || return 0
+    [[ -f $hook && ! -L $hook ]] || return 1
+    data=$(ov_as_user timeout 5 head -c 1048577 -- "$hook") || return 1
+    (($(printf %s "$data" | wc -c) <= 1048576)) || return 1
+    printf '%s' "$data"
 }
 
 # Native Tomb supports escaped spaces, not shell expansion or evaluation.
 ov_vault_read_binds() {
-    local hook=$1 line token char i
+    local hook=$1 line token char i snapshot
     local -a fields
-    [[ -f $hook && ! -L $hook ]] || return 0
+    snapshot=$(ov_vault_bind_snapshot "$hook") || return 1
     while IFS= read -r line || [[ -n $line ]]; do
         [[ -n $line && $line != \#* ]] || continue
         fields=(); token=''
@@ -873,47 +911,40 @@ ov_vault_read_binds() {
         [[ -z $token ]] || fields+=("$token")
         [[ ${#fields[@]} == 2 ]] || return 1
         printf '%s\0%s\0' "${fields[0]}" "${fields[1]}"
-    done < "$hook"
+    done <<< "$snapshot"
 }
 
-# Unlinking the private parsed file on error is safe: its read FD is already open.
-# shellcheck disable=SC2094
-ov_vault_bind_hooks() {
-    local record=$1 mountpoint hook src dst src_path dst_path src_fd dst_fd
-    mountpoint=$(ov_vault_field "$record" mountpoint)
-    ov_vault_mount_safe "$mountpoint" || return 1
-    hook="$mountpoint/bind-hooks"
-    [[ -f $hook ]] || return 0
-    local parsed
-    parsed=$(mktemp "$OV_ROOT/.binds.XXXXXXXX") || return 1
-    if ! ov_vault_read_binds "$hook" > "$parsed"; then rm -f "$parsed"; return 1; fi
-    while IFS= read -r -d '' src && IFS= read -r -d '' dst; do
-        ov_vault_relative "$src" >/dev/null
-        ov_vault_relative "$dst" >/dev/null
-        src_path=$(realpath -e -- "$mountpoint/$src") || { rm -f "$parsed"; return 1; }
-        dst_path=$(realpath -e -- "$OV_HOME/$dst") || { rm -f "$parsed"; return 1; }
-        [[ $src_path == "$mountpoint/"* && $dst_path == "$OV_HOME/"* ]] || { rm -f "$parsed"; return 1; }
-        [[ ! -L $mountpoint/$src && ! -L $OV_HOME/$dst ]] || { rm -f "$parsed"; return 1; }
-        if ! ov_as_user test -r "$src_path" || ! ov_as_user test -w "$dst_path"; then rm -f "$parsed"; return 1; fi
-        # Pin both inodes before the privileged mount, preventing a pathname
-        # swap from redirecting a bind operation outside the validated trees.
-        exec {src_fd}< "$src_path" || { rm -f "$parsed"; return 1; }
-        exec {dst_fd}< "$dst_path" || { exec {src_fd}<&-; rm -f "$parsed"; return 1; }
-        if [[ $(readlink -f "/proc/self/fd/$src_fd") != "$src_path" ||
-              $(readlink -f "/proc/self/fd/$dst_fd") != "$dst_path" ]]; then
-            exec {src_fd}<&-; exec {dst_fd}<&-; rm -f "$parsed"; return 1
-        fi
-        mount --no-canonicalize --bind "/proc/self/fd/$src_fd" "/proc/self/fd/$dst_fd" >&2 || {
-            exec {src_fd}<&-; exec {dst_fd}<&-; rm -f "$parsed"; return 1;
-        }
-        exec {src_fd}<&-; exec {dst_fd}<&-
-        ov_vault_mount_safe "$dst_path" || { rm -f "$parsed"; return 1; }
-    done < "$parsed"
-    rm -f -- "$parsed"
+# Tomb chooses the mapping. Pin and validate both endpoints before honoring
+# its privileged mount request in a worker that is shared by multiple users.
+ov_vault_native_bind() (
+    local mountpoint=$1 src=$2 dst=$3 src_fd dst_fd
+    [[ $src == "$mountpoint/"* && $dst == "$OV_HOME/"* ]] || return 1
+    [[ $(realpath -e -- "$src") == "$src" && $(realpath -e -- "$dst") == "$dst" ]] || return 1
+    [[ ( -d $src && -d $dst ) || ( -f $src && -f $dst ) ]] || return 1
+    ov_as_user test -r "$src" && ov_as_user test -w "$dst" || return 1
+    exec {src_fd}< "$src" && exec {dst_fd}< "$dst" || return 1
+    [[ $(readlink -f "/proc/self/fd/$src_fd") == "$src" &&
+       $(readlink -f "/proc/self/fd/$dst_fd") == "$dst" &&
+       $(stat -Lc %d -- "/proc/self/fd/$src_fd") == "$(stat -Lc %d -- "$mountpoint")" ]] || return 1
+    mount --no-canonicalize --bind "/proc/self/fd/$src_fd" "/proc/self/fd/$dst_fd" >&2 || return 1
+    ov_vault_mount_safe "$dst"
+)
+
+# Export only the callback context, never the vault's credentials or the
+# original request. Local exported variables in the caller limit its lifetime.
+ov_vault_hook_context() {
+    OV_TOMB_RECORD=$(jq -c '{id,file,mountpoint,created_by_octovault,last_opened_at}' <<< "$1")
+    OV_TOMB_PUBLIC=$(ov_vault_field "$1" mountpoint)
+    OV_TOMB_TRUST=$(ov_vault_field "$1" trust_native_hooks)
+    OV_TOMB_HOME=$OV_HOME
+    ov_vault_temporary
+    rm -f -- "$OV_VAULT_TEMP_DIR/hook-error"
 }
 
 ov_vault_open_record() {
-    local record=$1 id mountpoint engine
+    local record=$1 id mountpoint engine policy
+    local -x OV_TOMB_RECORD OV_TOMB_PUBLIC OV_TOMB_TRUST OV_TOMB_HOME
+    local -a swap_args=()
     id=$(ov_vault_field "$record" id)
     mountpoint=$(ov_vault_field "$record" mountpoint)
     if ov_vault_is_open "$record"; then
@@ -930,30 +961,22 @@ ov_vault_open_record() {
     engine=$(ov_vault_engine_mount "$record")
     OV_VAULT_ENGINE_MOUNT=$engine
     install -d -m 0700 /run/octovault/mounts "/run/octovault/mounts/$OV_UID" "$engine"
+    policy=$(ov_vault_field "$record" swap_policy)
+    ov_vault_swap_options "${policy:-ask}" swap_args
+    ov_vault_hook_context "$record"
     ov_progress unlock "Unlocking the vault" 20
-    ov_vault_tomb_keyed "$record" open "$(ov_vault_field "$record" file)" "$engine" -n -p -o rw,noatime,nodev,nosuid ||
+    ov_vault_tomb_keyed "$record" open "$(ov_vault_field "$record" file)" "$engine" -p "${swap_args[@]}" -o rw,noatime,nodev,nosuid ||
         ov_fail unlock_failed "The vault could not be unlocked. Check the key and passphrase."
     ov_vault_is_open "$record" || ov_fail verification_failed "The unlocked device could not be verified."
     if ! ov_vault_mount_safe "$engine"; then
-        ov_vault_tomb close "$(ov_vault_selector "$record")" || true
+        ov_vault_tomb close "$(ov_vault_selector "$record")" -n || true
         ov_fail unsafe_mount "Required filesystem protections could not be verified. The vault has not been exposed."
     fi
-    if [[ $(ov_vault_field "$record" created_by_octovault) == true && -z $(ov_vault_field "$record" last_opened_at) ]]; then
-        # Newly formatted ext4 starts root-owned. Preserve all content ownership
-        # and initialize only this new filesystem's top-level directory.
-        chown --no-dereference "$OV_UID:$(id -g "$OV_USER")" -- "$engine" || ov_fail permission_denied "Could not initialize the vault directory owner."
-    fi
-    if ! ov_vault_expose "$record"; then
-        ov_vault_unbind "$record" || true
-        ov_vault_tomb close "$(ov_vault_selector "$record")" || true
-        ov_fail mapping_failed "The user mountpoint changed or could not be safely exposed."
-    fi
-    if ! ov_vault_bind_hooks "$record"; then
-        ov_vault_unbind "$record" || true
+    if ! ov_vault_is_exposed "$record" || [[ $(cat "$OV_VAULT_TEMP_DIR/hook-error" 2>/dev/null) == mapping ]]; then
         ov_vault_tomb close "$(ov_vault_selector "$record")" -n || true
-        ov_fail mapping_failed "A native folder mapping failed. The vault may need attention."
+        ov_fail mapping_failed "A native mapping or the registered mountpoint could not be exposed safely. Check the mount state before retrying."
     fi
-    ov_vault_hooks "$record" open || ov_fail hook_failed "The vault is open, but its user hook failed."
+    [[ ! -e $OV_VAULT_TEMP_DIR/hook-error ]] || ov_fail hook_failed "The vault is open, but its native open hook failed."
     record=$(jq --arg time "$(ov_now)" --arg user "$OV_USER" '.last_opened_at=$time | .last_opened_by=$user | .updated_at=$time' <<< "$record")
     ov_save vaults "$id" "$record"
     OV_RECORD=$record
@@ -964,6 +987,7 @@ ov_vault_open_record() {
 
 ov_vault_close_record() {
     local record=$1 force=${2:-false} id name
+    local -x OV_TOMB_RECORD OV_TOMB_PUBLIC OV_TOMB_TRUST OV_TOMB_HOME
     if [[ ${OV_EXECUTION_SCOPE:-system} == personal && $force == true ]]; then
         ov_fail admin_required 'Force locking can terminate other processes. Unlock administrator access, or close applications and use normal locking.'
     fi
@@ -973,27 +997,21 @@ ov_vault_close_record() {
         ov_vault_require_closed "$record"
         return 0
     fi
-    ov_vault_hooks "$record" close || ov_fail hook_failed "The close hook failed; the vault remains open."
     name=$(ov_vault_selector "$record") || ov_fail verification_failed "The mounted vault's unique identity could not be established."
     ov_progress lock "Closing the vault" 30
-    if [[ $force == true ]]; then
-        # Let Tomb terminate holders; a second close below also handles Tomb
-        # versions whose raw findmnt parser cannot unmount paths with spaces.
-        ov_vault_tomb slam "$name" -n || true
-    fi
-    if ov_vault_is_open "$record"; then
-        ov_vault_unbind "$record" || ov_fail busy "An application is still using a mapped location."
-    fi
-    if ov_vault_is_open "$record"; then
-        ov_vault_tomb close "$name" -n || ov_fail busy "The vault could not close. Close applications using it, or explicitly request force close."
-    fi
+    ov_vault_hook_context "$record"
+    local action=close rc=0
+    [[ $force != true ]] || action=slam
+    ov_vault_tomb "$action" "$name" || rc=$?
+    [[ ! -e $OV_VAULT_TEMP_DIR/hook-error ]] || ov_fail hook_failed "The native close hook failed; the vault remains open."
+    ((rc == 0)) || ov_fail busy "The vault could not close. Close applications using it, or explicitly request force close."
     ov_vault_require_closed "$record"
     ov_vault_unpin "$record" || ov_fail cleanup_failed "The vault is closed, but its temporary container reference could not be detached."
     rmdir -- "$(ov_vault_engine_mount "$record")" 2>/dev/null || true
     record=$(jq --arg time "$(ov_now)" '.last_closed_at=$time | .updated_at=$time' <<< "$record")
     ov_save vaults "$id" "$record"
     OV_RECORD=$record
-    ov_vault_hooks "$record" after_close || ov_fail hook_failed "The vault is closed, but the after-lock script failed."
+    ov_vault_after_close "$record" || ov_fail hook_failed "The vault is closed, but the after-lock script failed."
     if [[ ${OV_EVENT_RUNNING:-0} != 1 ]] && declare -F ov_event_vault_transition >/dev/null; then
         ov_event_vault_transition vault-close "$id" >&2 || true
     fi
@@ -1001,7 +1019,7 @@ ov_vault_close_record() {
 
 ov_vault_new_record() {
     local id=$1 file key mountpoint auth name
-    name=$(ov_require name)
+    name=$(ov_param name)
     file=$(ov_vault_user_path "$(ov_require file)")
     key=$(ov_vault_user_path "${2:-$(ov_require key_file)}")
     auth=$(ov_param auth key)
@@ -1011,11 +1029,12 @@ ov_vault_new_record() {
         ov_fail invalid_mount "Choose a mountpoint without spaces, semicolons or brackets; mapped user locations may contain spaces."
     [[ $file != "$key" && $file != "$mountpoint" && $key != "$mountpoint" ]] || ov_fail invalid_path "Container, key and mountpoint must be separate paths."
     OV_RECORD=$(jq --arg id "$id" --arg name "$name" --arg file "$file" --arg key "$key" --arg mount "$mountpoint" \
-        --arg auth "$auth" --arg time "$(ov_now)" --arg scope "${OV_EXECUTION_SCOPE:-system}" \
+        --arg auth "$auth" --arg time "$(ov_now)" --arg scope "${OV_EXECUTION_SCOPE:-system}" --argjson trust_default "${3:-false}" \
         '. as $p | {schema_version:1,id:$id,name:$name,file:$file,key_file:$key,mountpoint:$mount,auth:$auth,execution_scope:$scope,
         recipient:($p.recipient//""),require_token:($p.require_token//false),cipher_file:(if ($p.cipher_file//"")=="" then "/usr/share/octovault/cloak-ciphers/words" else $p.cipher_file end),size_gb:($p.size_gb//null),
+        swap_policy:($p|if has("swap_policy") then .swap_policy else "ask" end),
         open_on:($p.open_on//"login"),prompt_after_unlock:($p.prompt_after_unlock//false),prompt_after_resume:($p.prompt_after_resume//false),drive_uuid:($p.drive_uuid//""),close_on:($p.close_on//["shutdown"]),
-        force_close:($p.force_close//false),trust_native_hooks:($p.trust_native_hooks//false),hooks:($p.hooks//{}),created_at:$time,updated_at:$time}' <<< "$OV_PARAMS")
+        force_close:($p.force_close//false),trust_native_hooks:(if ($p|has("trust_native_hooks")) then $p.trust_native_hooks else $trust_default end),hooks:($p.hooks//{}),created_at:$time,updated_at:$time}' <<< "$OV_PARAMS")
     ov_vault_validate_record "$OV_RECORD"
     ov_as_user install -d -m 0700 -- "$mountpoint" || ov_fail permission_denied "Could not create the vault mountpoint."
     mountpoint=$(ov_vault_user_path "$mountpoint")
@@ -1026,7 +1045,8 @@ ov_vault_new_record() {
 
 ov_vault_create() {
     local id record file key auth size tempkey rootkey reuse image_source managed=false key_directory='' image_kind=''
-    local locking_record recovery_record cipher require_token
+    local locking_record recovery_record cipher require_token policy
+    local -a swap_args=()
     id=$(ov_new_id)
     file=$(ov_require file); key=$(ov_param key_file); auth=$(ov_param auth key)
     reuse=$(ov_param use_existing_key false); image_source=$(ov_param image_source)
@@ -1087,7 +1107,7 @@ ov_vault_create() {
             *) key="$key_directory/vault.key" ;;
         esac
     fi
-    ov_vault_new_record "$id" "$key"
+    ov_vault_new_record "$id" "$key" true
     record=$(jq --argjson managed "$managed" --argjson reused "$reuse" \
         '.created_by_octovault=true | .key_managed=$managed | .key_reused=$reused | .creation_state="ready"' <<< "$OV_RECORD")
     tempkey=$key
@@ -1096,6 +1116,11 @@ ov_vault_create() {
         tempkey="$key_directory/recovery.key"
     fi
 
+    # Tomb checks swap when forging a key too. With setup deferred, allow
+    # creation and leave the first affected unlock for an explicit choice.
+    policy=$(ov_vault_field "$record" swap_policy)
+    if [[ $policy == ask || -z $policy ]]; then policy=ignore; fi
+    ov_vault_swap_options "$policy" swap_args
     ov_progress create "Allocating the encrypted container" 5
     ov_failure_retain "$file"
     ov_as_user tomb --no-color dig -s "$size" "$file" >&2 || ov_fail create_failed "The vault container could not be allocated."
@@ -1104,12 +1129,12 @@ ov_vault_create() {
         locking_record=$record
     elif [[ $auth == gpg ]]; then
         ov_failure_retain "$tempkey"
-        ov_as_user tomb --no-color forge -g -r "$(ov_vault_field "$record" recipient)" -k "$tempkey" >&2 ||
+        ov_as_user tomb --no-color forge "${swap_args[@]}" -g -r "$(ov_vault_field "$record" recipient)" -k "$tempkey" >&2 ||
             ov_fail key_failed "The OpenPGP-protected key could not be created. The uninitialized container was retained."
         ov_as_user chmod 0600 -- "$tempkey" || ov_fail permission_denied "Could not secure the encrypted key."
     else
         ov_vault_temporary; rootkey="$OV_VAULT_TEMP_DIR/created-$id.key"
-        ov_vault_tomb forge -k "$rootkey" || ov_fail key_failed "Key generation failed. The uninitialized container was retained."
+        ov_vault_tomb forge -k "$rootkey" "${swap_args[@]}" || ov_fail key_failed "Key generation failed. The uninitialized container was retained."
         ov_failure_retain "$tempkey"
         ov_vault_publish "$rootkey" "$tempkey" || ov_fail key_failed "The encrypted recovery key could not be saved."
     fi
@@ -1165,15 +1190,25 @@ ov_vault_import() {
 }
 
 ov_vault_update() {
-    local id record
+    local id record scripts
     id=$(ov_require id); ov_load vaults "$id"; record=$OV_RECORD
     jq -e 'has("file") or has("mountpoint")' <<< "$OV_PARAMS" >/dev/null &&
         ov_fail immutable "Container and mountpoint paths cannot be changed on a registered vault."
     record=$(jq --argjson record "$record" --arg time "$(ov_now)" '
-        . as $p | $record + ($p | with_entries(select(.key|IN("name","key_file","auth","recipient","require_token","cipher_file","open_on","prompt_after_unlock","prompt_after_resume","fido2","drive_uuid","close_on","force_close","hooks","trust_native_hooks")))) | .updated_at=$time' <<< "$OV_PARAMS")
+        . as $p | $record + ($p | with_entries(select(.key|IN("name","key_file","auth","recipient","require_token","cipher_file","swap_policy","open_on","prompt_after_unlock","prompt_after_resume","fido2","drive_uuid","close_on","force_close","trust_native_hooks")))) |
+        .hooks=(($record.hooks // {}) + ($p.hooks // {})) | .updated_at=$time' <<< "$OV_PARAMS")
     if [[ $(ov_vault_field "$record" key_file) != "$(ov_vault_field "$OV_RECORD" key_file)" ||
           $(ov_vault_field "$record" auth) != "$(ov_vault_field "$OV_RECORD" auth)" ]]; then
         record=$(jq 'del(.fido2)' <<< "$record")
+    fi
+    # Requests from older clients may still supply hooks.open/close. Convert
+    # explicit edits into native scripts. Unedited legacy settings are offered
+    # for migration in the GUI once the encrypted vault is open.
+    scripts=$(jq -c 'if has("native_scripts") then .native_scripts
+        else (.hooks // {} | with_entries(select(.key=="open" or .key=="close"))) end' <<< "$OV_PARAMS")
+    if [[ $scripts != '{}' ]]; then
+        record=$(jq --argjson scripts "$scripts" 'if ($scripts|type)=="object" then
+            reduce ($scripts|keys[]) as $event (.; del(.hooks[$event])) else . end' <<< "$record")
     fi
     ov_vault_validate_record "$record"
     ov_vault_user_path "$(ov_vault_field "$record" key_file)" >/dev/null
@@ -1185,7 +1220,96 @@ ov_vault_update() {
         ov_vault_auth_preflight "$(ov_vault_field "$record" recipient)" true "$(ov_vault_field "$record" key_file)"
         record=$(jq --arg recipient "$OV_VAULT_AUTH_RECIPIENT" '.recipient=$recipient' <<< "$record")
     fi
+    if [[ $scripts != '{}' ]]; then ov_vault_install_scripts "$record" "$scripts"; fi
     ov_save vaults "$id" "$record"
+    ov_ok "$(ov_vault_status "$record")"
+}
+
+# Configuration replacements are prepared on the state filesystem before the
+# user's rename. Publishing each prepared record is atomic. An interrupted
+# worker leaves enough information for the next worker to finish the commit.
+ov_vault_finish_rename() {
+    local pending="$OV_ROOT/.rename-pending" prepared="$OV_ROOT/.rename-prepare"
+    local old new identity replacement collection directory
+    [[ -d $pending ]] || return 0
+    if [[ -f $pending/intent ]]; then
+        old=$(jq -er .old "$pending/intent"); new=$(jq -er .new "$pending/intent")
+        identity=$(jq -er .identity "$pending/intent")
+        if [[ ! -L $old && $(stat -c '%d:%i' -- "$old" 2>/dev/null) == "$identity" ]]; then
+            # The worker stopped before moving the container. Discard the
+            # uncommitted configuration; a retry starts from the original.
+            mv -T -- "$pending" "$prepared" && rm -rf -- "$prepared"
+            return
+        fi
+        [[ ! -L $new && $(stat -c '%d:%i' -- "$new" 2>/dev/null) == "$identity" ]] ||
+            ov_fail rename_interrupted "Reconnect the storage containing the renamed vault to finish updating its configuration."
+        # Flush the user's rename before publishing the new registration.
+        ov_as_user sync -f -- "$(dirname -- "$new")" ||
+            ov_fail rename_interrupted "The new container name could not be synchronized. Retry after checking its storage."
+        mv -T -- "$pending/intent" "$pending/committed"
+        sync -f -- "$pending"
+    fi
+    for collection in plans vaults; do
+        directory="$pending/$collection"
+        for replacement in "$directory/"*.json; do
+            [[ -f $replacement ]] || continue
+            mv -fT -- "$replacement" "$OV_ROOT/$collection/${replacement##*/}" ||
+                ov_fail storage_error "Could not finish updating the renamed vault. Retry after checking OctoVault's state storage."
+        done
+    done
+    sync -f -- "$OV_ROOT"
+    mv -T -- "$pending" "$prepared" && rm -rf -- "$prepared"
+}
+
+ov_vault_rename() {
+    local id record old new name identity plan plan_id plans record_set
+    local prepared="$OV_ROOT/.rename-prepare" pending="$OV_ROOT/.rename-pending"
+    id=$(ov_require id); ov_load vaults "$id"; record=$OV_RECORD
+    ov_vault_validate_filename filename
+    name=$(ov_param filename); old=$(ov_vault_field "$record" file)
+    new="${old%/*}/$name"
+    [[ $(ov_vault_user_path "$old") == "$old" && -f $old && ! -L $old && $(stat -c %u -- "$old") == "$OV_UID" ]] ||
+        ov_fail unsafe_container "A rename requires the registered regular file owned by your account."
+    ov_vault_require_closed "$record"
+    if [[ $old == "$new" ]]; then ov_ok "$(ov_vault_status "$record")"; return; fi
+    # Dispatch holds the source inode lock. Keep it open and reserve the new
+    # path too, including against another account creating a vault there.
+    local OV_RESOURCE_FD
+    [[ ! -e $new && ! -L $new ]] || ov_fail exists "That filename is already in use. Choose an unused filename."
+    ov_resource_lock "$new"
+    [[ ! -e $new && ! -L $new ]] || ov_fail exists "That filename is already in use. Choose an unused filename."
+    record_set=$(ov_list vaults)
+    if jq -e --arg new "$new" 'any(.[]; .file == $new)' <<< "$record_set" >/dev/null; then
+        ov_fail exists "Another vault is registered at that filename."
+    fi
+    ov_as_user test -w "$(dirname -- "$old")" || ov_fail permission_denied "The container folder must be writable by your account."
+    identity=$(stat -c '%d:%i' -- "$old")
+    [[ ! -e $pending ]] || ov_fail rename_interrupted "An earlier container rename is still being completed."
+    rm -rf -- "$prepared"; install -d -m 0700 "$prepared"
+    record=$(jq --arg old "${old##*/}" --arg name "$name" --arg new "$new" '
+        (if .name==$old or (.created_by_octovault and (.name+".tomb")==$old) then .name=$name else . end) | .file=$new' <<< "$record")
+    OV_ROOT=$prepared ov_save vaults "$id" "$record"
+    plans=$(ov_list plans)
+    while IFS= read -r plan; do
+        ov_scope_require_record "$plan"
+        plan_id=$(jq -er .id <<< "$plan")
+        plan=$(jq --arg old "$old" --arg new "$new" --arg id "$id" '
+            if .vault_id==$id and .vault_mode=="closed-container" then .sources=[$new] else
+                .sources |= map(if .==$old then $new else . end) end |
+            if .excludes then .excludes |= map(if .==$old then $new else . end) else . end' <<< "$plan")
+        OV_ROOT=$prepared ov_save plans "$plan_id" "$plan"
+    done < <(jq -c --arg old "$old" --arg id "$id" '.[] |
+        select((.vault_id==$id and .vault_mode=="closed-container") or
+        any(.sources[]?, .excludes[]?; .==$old))' <<< "$plans")
+    jq -n --arg old "$old" --arg new "$new" --arg identity "$identity" \
+        '{old:$old,new:$new,identity:$identity}' > "$prepared/intent"
+    mv -T -- "$prepared" "$pending"; sync -f -- "$OV_ROOT"
+    if ! ov_as_user mv -nT -- "$old" "$new" || [[ -e $old || -L $old ]]; then
+        ov_vault_finish_rename
+        ov_fail rename_failed "The file could not be renamed. Check the folder permissions and choose an unused name."
+    fi
+    ov_vault_finish_rename
+    ov_resource_unlock
     ov_ok "$(ov_vault_status "$record")"
 }
 
@@ -1644,6 +1768,9 @@ ov_vault_dispatch() {
             ;;
     esac
     case $OV_OP in
+        vault.open|migration.add|migration.recover) ov_vault_remember_swap "$id" ;;
+    esac
+    case $OV_OP in
         vault.list)
             items=$(ov_list vaults); result='[]'
             while IFS= read -r record; do result=$(jq --argjson item "$(ov_vault_status "$record")" '.+[$item]' <<< "$result"); done < <(jq -c '.[]' <<< "$items")
@@ -1652,6 +1779,7 @@ ov_vault_dispatch() {
         vault.auth-check) ov_vault_auth_check ;;
         vault.import) ov_vault_import ;;
         vault.update) ov_vault_update ;;
+        vault.rename) ov_vault_rename ;;
         migration.add) ov_migration_add ;;
         migration.recover) ov_migration_recover ;;
         *)

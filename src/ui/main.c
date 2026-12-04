@@ -36,6 +36,8 @@ struct App {
   GtkWidget *job_box, *cancel, *refresh;
   GtkToggleButton *navigation[6];
   JsonNode *collections[4];
+  GHashTable *vault_monitors;
+  guint vault_monitor_refresh;
   gboolean collection_pending[4], collection_failed[4], collection_refresh_again[4];
   GPtrArray *activity;
   char *page;
@@ -649,6 +651,66 @@ static gboolean collection_refresh_begin(App *app,guint collection) {
   app->collection_failed[collection]=FALSE;
   return TRUE;
 }
+/* Directory events also cover atomic replacement of bind-hooks and exec-hooks.
+ * Share one refresh across a burst of events from all unlocked vaults. */
+static gboolean refresh_changed_vaults(gpointer data) {
+  App *app=data;
+  app->vault_monitor_refresh=0;
+  refresh_collection(app,0);
+  return G_SOURCE_REMOVE;
+}
+
+static void vault_directory_changed(GFileMonitor *monitor,GFile *file,GFile *other,
+                                   GFileMonitorEvent event,gpointer data) {
+  (void)monitor;(void)other;
+  App *app=data;
+  if(event==G_FILE_MONITOR_EVENT_PRE_UNMOUNT)return;
+  if(event==G_FILE_MONITOR_EVENT_CHANGED||event==G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT||
+     event==G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED){
+    char *name=g_file_get_basename(file);
+    gboolean metadata=g_strcmp0(name,"bind-hooks")==0||g_strcmp0(name,"exec-hooks")==0;
+    g_free(name);
+    if(!metadata)return;
+  }
+  if(!app->vault_monitor_refresh)
+    app->vault_monitor_refresh=g_timeout_add(400,refresh_changed_vaults,app);
+}
+
+static void watch_open_vaults(App *app,JsonArray *records) {
+  GHashTable *current=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,g_object_unref);
+  for(guint i=0;i<json_array_get_length(records);i++){
+    JsonNode *node=json_array_get_element(records,i);
+    if(!JSON_NODE_HOLDS_OBJECT(node))continue;
+    JsonObject *record=json_node_get_object(node);
+    const char *path=str(record,"mountpoint");
+    if(!g_path_is_absolute(path))continue;
+    GFileMonitor *monitor=app->vault_monitors?g_hash_table_lookup(app->vault_monitors,path):NULL;
+    if(strcmp(str(record,"status"),"open")){
+      /* A writer holds the inventory lock. Keep the existing watch until
+       * the service can verify whether the vault actually closed. */
+      if(monitor&&!strcmp(str(record,"status_reason"),"operation_in_progress")){
+        g_hash_table_replace(current,g_strdup(path),g_object_ref(monitor));
+        if(!app->vault_monitor_refresh)
+          app->vault_monitor_refresh=g_timeout_add_seconds(3,refresh_changed_vaults,app);
+      }
+      continue;
+    }
+    if(monitor&&!g_file_monitor_is_cancelled(monitor))g_object_ref(monitor);
+    else{
+      GFile *directory=g_file_new_for_path(path);
+      monitor=g_file_monitor_directory(directory,G_FILE_MONITOR_WATCH_MOUNTS,NULL,NULL);
+      g_object_unref(directory);
+      if(!monitor)continue;
+      g_signal_connect(monitor,"changed",G_CALLBACK(vault_directory_changed),app);
+      /* Cover a change between the service's snapshot and installation of the watch. */
+      if(!app->vault_monitor_refresh)app->vault_monitor_refresh=g_timeout_add(400,refresh_changed_vaults,app);
+    }
+    g_hash_table_replace(current,g_strdup(path),monitor);
+  }
+  g_clear_pointer(&app->vault_monitors,g_hash_table_unref);
+  app->vault_monitors=current;
+}
+
 static void collection_refresh_complete(App *app,guint collection,JsonNode *payload,GError **error) {
   app->collection_pending[collection]=FALSE;
   if(!*error&&(!payload||!JSON_NODE_HOLDS_ARRAY(payload)))
@@ -658,6 +720,7 @@ static void collection_refresh_complete(App *app,guint collection,JsonNode *payl
   JsonNode *loaded=json_node_copy(payload);
   g_clear_pointer(&app->collections[collection],json_node_free);
   app->collections[collection]=loaded;
+  if(collection==0&&app->window&&!app->smoke)watch_open_vaults(app,json_node_get_array(loaded));
 }
 static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
   (void)source;Operation *o=data;App *app=o->app;GError *error=NULL;
@@ -673,6 +736,14 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
     }else if(json_object_has_member(root,"data"))payload=json_object_get_member(root,"data");
   }else if(response)g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_INVALID_DATA,"The service returned an invalid operation response.");
   if(o->collection>=0)collection_refresh_complete(app,o->collection,payload,&error);
+  if(error&&o->setup_window&&!strcmp(str(failure,"code"),"swap_policy_required")){
+    Form *form=g_object_get_data(G_OBJECT(o->setup_window),"form");
+    if(form){
+      json_object_set_boolean_member(form->original,"swap_active",TRUE);
+      json_object_set_string_member(form->original,"swap_policy","ask");
+      update_form_visibility(NULL,NULL,form);
+    }
+  }
   if(error&&!strcmp(o->op,"vault.open")){
     if(!o->setup_window&&app->shared_password&&!g_queue_find_custom(app->pending_unlocks,o->record_id,(GCompareFunc)g_strcmp0))g_queue_push_head(app->pending_unlocks,g_strdup(o->record_id));
     clear_shared_unlock(app);
@@ -892,9 +963,10 @@ static void diagnostics_window(App *app,JsonNode *node){
 
 #define S(k,l,t,o,h,r) {k,l,t,o,h,r}
 #define END {NULL,NULL,NULL,NULL,NULL,FALSE}
+#define VAULT_SWAP_SETTING S("swap_policy","When system _swap is active","choice","ask|ignore|disable","Choose now or decide at the first unlock with active swap. Disabling swap affects the entire computer and requires administrator access.",FALSE)
 static const Spec vault_create[]={
- S("name","Vault file _name","text",NULL,"For example, Personal creates Personal.tomb. Files and folders you protect keep their own names.",TRUE),
- S("directory","_Folder for the encrypted vault file","folder",NULL,"The .tomb container stays here when locked and unlocked. This is separate from the folders you want to protect.",TRUE),
+ S("name","Vault file _name","text",NULL,"The encrypted file uses exactly this name, including any extension you enter.",TRUE),
+ S("directory","_Folder for the encrypted vault file","folder",NULL,"The encrypted container stays here when locked and unlocked. This is separate from the folders you want to protect.",TRUE),
  S("size_gb","Size in _gigabytes","number","10","Space reserved for the encrypted container. Choose enough room for the files you plan to protect.",TRUE),
  S("auth","_Unlock method","choice","key|token|gpg|image|text",NULL,TRUE),
  S("_shared_key","Use the key from another _vault","reference","0","Optional. The same key and its passphrase will unlock both vaults.",FALSE),
@@ -909,6 +981,7 @@ static const Spec vault_create[]={
  S("prompt_after_unlock","Also offer after _screen unlock","boolean",NULL,"Show the unlock prompt when you return to your locked desktop.",FALSE),
  S("prompt_after_resume","Also offer after _waking from sleep","boolean",NULL,"Show the unlock prompt after the computer wakes, once the desktop is unlocked.",FALSE),
  S("close_on","_Lock automatically","flags","screen-lock|logout|sleep|shutdown",NULL,FALSE),
+ VAULT_SWAP_SETTING,
  S("force_close","Allow force close of _busy applications","boolean",NULL,"Force closing can discard unsaved application work.",FALSE),END};
 static const Spec vault_import[]={
  S("name","_Display name","text",NULL,"A label shown in OctoVault. This does not rename the existing container or its files.",TRUE),S("file","_Existing encrypted vault","file",NULL,"Choose the existing encrypted vault file to register.",TRUE),
@@ -920,6 +993,7 @@ static const Spec vault_import[]={
  S("prompt_after_unlock","Also offer after _screen unlock","boolean",NULL,"Show the unlock prompt when you return to your locked desktop.",FALSE),
  S("prompt_after_resume","Also offer after _waking from sleep","boolean",NULL,"Show the unlock prompt after the computer wakes, once the desktop is unlocked.",FALSE),
  S("close_on","_Lock automatically","flags","screen-lock|logout|sleep|shutdown",NULL,FALSE),
+ VAULT_SWAP_SETTING,
  S("force_close","Allow force close of _busy applications","boolean",NULL,"Force closing can discard unsaved application work.",FALSE),
  S("trust_native_hooks","Trust _scripts stored inside this vault","boolean",NULL,"Allows executable hooks from the vault to run as your account. Leave disabled for untrusted imported vaults.",FALSE),END};
 static const Spec vault_settings[]={
@@ -931,24 +1005,32 @@ static const Spec vault_settings[]={
  S("drive_uuid","Key drive _UUID","text",NULL,NULL,FALSE),
  S("prompt_after_unlock","Also offer after _screen unlock","boolean",NULL,NULL,FALSE),
  S("prompt_after_resume","Also offer after _waking from sleep","boolean",NULL,NULL,FALSE),S("close_on","_Lock automatically","flags","screen-lock|logout|sleep|shutdown",NULL,FALSE),
+ VAULT_SWAP_SETTING,
  S("force_close","Allow force close of _busy applications","boolean",NULL,"Applications holding this vault open may be terminated.",FALSE),
  S("trust_native_hooks","Trust _scripts stored inside this vault","boolean",NULL,"Allows the vault's own executable hooks to run as your account. Enable only for a vault whose scripts you trust.",FALSE),
- S("hooks.open","After _opening script","file",NULL,"Runs as your user. Only choose scripts you trust.",FALSE),
- S("hooks.close","Before _closing script","file",NULL,"Runs while protected files are still accessible.",FALSE),
+ S("native_scripts.open","After _opening script","file",NULL,"Choose a script to copy inside this vault. Tomb runs it on the next unlock. Clear this field to remove it.",FALSE),
+ S("native_scripts.close","Before _closing script","file",NULL,"Choose a script to copy inside this vault. Tomb runs it before unmounting. Clear this field to remove it.",FALSE),
  S("hooks.after_close","After confirmed _lock script","file",NULL,"Runs only after the vault has been verified closed.",FALSE),END};
-static const Spec vault_open[]={S("password","Key _passphrase","password",NULL,"Enter the passphrase for this vault, then press Enter to unlock.",FALSE),S("_fido_pin","Security key _PIN","password",NULL,"Connect your FIDO2 key. After Unlock, touch it when it flashes.",FALSE),S("_use_passphrase","Use the recovery _passphrase instead","boolean",NULL,NULL,FALSE),S("_unlock_shared","Also unlock other vaults using this _key","boolean",NULL,"Uses this entry for the named vaults during this unlock sequence only.",FALSE),S("_unlock_remaining","Use this passphrase for the _remaining vaults","boolean",NULL,"Select only when those vaults use the same passphrase. A failed unlock returns to its own prompt.",FALSE),END};
+#undef VAULT_SWAP_SETTING
+#define VAULT_SWAP_PROMPT S("swap_policy","System _swap is active","choice","ignore|disable","Keep swap enabled to open with Tomb -f. Unencrypted swap can store sensitive data. Disable turns off all system swap and leaves it off after locking. OctoVault saves your choice for this vault.",TRUE)
+static const Spec vault_open[]={
+ VAULT_SWAP_PROMPT,
+ S("password","Key _passphrase","password",NULL,"Enter the passphrase for this vault, then press Enter to unlock.",FALSE),S("_fido_pin","Security key _PIN","password",NULL,"Connect your FIDO2 key. After Unlock, touch it when it flashes.",FALSE),S("_use_passphrase","Use the recovery _passphrase instead","boolean",NULL,NULL,FALSE),S("_unlock_shared","Also unlock other vaults using this _key","boolean",NULL,"Uses this entry for the named vaults during this unlock sequence only.",FALSE),S("_unlock_remaining","Use this passphrase for the _remaining vaults","boolean",NULL,"Select only when those vaults use the same passphrase. A failed unlock returns to its own prompt.",FALSE),END};
 static const Spec fido_enroll[]={S("password","Current vault _passphrase","password",NULL,"This passphrase remains your recovery method if the security key is unavailable.",TRUE),S("_fido_pin","FIDO2 security key _PIN","password",NULL,"Connect a key supporting hmac-secret, enter its existing FIDO2 PIN, then touch when prompted. This does not change your SSH credentials.",TRUE),END};
 static const Spec vault_close[]={S("force","_Force close busy applications","boolean",NULL,"May discard unsaved work. Leave disabled for a graceful lock.",FALSE),END};
+static const Spec vault_rename[]={S("filename","New Tomb file _name","text",NULL,"The file stays in its current folder. Type the complete filename, including any extension you want.",TRUE),END};
 static const Spec vault_resize[]={S("size_gb","New size in _gigabytes","number","20","The vault must be closed. Shrinking is not supported.",TRUE),S("password","Key _passphrase","password",NULL,NULL,FALSE),END};
 static const Spec vault_passwd[]={S("old_password","_Current passphrase","password",NULL,NULL,TRUE),S("password","_New passphrase","password",NULL,NULL,TRUE),S("_confirm_password","_Confirm new passphrase","password",NULL,NULL,TRUE),END};
 static const Spec vault_setkey[]={S("new_key_file","_Replacement key file","file",NULL,NULL,TRUE),S("old_password","Current key _passphrase","password",NULL,NULL,FALSE),S("password","Replacement key p_assphrase","password",NULL,NULL,FALSE),END};
 static const Spec vault_export[]={S("format","_Export format","choice","key|image|text|qr",NULL,TRUE),S("output","_Output file","save",NULL,"For an image export, choose an existing JPEG carrier. Keep exported key material secure.",TRUE),S("cipher_file","Text cipher _file","file",NULL,"Leave blank to use OctoVault's included word-list cipher. Keep this word list with your recovery material.",FALSE),S("password","Key _passphrase","password",NULL,NULL,FALSE),END};
 static const Spec vault_search[]={S("query","_Search text","text",NULL,NULL,TRUE),END};
 static const Spec migration_add[]={
+ VAULT_SWAP_PROMPT,
  S("source","_Folder or file to protect","path",NULL,"Choose its current location inside your home folder, for example /home/you/Documents. Close applications using it first.",TRUE),
  S("relative","_Name inside the encrypted vault","text",NULL,"Usually keep the suggested name. You can use a subfolder, such as Work/Documents; this does not rename the original location.",TRUE),
  S("password","Key _passphrase for verification","password",NULL,"OctoVault locks and unlocks the vault once to check that the protected files return to their original location.",FALSE),END};
-static const Spec migration_recover[]={S("password","Key _passphrase","password",NULL,NULL,FALSE),END};
+static const Spec migration_recover[]={VAULT_SWAP_PROMPT,S("password","Key _passphrase","password",NULL,NULL,FALSE),END};
+#undef VAULT_SWAP_PROMPT
 static const Spec destination_fields[]={
  S("name","_Destination name","text",NULL,NULL,TRUE),S("type","_Store backups on","choice","local|sftp|s3|rest",NULL,TRUE),
  S("endpoint","S3 or REST _endpoint","text",NULL,"Use HTTPS for remote destinations.",FALSE),S("region","S3 _region","text",NULL,NULL,FALSE),S("bucket","S3 _bucket","text",NULL,NULL,FALSE),
@@ -989,6 +1071,7 @@ static const Spec *specifications(const char *op){
  if(!strcmp(op,"vault.open"))return vault_open;
  if(!strcmp(op,"ui.fido-enroll"))return fido_enroll;
  if(!strcmp(op,"vault.close"))return vault_close;
+ if(!strcmp(op,"vault.rename"))return vault_rename;
  if(!strcmp(op,"vault.resize"))return vault_resize;
  if(!strcmp(op,"vault.passwd"))return vault_passwd;
  if(!strcmp(op,"vault.setkey"))return vault_setkey;
@@ -1045,8 +1128,9 @@ static Field *find_field(Form *form,const char *key){
 }
 static gboolean advanced_field(const char*operation,const char*key){
   if(!strcmp(operation,"migration.add"))return !strcmp(key,"relative");
+  if(!strcmp(key,"swap_policy"))return !strcmp(operation,"vault.create")||!strcmp(operation,"vault.import")||!strcmp(operation,"vault.update");
   if(g_str_has_prefix(operation,"vault.")){
-    if(!strcmp(key,"open_on")||!strcmp(key,"prompt_after_unlock")||!strcmp(key,"prompt_after_resume")||!strcmp(key,"close_on")||!strcmp(key,"force_close")||!strcmp(key,"trust_native_hooks")||g_str_has_prefix(key,"hooks."))return TRUE;
+    if(!strcmp(key,"open_on")||!strcmp(key,"prompt_after_unlock")||!strcmp(key,"prompt_after_resume")||!strcmp(key,"close_on")||!strcmp(key,"force_close")||!strcmp(key,"trust_native_hooks")||g_str_has_prefix(key,"hooks.")||g_str_has_prefix(key,"native_scripts."))return TRUE;
     if(!strcmp(key,"cipher_file"))return TRUE;
     if(!strcmp(operation,"vault.close")&&!strcmp(key,"force"))return TRUE;
   }
@@ -1078,6 +1162,10 @@ static JsonNode *hidden_advanced_value(Form*form,const Spec*spec){
   JsonNode*original=strcmp(spec->kind,"password")?lookup(form->original,spec->key):NULL;
   return original?json_node_copy(original):field_default(spec);
 }
+static gboolean vault_needs_swap_choice(JsonObject *record){
+  const char *policy=str(record,"swap_policy");
+  return boolean(record,"swap_active")&&(!*policy||!strcmp(policy,"ask"));
+}
 /* These rules also define which fields may be sent to the service. Hidden
  * values from an earlier selection must never influence vault creation. */
 static gboolean vault_create_field_visible(const char *key,const char *auth,gboolean existing){
@@ -1107,9 +1195,8 @@ static void update_location_preview(GtkEditable *editable,gpointer data){
   (void)editable;Form*f=data;if(!f->location_preview)return;
   Field*name=find_field(f,"name"),*directory=find_field(f,"directory");
   const char*n=gtk_editable_get_text(GTK_EDITABLE(name->widget)),*d=gtk_editable_get_text(GTK_EDITABLE(directory->widget));
-  char*filename=g_str_has_suffix(n,".tomb")?g_strdup(n):g_strconcat(n,".tomb",NULL);
-  char*path=g_build_filename(d,filename,NULL);char*message=*n&&*d?g_strdup_printf("Encrypted container: %s",path):g_strdup("Choose a file name and storage folder to see the full .tomb path.");
-  gtk_label_set_text(f->location_preview,message);g_free(message);g_free(path);g_free(filename);
+  char*path=g_build_filename(d,n,NULL);char*message=*n&&*d?g_strdup_printf("Encrypted container: %s",path):g_strdup("Choose a file name and storage folder to see the full container path.");
+  gtk_label_set_text(f->location_preview,message);g_free(message);g_free(path);
 }
 /* Keep the usual case to one path choice without overwriting a custom
  * destination once the user has edited it. The preview describes both layers. */
@@ -1177,6 +1264,12 @@ static void update_form_visibility(GObject *object,GParamSpec *pspec,gpointer da
         }
         visible=names->len>0;if(visible){char *hint=g_strdup_printf("Also opens: %s. This entry is kept only until this unlock sequence ends.",names->str);gtk_label_set_text(f->hint,hint);g_free(hint);}g_string_free(names,TRUE);
       }
+    }
+    if(!strcmp(k,"swap_policy")&&!advanced_field(form->operation,k))
+      visible=vault_needs_swap_choice(form->original)&&strcmp(str(form->original,"action"),"rollback");
+    if(g_str_has_prefix(k,"native_scripts.")){
+      const char *state=str(form->original,"exec_hook_state");
+      visible=!strcmp(state,"missing")||!strcmp(state,"managed");
     }
     f->context_visible=visible;
     if(advanced_field(form->operation,k)&&form->advanced&&!gtk_check_button_get_active(form->advanced))visible=FALSE;
@@ -1341,6 +1434,9 @@ static void choose_drive(GtkButton*button,gpointer data){
   GtkWidget*close=gtk_button_new_with_label("Cancel");gtk_widget_set_halign(close,GTK_ALIGN_END);gtk_box_append(box,close);g_signal_connect(close,"clicked",G_CALLBACK(close_window),window);gtk_window_set_child(window,GTK_WIDGET(box));gtk_window_present(window);
 }
 static char *choice_label(const char *s){
+  if(!strcmp(s,"ask"))return g_strdup("Ask at the first unlock with active swap");
+  if(!strcmp(s,"ignore"))return g_strdup("Keep swap enabled (Tomb -f)");
+  if(!strcmp(s,"disable"))return g_strdup("Disable system swap and leave it off");
   if(!strcmp(s,"resume"))return g_strdup("Resume protection and verify files");
   if(!strcmp(s,"rollback"))return g_strdup("Restore the original location");
   if(!strcmp(s,"key"))return g_strdup("Passphrase (encrypted key file)");
@@ -1384,6 +1480,12 @@ static void form_entry_activated(GtkWidget *entry,gpointer data){
 }
 static Field *create_field(Form*form,const Spec*spec,JsonObject*record,GtkBox*content){
   Field*f=g_new0(Field,1);f->spec=spec;JsonNode*existing=lookup(record,spec->key);char *initial=existing?node_text(existing):g_strdup(spec->options?spec->options:"");
+  if(!strcmp(spec->key,"filename")&&!strcmp(form->operation,"vault.rename")&&*str(record,"file")){g_free(initial);initial=g_path_get_basename(str(record,"file"));}
+  if(g_str_has_prefix(spec->key,"native_scripts.")&&!*initial){
+    const char *old_key=!strcmp(spec->key,"native_scripts.open")?"hooks.open":"hooks.close";
+    JsonNode *old_path=lookup(record,old_key);
+    if(old_path&&JSON_NODE_HOLDS_VALUE(old_path)&&json_node_get_value_type(old_path)==G_TYPE_STRING){g_free(initial);initial=node_text(old_path);}
+  }
   if(!strcmp(spec->key,"auth")&&!strcmp(initial,"gpg")&&boolean(record,"require_token")){g_free(initial);initial=g_strdup("token");}
   GtkBox*row=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,5));f->row=GTK_WIDGET(row);gtk_box_append(content,GTK_WIDGET(row));
   GtkWidget*name=gtk_label_new_with_mnemonic(spec->label);f->name=GTK_LABEL(name);gtk_label_set_xalign(GTK_LABEL(name),0);gtk_widget_add_css_class(name,"heading");gtk_box_append(row,name);
@@ -1430,11 +1532,17 @@ static Field *create_field(Form*form,const Spec*spec,JsonObject*record,GtkBox*co
   if(!strcmp(spec->key,"size_gb")){GtkWidget*actual=label("","dim-label");gtk_box_append(row,actual);g_signal_connect(f->widget,"value-changed",G_CALLBACK(size_changed),actual);size_changed(GTK_SPIN_BUTTON(f->widget),actual);}
   g_free(initial);g_ptr_array_add(form->fields,f);return f;
 }
-static const char *vault_creation_error(JsonObject *params){
-  const char*name=str(params,"name"),*directory=str(params,"directory"),*auth=str(params,"auth");
+static const char *vault_filename_error(const char *name){
   if(!*name)return "Give your vault a name.";
   if(!strcmp(name,".")||!strcmp(name,"..")||strchr(name,'/'))return "Use a vault name without folder separators.";
   for(const char*p=name;*p;p++)if(g_ascii_iscntrl(*p))return "The vault name cannot contain control characters.";
+  if(g_utf8_strlen(name,-1)>200)return "Use a vault name of up to 200 characters.";
+  return NULL;
+}
+static const char *vault_creation_error(JsonObject *params){
+  const char*directory=str(params,"directory"),*auth=str(params,"auth");
+  const char*error=vault_filename_error(str(params,"name"));
+  if(error)return error;
   if(!*directory||!g_path_is_absolute(directory))return "Choose a storage folder for the encrypted vault file.";
   if(!g_file_test(directory,G_FILE_TEST_IS_DIR))return "The selected folder is unavailable. Choose an existing folder or connect its drive.";
   double size=decimal_size(params);
@@ -1472,6 +1580,19 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
   for(guint i=0;i<f->fields->len;i++){
     Field*field=g_ptr_array_index(f->fields,i);const Spec*s=field->spec;JsonNode*n=json_node_new(JSON_NODE_VALUE);
     if(s->key[0]=='_'){json_node_free(n);continue;}
+    if(g_str_has_prefix(s->key,"native_scripts.")){
+      if(!gtk_widget_get_visible(field->row)){json_node_free(n);continue;}
+      const char *event=s->key+strlen("native_scripts.");
+      JsonNode *original=lookup(f->original,s->key);
+      const char *saved=original&&JSON_NODE_HOLDS_VALUE(original)?json_node_get_string(original):"";
+      char *value=field_text(field);
+      JsonNode *legacy=lookup(f->original,!strcmp(event,"open")?"hooks.open":"hooks.close");
+      gboolean migrate=!*saved&&legacy&&JSON_NODE_HOLDS_VALUE(legacy)&&json_node_get_value_type(legacy)==G_TYPE_STRING&&*json_node_get_string(legacy);
+      if(migrate||g_strcmp0(value,saved)){
+        json_node_set_string(n,value);set_nested(params,s->key,n);
+      }else json_node_free(n);
+      g_free(value);continue;
+    }
     if(!gtk_widget_get_visible(field->row)){
       json_node_free(n);
       if(field->context_visible&&advanced_field(f->operation,s->key))set_nested(params,s->key,hidden_advanced_value(f,s));
@@ -1522,6 +1643,7 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
       if(!*id){gtk_label_set_text(f->error,"Select the vault whose encrypted container should be backed up.");valid=FALSE;}
     }
     if(g_str_has_prefix(f->operation,"vault."))normalize_vault_auth(params);
+    if(!strcmp(f->operation,"vault.rename")){const char*error=vault_filename_error(str(params,"filename"));if(error){gtk_label_set_text(f->error,error);valid=FALSE;}}
     if(!strcmp(f->operation,"vault.create")){const char*error=vault_creation_error(params);if(error){gtk_label_set_text(f->error,error);valid=FALSE;}}
     if(!strcmp(f->operation,"destination.save")){const char*error=destination_setup_error(params,f->original);if(error){gtk_label_set_text(f->error,error);valid=FALSE;}}
   }
@@ -1558,7 +1680,7 @@ static void open_form(App*app,const char*operation,const char*title,JsonObject*r
     json_object_set_string_member(f->base,"action",str(record,"action"));
   }
   gboolean creating=!strcmp(operation,"vault.create"),recovering=!strcmp(operation,"migration.recover");
-  gboolean compact=!strcmp(operation,"vault.open")||!strcmp(operation,"vault.close")||!strcmp(operation,"ui.fido-enroll")||recovering||specifications(operation)==empty_fields;
+  gboolean compact=!strcmp(operation,"vault.open")||!strcmp(operation,"vault.close")||!strcmp(operation,"ui.fido-enroll")||recovering||!strcmp(operation,"vault.rename")||specifications(operation)==empty_fields;
   GtkWindow*w=dialog_window(app,title,compact?540:720,compact?1:640);f->window=w;g_object_set_data_full(G_OBJECT(w),"form",f,form_free);g_signal_connect(w,"close-request",G_CALLBACK(form_close_requested),f);
   GtkBox*root=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,12));margin(GTK_WIDGET(root),24);append_text(root,title,"title-2");
   if(record&&*str(record,"name"))append_text(root,str(record,"name"),"dim-label");
@@ -1568,7 +1690,16 @@ static void open_form(App*app,const char*operation,const char*title,JsonObject*r
   if(has_advanced){f->advanced=GTK_CHECK_BUTTON(gtk_check_button_new_with_mnemonic("_Advanced options"));gtk_widget_set_tooltip_text(GTK_WIDGET(f->advanced),"Show optional technical settings. Basic mode uses defaults for new items and keeps saved settings when editing.");gtk_box_append(root,GTK_WIDGET(f->advanced));g_signal_connect(f->advanced,"notify::active",G_CALLBACK(update_form_visibility),f);}
   GtkWidget*scroll=gtk_scrolled_window_new();gtk_widget_set_vexpand(scroll,!compact);gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll),TRUE);gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),compact?500:560);GtkBox*content=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,18));margin(GTK_WIDGET(content),6);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),GTK_WIDGET(content));gtk_box_append(root,scroll);f->content=GTK_WIDGET(content);f->scroll=scroll;f->compact=compact;
   if(strstr(operation,".remove"))append_text(content,"This removes the registration and its managed automation. Your encrypted container or remote backup data will remain intact.",NULL);
-  else if(creating)append_text(content,"Create an empty encrypted .tomb file. Then unlock it and choose Protect a folder or file to move your data into it.",NULL);
+  else if(!strcmp(operation,"vault.rename"))append_text(content,str(record,"file"),"dim-label");
+  else if(creating)append_text(content,"Create an empty encrypted file. Then unlock it and choose Protect a folder or file to move your data into it.",NULL);
+  else if(!strcmp(operation,"vault.update")){
+    const char *state=str(record,"exec_hook_state");
+    if(strcmp(str(record,"status"),"open"))append_text(content,"Unlock the vault to configure the scripts that Tomb runs on open and close.","dim-label");
+    else if(!strcmp(state,"executable")||!strcmp(state,"non_executable")||!strcmp(state,"invalid"))
+      append_text(content,"This vault has a custom exec-hooks file. Edit it inside the vault to change its native lifecycle behavior.","dim-label");
+    else if(lookup(record,"hooks.open")||lookup(record,"hooks.close"))
+      append_text(content,"Review your previously configured scripts in Advanced options. Save them there to copy them into the vault, and enable Trust scripts to let Tomb run them.","dim-label");
+  }
   else if(!strcmp(operation,"migration.add")){
     append_text(content,"Your files move into this vault and stay available at their original location while unlocked. Locking reveals an empty placeholder; anything added there while locked stays outside the vault.",NULL);
     append_text(content,"OctoVault verifies the move automatically. Close applications using these files before continuing.","dim-label");
@@ -1604,7 +1735,7 @@ static void open_form(App*app,const char*operation,const char*title,JsonObject*r
   GtkBox*buttons=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,10));gtk_widget_set_halign(GTK_WIDGET(buttons),GTK_ALIGN_END);gtk_box_append(root,GTK_WIDGET(buttons));
   if(f->automatic){GtkWidget *stop=gtk_button_new_with_label("Cancel remaining");gtk_box_append(buttons,stop);g_signal_connect(stop,"clicked",G_CALLBACK(cancel_remaining_unlocks),f);}
   GtkWidget*cancel=gtk_button_new_with_mnemonic(f->automatic?"_Skip":"_Cancel");gtk_box_append(buttons,cancel);g_signal_connect(cancel,"clicked",G_CALLBACK(close_window),w);
-  GtkWidget*submit=gtk_button_new_with_mnemonic(creating?"_Create empty vault":!strcmp(operation,"migration.add")?"_Protect":!strcmp(operation,"migration.recover")?(!strcmp(str(record,"action"),"rollback")?"_Restore original location":"_Resume protection"):!strcmp(operation,"vault.open")?"_Unlock":!strcmp(operation,"vault.close")?"_Lock":!strcmp(operation,"ui.fido-enroll")?"_Register key":"_Continue");gtk_widget_add_css_class(submit,strstr(operation,".remove")||!strcmp(operation,"repository.prune")?"destructive-action":"suggested-action");gtk_box_append(buttons,submit);g_signal_connect(submit,"clicked",G_CALLBACK(submit_form),f);f->submit=submit;gtk_window_set_default_widget(w,submit);
+  GtkWidget*submit=gtk_button_new_with_mnemonic(creating?"_Create empty vault":!strcmp(operation,"vault.update")?"_Save":!strcmp(operation,"migration.add")?"_Protect":!strcmp(operation,"migration.recover")?(!strcmp(str(record,"action"),"rollback")?"_Restore original location":"_Resume protection"):!strcmp(operation,"vault.open")?"_Unlock":!strcmp(operation,"vault.close")?"_Lock":!strcmp(operation,"ui.fido-enroll")?"_Register key":!strcmp(operation,"vault.rename")?"_Save":"_Continue");gtk_widget_add_css_class(submit,strstr(operation,".remove")||!strcmp(operation,"repository.prune")?"destructive-action":"suggested-action");gtk_box_append(buttons,submit);g_signal_connect(submit,"clicked",G_CALLBACK(submit_form),f);f->submit=submit;gtk_window_set_default_widget(w,submit);
   gtk_window_set_child(w,GTK_WIDGET(root));gtk_window_present(w);
   for(guint i=0;i<f->fields->len;i++){Field *field=g_ptr_array_index(f->fields,i);if(gtk_widget_get_visible(field->row)&&!strcmp(field->spec->kind,"password")){gtk_widget_grab_focus(field->widget);break;}}
 }
@@ -1619,6 +1750,10 @@ static void vault_folder_opened(GObject*source,GAsyncResult*result,gpointer data
 static JsonArray *vault_protected_locations(JsonObject*record){
   JsonNode*n=record&&json_object_has_member(record,"protected_locations")?json_object_get_member(record,"protected_locations"):NULL;
   return n&&JSON_NODE_HOLDS_ARRAY(n)?json_node_get_array(n):NULL;
+}
+static gint vault_has_contents(JsonObject *record){
+  JsonNode *n=record&&json_object_has_member(record,"has_contents")?json_object_get_member(record,"has_contents"):NULL;
+  return n&&JSON_NODE_HOLDS_VALUE(n)&&json_node_get_value_type(n)==G_TYPE_BOOLEAN?json_node_get_boolean(n):-1;
 }
 static gboolean vault_status_unknown(JsonObject *record){return !strcmp(str(record,"status"),"unknown");}
 static const char *vault_status_notice(JsonObject *record){
@@ -1642,7 +1777,7 @@ static char *vault_browse_path(JsonObject*record){
 }
 static const char *vault_browse_label(JsonObject*record){
   JsonArray*locations=vault_protected_locations(record);
-  if(!locations||!json_array_get_length(locations))return "Open vault folder";
+  if(!locations||!json_array_get_length(locations))return vault_has_contents(record)==TRUE?"Browse files":"Open vault folder";
   for(guint i=0;i<json_array_get_length(locations);i++){
     JsonNode*n=json_array_get_element(locations,i);if(!JSON_NODE_HOLDS_OBJECT(n)||!boolean(json_node_get_object(n),"active"))return "Open vault folder";
   }
@@ -1723,7 +1858,8 @@ static JsonObject *migration_form_parameters(App*app,const char*vault,JsonObject
     for(guint i=0;i<json_array_get_length(vaults);i++){
       JsonNode*n=json_array_get_element(vaults,i);if(!JSON_NODE_HOLDS_OBJECT(n))continue;JsonObject*record=json_node_get_object(n);
       if(!strcmp(str(record,"id"),vault)){
-        const char*keys[]={"name","auth","execution_scope","status"};for(guint j=0;j<G_N_ELEMENTS(keys);j++)json_object_set_string_member(p,keys[j],str(record,keys[j]));break;
+        json_object_set_boolean_member(p,"swap_active",boolean(record,"swap_active"));
+        const char*keys[]={"name","auth","execution_scope","status","swap_policy"};for(guint j=0;j<G_N_ELEMENTS(keys);j++)json_object_set_string_member(p,keys[j],str(record,keys[j]));break;
       }
     }
   }
@@ -1792,7 +1928,7 @@ static void vault_created_window(App*app,JsonObject*record){
   append_text(content,"No files have been moved yet. Unlock this vault, then choose Protect a folder or file on its card. OctoVault creates the folder mappings for you; no custom scripts are needed.",NULL);
   const char*keys[]={"file","key_file","mountpoint"};const char*titles[]={"Encrypted container (your protected data)","Separate encrypted key file or carrier","Vault folder while unlocked"};
   for(guint i=0;i<G_N_ELEMENTS(keys);i++)if(*str(record,keys[i])){append_text(content,titles[i],"heading");GtkWidget*path=label(str(record,keys[i]),"dim-label");gtk_label_set_selectable(GTK_LABEL(path),TRUE);gtk_box_append(content,path);}
-  append_text(content,"The .tomb file stores your protected data. The separate key file or carrier unlocks it with your passphrase or OpenPGP key; it does not contain your documents.",NULL);
+  append_text(content,"The encrypted container stores your protected data. The separate key file or carrier unlocks it with your passphrase or OpenPGP key; it does not contain your documents.",NULL);
   GtkBox*buttons=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,10));gtk_widget_set_halign(GTK_WIDGET(buttons),GTK_ALIGN_END);gtk_box_append(root,GTK_WIDGET(buttons));GtkWidget*done=gtk_button_new_with_label("Done");gtk_box_append(buttons,done);g_signal_connect(done,"clicked",G_CALLBACK(close_window),w);
   if(!openpgp_auth(str(record,"auth"))){GtkWidget *fido=gtk_button_new_with_label("Add FIDO2 security key…");gtk_box_append(buttons,fido);g_signal_connect(fido,"clicked",G_CALLBACK(created_fido_clicked),app);}
   GtkWidget*unlock=gtk_button_new_with_label("Unlock vault…");gtk_widget_add_css_class(unlock,"suggested-action");gtk_box_append(buttons,unlock);g_signal_connect(unlock,"clicked",G_CALLBACK(created_unlock_clicked),app);gtk_window_set_child(w,GTK_WIDGET(root));gtk_window_present(w);
@@ -1830,13 +1966,24 @@ static void show_record(App*app,JsonObject*record,gint collection){
     if(*str(record,"last_opened_at")){char*last=g_strdup_printf("Last opened %s by %s",str(record,"last_opened_at"),str(record,"last_opened_by"));append_text(inside,last,"dim-label");g_free(last);}
     JsonArray*locations=vault_protected_locations(record);
     if(!strcmp(str(record,"status"),"open")){
-      if(locations&&!json_array_get_length(locations))append_text(inside,"No folders or files are linked to this vault. Locking it will not hide files in your normal folders. Choose Protect a folder or file to add them.",NULL);
-      else if(locations){
+      gint has_contents=vault_has_contents(record);
+      if(has_contents==TRUE)append_text(inside,"The vault contains files or folders.",NULL);
+      else if(has_contents==FALSE)append_text(inside,"The vault folder is empty.",NULL);
+      if(locations&&!json_array_get_length(locations)){
+        append_text(inside,has_contents==FALSE?"Copy files into the vault folder, or protect a folder or file at its existing location.":"No home-directory mappings are configured in bind-hooks.","dim-label");
+      }else if(locations){
         for(guint i=0;i<json_array_get_length(locations);i++){
           JsonNode*n=json_array_get_element(locations,i);if(!JSON_NODE_HOLDS_OBJECT(n))continue;JsonObject*location=json_node_get_object(n);gboolean active=boolean(location,"active");
-          char*message=g_strdup_printf("%s: %s",active?"Protected location":"Folder link needs attention",str(location,"source"));append_text(inside,message,active?"dim-label":"warning");g_free(message);
+          char*message=g_strdup_printf("%s: %s",active?"Mounted home location":"Configured home location (currently unmounted)",str(location,"source"));append_text(inside,message,active?"dim-label":"warning");g_free(message);
         }
-      }else append_text(inside,"Linked folders could not be read. Check Folder protection & recovery.","warning");
+      }else append_text(inside,"Home-directory mappings could not be read. Check bind-hooks in the vault folder.","warning");
+      const char *hook=str(record,"exec_hook_state");
+      if(!strcmp(hook,"executable")||!strcmp(hook,"managed"))
+        append_text(inside,"Native exec-hooks script present.","dim-label");
+      else if(!strcmp(hook,"non_executable"))
+        append_text(inside,"The exec-hooks file needs execute permission to run.","warning");
+      else if(!strcmp(hook,"invalid"))
+        append_text(inside,"The exec-hooks path could not be inspected as a regular file.","warning");
     }
     if(json_object_has_member(record,"pending_migrations")&&JSON_NODE_HOLDS_ARRAY(json_object_get_member(record,"pending_migrations"))&&json_array_get_length(json_object_get_array_member(record,"pending_migrations"))){
       append_text(inside,"Folder protection needs attention. Some files may still be at their original location or in a retained temporary folder.","warning");
@@ -1865,9 +2012,12 @@ static void show_record(App*app,JsonObject*record,gint collection){
     if(opened)gtk_box_append(buttons,action_button(app,vault_browse_label(record),"ui.browse-vault",record,!strcmp(vault_browse_label(record),"Browse files")?"suggested-action":NULL));
     else{GtkWidget*unlock=action_button(app,"Unlock","vault.open",record,"suggested-action");gtk_widget_set_sensitive(unlock,!unknown);if(unknown)gtk_widget_set_tooltip_text(unlock,"Refresh this vault's status after the current operation finishes.");gtk_box_append(buttons,unlock);}
     GtkWidget*lock=action_button(app,"Lock","vault.close",record,NULL);gtk_widget_set_sensitive(lock,opened||unknown);gtk_box_append(buttons,lock);
-    GtkWidget*protect=action_button(app,"Protect a folder or file…","migration.add",record,opened&&vault_protected_locations(record)&&!json_array_get_length(vault_protected_locations(record))?"suggested-action":NULL);gtk_widget_set_sensitive(protect,opened);if(!opened)gtk_widget_set_tooltip_text(protect,unknown?"Refresh this vault's status before protecting a folder or file.":"Unlock this vault before protecting a folder or file.");gtk_box_append(buttons,protect);
-    add_menu_action(menu,app,"Details","vault.get",record);add_menu_action(menu,app,"Automation & scripts…","vault.update",record);
+    GtkWidget*protect=action_button(app,"Protect a folder or file…","migration.add",record,opened&&vault_has_contents(record)==FALSE&&vault_protected_locations(record)&&!json_array_get_length(vault_protected_locations(record))?"suggested-action":NULL);gtk_widget_set_sensitive(protect,opened);if(!opened)gtk_widget_set_tooltip_text(protect,unknown?"Refresh this vault's status before protecting a folder or file.":"Unlock this vault before protecting a folder or file.");gtk_box_append(buttons,protect);
+    add_menu_action(menu,app,"Details","vault.get",record);add_menu_action(menu,app,"Vault settings…","vault.update",record);
     if(!openpgp_auth(str(record,"auth")))add_menu_action(menu,app,has_fido(record)?"Replace FIDO2 security key…":"Add FIDO2 security key…","ui.fido-enroll",record);
+    GtkWidget*rename=action_button(app,"Change Tomb Name…","vault.rename",record,"flat");
+    gtk_widget_set_sensitive(rename,!strcmp(str(record,"status"),"closed")||!strcmp(str(record,"status"),"incomplete"));
+    gtk_widget_set_tooltip_text(rename,"Rename the encrypted container while the vault is closed.");gtk_box_append(menu,rename);
     add_menu_action(menu,app,"Change passphrase…","vault.passwd",record);add_menu_action(menu,app,"Replace key…","vault.setkey",record);add_menu_action(menu,app,"Export key…","vault.key-export",record);add_menu_action(menu,app,"Increase capacity…","vault.resize",record);
     add_menu_action(menu,app,"Folder protection & recovery","migration.list",record);add_menu_action(menu,app,"Build search index","vault.index",record);add_menu_action(menu,app,"Search protected files…","vault.search",record);add_menu_action(menu,app,"Remove registration…","vault.remove",record);
   }else if(collection==1){
@@ -2058,7 +2208,7 @@ static JsonObject *registered_vault(App *app,const char *id){
 static gboolean unlock_registered(App*app,const char*id){
   JsonObject *record=registered_vault(app,id);if(!record)return FALSE;
   if(!strcmp(str(record,"status"),"open")){g_idle_add(drain_unlocks,app);return TRUE;}
-  if(app->shared_password&&app->shared_vaults&&g_hash_table_contains(app->shared_vaults,id)&&!openpgp_auth(str(record,"auth"))){
+  if(app->shared_password&&app->shared_vaults&&g_hash_table_contains(app->shared_vaults,id)&&!vault_needs_swap_choice(record)&&!openpgp_auth(str(record,"auth"))){
     JsonObject *params=json_object_new();json_object_set_string_member(params,"id",id);json_object_set_string_member(params,"password",app->shared_password);g_hash_table_remove(app->shared_vaults,id);start_operation(app,"vault.open",params,"Unlock vault",-1,FALSE);wipe((char *)str(params,"password"));json_object_unref(params);
   }else{app->automatic_prompt=TRUE;g_free(app->current_unlock);app->current_unlock=g_strdup(id);open_form(app,"vault.open","Unlock vault",record);}
   return TRUE;
@@ -2087,10 +2237,10 @@ static void smoke_label_text(GtkWidget*widget,GString*text){
 }
 static void smoke_unlinked_vault_card(App*app){
   JsonObject*record=json_object_new();json_object_set_string_member(record,"id","sample-documents-vault");json_object_set_string_member(record,"name","Documents vault");json_object_set_string_member(record,"status","open");json_object_set_string_member(record,"execution_scope","system");json_object_set_string_member(record,"auth","key");
-  json_object_set_string_member(record,"file","/home/example/Documents_vault.tomb");json_object_set_string_member(record,"mountpoint","/home/example/.local/share/octovault/mounts/sample-documents-vault");json_object_set_array_member(record,"protected_locations",json_array_new());
+  json_object_set_string_member(record,"file","/home/example/Documents_vault.tomb");json_object_set_string_member(record,"mountpoint","/home/example/.local/share/octovault/mounts/sample-documents-vault");json_object_set_array_member(record,"protected_locations",json_array_new());json_object_set_boolean_member(record,"has_contents",FALSE);
   JsonObject*usage=json_object_new();json_object_set_int_member(usage,"total",9700000000LL);json_object_set_int_member(usage,"available",9200000000LL);json_object_set_object_member(record,"usage",usage);
   JsonArray*vaults=json_array_new();json_array_add_object_element(vaults,record);if(app->collections[0])json_node_free(app->collections[0]);app->collections[0]=json_node_new(JSON_NODE_ARRAY);json_node_take_array(app->collections[0],vaults);gtk_toggle_button_set_active(app->navigation[1],TRUE);
-  GString*text=g_string_new(NULL);smoke_label_text(GTK_WIDGET(app->body),text);const char*protection=strstr(text->str,"No folders or files are linked to this vault."),*capacity=strstr(text->str,"Space available for files:");g_assert_nonnull(protection);g_assert_nonnull(capacity);g_assert_true(protection<capacity);g_assert_null(strstr(text->str," available of "));g_assert_nonnull(strstr(text->str,"This number does not show whether a folder is protected."));g_string_free(text,TRUE);
+  GString*text=g_string_new(NULL);smoke_label_text(GTK_WIDGET(app->body),text);const char*protection=strstr(text->str,"The vault folder is empty."),*capacity=strstr(text->str,"Space available for files:");g_assert_nonnull(protection);g_assert_nonnull(capacity);g_assert_true(protection<capacity);g_assert_null(strstr(text->str," available of "));g_assert_nonnull(strstr(text->str,"This number does not show whether a folder is protected."));g_string_free(text,TRUE);
 }
 static void smoke_unknown_vault_card(App *app){
   GtkBox *saved_body=app->body;app->body=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,0));g_object_ref_sink(app->body);
@@ -2113,6 +2263,21 @@ static void smoke_action_menu(App*app){
   g_assert_cmpint(scroll_min,>=,menu_min);g_assert_cmpint(scroll_natural,>=,menu_natural);g_assert_cmpint(scroll_natural,>=,260);
   GtkPolicyType horizontal,vertical;gtk_scrolled_window_get_policy(GTK_SCROLLED_WINDOW(scroll),&horizontal,&vertical);
   g_assert_cmpint(horizontal,==,GTK_POLICY_NEVER);g_assert_cmpint(vertical,==,GTK_POLICY_AUTOMATIC);g_object_unref(scroll);
+}
+static void smoke_vault_rename(App*app){
+  JsonObject*record=json_object_new();
+  json_object_set_string_member(record,"id","rename-fixture");
+  json_object_set_string_member(record,"file","/old vault/Personal.tomb");
+  json_object_set_string_member(record,"execution_scope","personal");
+  open_form(app,"vault.rename","Change Tomb Name",record);
+  GListModel*windows=gtk_window_get_toplevels();GtkWindow*w=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);
+  Form*f=g_object_get_data(G_OBJECT(w),"form");Field*name=find_field(f,"filename");
+  g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(name->widget)),==,"Personal.tomb");
+  gtk_editable_set_text(GTK_EDITABLE(name->widget),"Personal");
+  gboolean accepted=FALSE;JsonObject*params=form_parameters(f,&accepted);
+  g_assert_true(accepted);g_assert_cmpstr(str(params,"id"),==,"rename-fixture");
+  g_assert_cmpstr(str(params,"filename"),==,"Personal");json_object_unref(params);
+  gtk_window_destroy(w);g_object_unref(w);json_object_unref(record);
 }
 static void smoke_protection_form(App*app){
   open_form(app,"migration.add","Protect a folder or file",NULL);GListModel*windows=gtk_window_get_toplevels();GtkWindow*w=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);Form*f=g_object_get_data(G_OBJECT(w),"form");Field*source=find_field(f,"source"),*relative=find_field(f,"relative");
@@ -2147,6 +2312,9 @@ static void smoke_vault_creation(Form*f){
   GError*error=NULL;char*sample_path=NULL;int fd=g_file_open_tmp("octovault-ui-XXXXXX",&sample_path,&error);g_assert_no_error(error);g_assert_cmpint(fd,>=,0);g_assert_true(g_close(fd,&error));g_assert_no_error(error);
   gtk_editable_set_text(GTK_EDITABLE(find_field(f,"name")->widget),"Personal");
   gtk_editable_set_text(GTK_EDITABLE(find_field(f,"directory")->widget),g_get_tmp_dir());
+  char*expected=g_build_filename(g_get_tmp_dir(),"Personal",NULL);
+  char*preview=g_strdup_printf("Encrypted container: %s",expected);
+  g_assert_cmpstr(gtk_label_get_text(f->location_preview),==,preview);g_free(preview);g_free(expected);
   gtk_editable_set_text(GTK_EDITABLE(find_field(f,"key_file")->widget),sample_path);
   gtk_editable_set_text(GTK_EDITABLE(find_field(f,"image_source")->widget),sample_path);
   gtk_editable_set_text(GTK_EDITABLE(find_field(f,"recipient")->widget),"1111111111111111111111111111111111111111!");
@@ -2250,7 +2418,7 @@ static int command_line(GApplication*application,GApplicationCommandLine*command
     for(guint i=0;i<6;i++)gtk_toggle_button_set_active(app->navigation[i],TRUE);
     const char *ops[]={"vault.create","vault.import","vault.update","vault.open","vault.close","vault.resize","vault.passwd","vault.setkey","vault.key-export","vault.search","migration.add","destination.save","repository.create","repository.import","repository.check","repository.files","repository.find","repository.diff","repository.restore","repository.forget","repository.password","repository.copy","backup.save"};
     for(guint i=0;i<G_N_ELEMENTS(ops);i++){open_form(app,ops[i],ops[i],NULL);GListModel*windows=gtk_window_get_toplevels();guint count=g_list_model_get_n_items(windows);if(count>1){GtkWindow*w=g_list_model_get_item(windows,count-1);if(w!=app->window){if(!strcmp(ops[i],"vault.create"))smoke_vault_creation(g_object_get_data(G_OBJECT(w),"form"));gtk_window_destroy(w);}g_object_unref(w);}}
-    smoke_shared_and_fido_forms(app);smoke_compact_forms(app);smoke_advanced_defaults(app);smoke_protection_form(app);smoke_recovery_form(app);smoke_action_menu(app);backup_setup_smoke(app);smoke_access_lifecycle(app);smoke_unknown_vault_card(app);
+    smoke_shared_and_fido_forms(app);smoke_compact_forms(app);smoke_advanced_defaults(app);smoke_vault_rename(app);smoke_protection_form(app);smoke_recovery_form(app);smoke_action_menu(app);backup_setup_smoke(app);smoke_access_lifecycle(app);smoke_unknown_vault_card(app);
     gtk_toggle_button_set_active(app->navigation[0],TRUE);
     if(app->screenshot_vault)smoke_unlinked_vault_card(app);
     if(app->screenshot_unlock||app->screenshot_lock){
@@ -2271,7 +2439,7 @@ static int command_line(GApplication*application,GApplicationCommandLine*command
     }
     if(app->screenshot_menu){
       app->screenshot_window=dialog_window(app,"Vault actions",440,620);GtkBox*box=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,12));margin(GTK_WIDGET(box),24);append_text(box,"Documents vault","title-2");append_text(box,"More actions","dim-label");GtkBox*menu=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,2));margin(GTK_WIDGET(menu),6);
-      const char*items[]={"Details","Automation & scripts…","Change passphrase…","Replace key…","Export key…","Increase capacity…","Folder protection & recovery","Recover interrupted protection…","Build search index","Search protected files…","Remove registration…"};for(guint i=0;i<G_N_ELEMENTS(items);i++)add_menu_action(menu,app,items[i],"vault.get",NULL);gtk_box_append(box,action_menu_scroll(menu));gtk_window_set_child(app->screenshot_window,GTK_WIDGET(box));gtk_window_present(app->screenshot_window);
+      const char*items[]={"Details","Vault settings…","Change passphrase…","Replace key…","Export key…","Increase capacity…","Folder protection & recovery","Recover interrupted protection…","Build search index","Search protected files…","Remove registration…"};for(guint i=0;i<G_N_ELEMENTS(items);i++)add_menu_action(menu,app,items[i],"vault.get",NULL);gtk_box_append(box,action_menu_scroll(menu));gtk_window_set_child(app->screenshot_window,GTK_WIDGET(box));gtk_window_present(app->screenshot_window);
     }
     if(app->screenshot_window&&app->screenshot_advanced){Form*f=g_object_get_data(G_OBJECT(app->screenshot_window),"form");if(f&&f->advanced)gtk_check_button_set_active(f->advanced,TRUE);}
     g_timeout_add(300,smoke_finished,app);
@@ -2300,6 +2468,8 @@ int main(int argc,char**argv){
   g_signal_connect(app->application,"activate",G_CALLBACK(activate),app);g_signal_connect(app->application,"command-line",G_CALLBACK(command_line),app);
   int status=g_application_run(G_APPLICATION(app->application),argc,argv);clear_shared_unlock(app);
   GListModel *windows=gtk_window_get_toplevels();for(guint i=0;i<g_list_model_get_n_items(windows);i++){GtkWindow *window=g_list_model_get_item(windows,i);Form *form=g_object_get_data(G_OBJECT(window),"form");if(form){form->dismissed=TRUE;clear_form_secrets(form);if(form->fido_process)g_subprocess_force_exit(form->fido_process);}g_object_unref(window);}
+  if(app->vault_monitor_refresh)g_source_remove(app->vault_monitor_refresh);
+  g_clear_pointer(&app->vault_monitors,g_hash_table_unref);
   g_object_unref(app->application);
   /* Process exit also terminates background polling threads; the service owns jobs. */
   return status;

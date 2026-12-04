@@ -20,11 +20,17 @@ cc -std=c11 -O2 -Wall -Wextra src/service/steghide.c -o build/steghide -lutil
 read -r -a glib_cflags <<<"$(pkg-config --cflags glib-2.0)"
 read -r -a glib_libs <<<"$(pkg-config --libs glib-2.0)"
 cc -std=c11 -O2 -Wall -Wextra "${glib_cflags[@]}" src/service/text-carrier.c -o build/text-carrier "${glib_libs[@]}"
-install -d /usr/libexec/octovault /usr/share/octovault/cloak-ciphers /dev/mapper
+install -d /usr/lib/octovault /usr/libexec/octovault /usr/share/octovault/cloak-ciphers /dev/mapper
 install -m 0755 build/pinentry-octovault /usr/bin/pinentry-octovault
 install -m 0755 build/steghide /usr/libexec/octovault/steghide
 install -m 0755 build/text-carrier /usr/libexec/octovault/text-carrier
+install -m 0644 lib/octovault/*.sh lib/octovault/*.zsh /usr/lib/octovault/
 install -m 0644 data/cloak-ciphers/words /usr/share/octovault/cloak-ciphers/words
 test -c /dev/mapper/control || mknod /dev/mapper/control c 10 236
 bash scripts/test-tomb-capabilities.sh
+# The workspace is an ext4-backed host bind mount on the disposable runner.
+# A swap file on the container's writable overlay cannot be activated by Linux.
+OCTOVAULT_TEST_SWAP_DIR=$(mktemp -d "$PWD/.ci-swap.XXXXXXXX")
+export OCTOVAULT_TEST_SWAP_DIR
+trap 'rmdir -- "$OCTOVAULT_TEST_SWAP_DIR"' EXIT
 bash tests/test-vault.sh --integration
