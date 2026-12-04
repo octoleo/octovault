@@ -462,6 +462,17 @@ static void test_protected_location_browsing(void)
     json_object_unref(record);g_assert_cmpint(g_unlink(file),==,0);g_assert_cmpint(g_rmdir(documents),==,0);g_assert_cmpint(g_rmdir(container),==,0);g_assert_cmpint(g_rmdir(base),==,0);g_free(file);g_free(documents);g_free(container);g_free(base);
 }
 
+static void wait_for_vault_change(App *app)
+{
+    gint64 deadline=g_get_monotonic_time()+3*G_TIME_SPAN_SECOND;
+    while(!app->vault_monitor_refresh&&g_get_monotonic_time()<deadline){
+        g_main_context_iteration(NULL,FALSE);
+        g_usleep(1000);
+    }
+    g_assert_cmpuint(app->vault_monitor_refresh,!=,0);
+    g_clear_handle_id(&app->vault_monitor_refresh,g_source_remove);
+}
+
 static void test_live_vault_monitor(void)
 {
     App app={0};
@@ -484,13 +495,7 @@ static void test_live_vault_monitor(void)
     char *file=g_build_filename(path,"bind-hooks",NULL);
     g_assert_true(g_file_set_contents(file,"Documents Documents\n",-1,&error));
     g_assert_no_error(error);
-    gint64 deadline=g_get_monotonic_time()+3*G_TIME_SPAN_SECOND;
-    while(!app.vault_monitor_refresh&&g_get_monotonic_time()<deadline){
-        g_main_context_iteration(NULL,FALSE);
-        g_usleep(1000);
-    }
-    g_assert_cmpuint(app.vault_monitor_refresh,!=,0);
-    g_clear_handle_id(&app.vault_monitor_refresh,g_source_remove);
+    wait_for_vault_change(&app);
     json_object_set_string_member(record,"status","unknown");
     json_object_set_string_member(record,"status_reason","operation_in_progress");
     watch_open_vaults(&app,records);
@@ -506,6 +511,37 @@ static void test_live_vault_monitor(void)
     g_assert_cmpint(g_unlink(file),==,0);
     g_assert_cmpint(g_rmdir(path),==,0);
     g_free(file);g_free(path);
+}
+
+static void test_managed_script_monitor(void)
+{
+    App app={0};GError *error=NULL;
+    char *path=g_dir_make_tmp("octovault-scripts-monitor-XXXXXX",&error);
+    g_assert_no_error(error);
+    char *parent=g_build_filename(path,".octovault",NULL);
+    char *directory=g_build_filename(parent,"scripts.abcdefghij",NULL);
+    char *file=g_build_filename(directory,"open",NULL);
+    g_assert_cmpint(g_mkdir_with_parents(directory,0700),==,0);
+    g_assert_true(g_file_set_contents(file,"#!/bin/sh\n",-1,&error));
+    g_assert_no_error(error);
+    JsonObject *record=json_object_new();
+    json_object_set_string_member(record,"status","open");
+    json_object_set_string_member(record,"mountpoint",path);
+    json_object_set_string_member(record,"native_script_folder","scripts.abcdefghij");
+    JsonArray *records=json_array_new();
+    json_array_add_object_element(records,record);
+    watch_open_vaults(&app,records);
+    g_assert_cmpuint(g_hash_table_size(app.vault_monitors),==,3);
+    g_clear_handle_id(&app.vault_monitor_refresh,g_source_remove);
+    g_assert_cmpint(g_chmod(file,0700),==,0);
+    wait_for_vault_change(&app);
+    g_hash_table_unref(app.vault_monitors);
+    json_array_unref(records);
+    g_assert_cmpint(g_unlink(file),==,0);
+    g_assert_cmpint(g_rmdir(directory),==,0);
+    g_assert_cmpint(g_rmdir(parent),==,0);
+    g_assert_cmpint(g_rmdir(path),==,0);
+    g_free(file);g_free(directory);g_free(parent);g_free(path);
 }
 
 static void test_fido_and_shared_key_contract(void)
@@ -614,6 +650,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/login-unlock-authorization",test_login_unlock_authorization_contract);
     g_test_add_func("/ui/protected-location-browsing",test_protected_location_browsing);
     g_test_add_func("/ui/live-vault-monitor",test_live_vault_monitor);
+    g_test_add_func("/ui/managed-script-monitor",test_managed_script_monitor);
     g_test_add_func("/ui/migration-recovery-contract",test_migration_recovery_contract);
     g_test_add_func("/ui/request-round-trip", test_request_round_trip);
     g_test_add_func("/ui/nested-policies", test_nested_policies);

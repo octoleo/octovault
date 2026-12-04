@@ -662,18 +662,35 @@ static gboolean refresh_changed_vaults(gpointer data) {
 
 static void vault_directory_changed(GFileMonitor *monitor,GFile *file,GFile *other,
                                    GFileMonitorEvent event,gpointer data) {
-  (void)monitor;(void)other;
+  (void)other;
   App *app=data;
   if(event==G_FILE_MONITOR_EVENT_PRE_UNMOUNT)return;
   if(event==G_FILE_MONITOR_EVENT_CHANGED||event==G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT||
      event==G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED){
     char *name=g_file_get_basename(file);
-    gboolean metadata=g_strcmp0(name,"bind-hooks")==0||g_strcmp0(name,"exec-hooks")==0;
+    gboolean metadata=g_object_get_data(G_OBJECT(monitor),"script-directory")||
+      g_strcmp0(name,"bind-hooks")==0||g_strcmp0(name,"exec-hooks")==0;
     g_free(name);
     if(!metadata)return;
   }
   if(!app->vault_monitor_refresh)
     app->vault_monitor_refresh=g_timeout_add(400,refresh_changed_vaults,app);
+}
+
+static void watch_vault_directory(App *app,GHashTable *current,const char *path,gboolean scripts) {
+  GFileMonitor *monitor=app->vault_monitors?g_hash_table_lookup(app->vault_monitors,path):NULL;
+  if(monitor&&!g_file_monitor_is_cancelled(monitor))g_object_ref(monitor);
+  else{
+    GFile *directory=g_file_new_for_path(path);
+    monitor=g_file_monitor_directory(directory,G_FILE_MONITOR_WATCH_MOUNTS,NULL,NULL);
+    g_object_unref(directory);
+    if(!monitor)return;
+    g_object_set_data(G_OBJECT(monitor),"script-directory",GINT_TO_POINTER(scripts));
+    g_signal_connect(monitor,"changed",G_CALLBACK(vault_directory_changed),app);
+    /* Cover a change between the service's snapshot and installation of the watch. */
+    if(!app->vault_monitor_refresh)app->vault_monitor_refresh=g_timeout_add(400,refresh_changed_vaults,app);
+  }
+  g_hash_table_replace(current,g_strdup(path),monitor);
 }
 
 static void watch_open_vaults(App *app,JsonArray *records) {
@@ -695,17 +712,18 @@ static void watch_open_vaults(App *app,JsonArray *records) {
       }
       continue;
     }
-    if(monitor&&!g_file_monitor_is_cancelled(monitor))g_object_ref(monitor);
-    else{
-      GFile *directory=g_file_new_for_path(path);
-      monitor=g_file_monitor_directory(directory,G_FILE_MONITOR_WATCH_MOUNTS,NULL,NULL);
-      g_object_unref(directory);
-      if(!monitor)continue;
-      g_signal_connect(monitor,"changed",G_CALLBACK(vault_directory_changed),app);
-      /* Cover a change between the service's snapshot and installation of the watch. */
-      if(!app->vault_monitor_refresh)app->vault_monitor_refresh=g_timeout_add(400,refresh_changed_vaults,app);
+    watch_vault_directory(app,current,path,FALSE);
+    const char *folder=str(record,"native_script_folder");
+    if(!g_str_has_prefix(folder,"scripts.")||strchr(folder,'/'))continue;
+    char *parent=g_build_filename(path,".octovault",NULL);
+    if(!g_file_test(parent,G_FILE_TEST_IS_SYMLINK)&&g_file_test(parent,G_FILE_TEST_IS_DIR)){
+      watch_vault_directory(app,current,parent,TRUE);
+      char *directory=g_build_filename(parent,folder,NULL);
+      if(!g_file_test(directory,G_FILE_TEST_IS_SYMLINK)&&g_file_test(directory,G_FILE_TEST_IS_DIR))
+        watch_vault_directory(app,current,directory,TRUE);
+      g_free(directory);
     }
-    g_hash_table_replace(current,g_strdup(path),monitor);
+    g_free(parent);
   }
   g_clear_pointer(&app->vault_monitors,g_hash_table_unref);
   app->vault_monitors=current;
@@ -2439,7 +2457,7 @@ static int command_line(GApplication*application,GApplicationCommandLine*command
     }
     if(app->screenshot_menu){
       app->screenshot_window=dialog_window(app,"Vault actions",440,620);GtkBox*box=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,12));margin(GTK_WIDGET(box),24);append_text(box,"Documents vault","title-2");append_text(box,"More actions","dim-label");GtkBox*menu=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,2));margin(GTK_WIDGET(menu),6);
-      const char*items[]={"Details","Vault settings…","Change passphrase…","Replace key…","Export key…","Increase capacity…","Folder protection & recovery","Recover interrupted protection…","Build search index","Search protected files…","Remove registration…"};for(guint i=0;i<G_N_ELEMENTS(items);i++)add_menu_action(menu,app,items[i],"vault.get",NULL);gtk_box_append(box,action_menu_scroll(menu));gtk_window_set_child(app->screenshot_window,GTK_WIDGET(box));gtk_window_present(app->screenshot_window);
+      const char*items[]={"Details","Vault settings…","Change Tomb Name…","Change passphrase…","Replace key…","Export key…","Increase capacity…","Folder protection & recovery","Recover interrupted protection…","Build search index","Search protected files…","Remove registration…"};for(guint i=0;i<G_N_ELEMENTS(items);i++)add_menu_action(menu,app,items[i],"vault.get",NULL);gtk_box_append(box,action_menu_scroll(menu));gtk_window_set_child(app->screenshot_window,GTK_WIDGET(box));gtk_window_present(app->screenshot_window);
     }
     if(app->screenshot_window&&app->screenshot_advanced){Form*f=g_object_get_data(G_OBJECT(app->screenshot_window),"form");if(f&&f->advanced)gtk_check_button_set_active(f->advanced,TRUE);}
     g_timeout_add(300,smoke_finished,app);

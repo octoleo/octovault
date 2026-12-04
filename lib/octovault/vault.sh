@@ -891,28 +891,10 @@ ov_vault_bind_snapshot() {
     printf '%s' "$data"
 }
 
-# Native Tomb supports escaped spaces, not shell expansion or evaluation.
-ov_vault_read_binds() {
-    local hook=$1 line token char i snapshot
-    local -a fields
-    snapshot=$(ov_vault_bind_snapshot "$hook") || return 1
-    while IFS= read -r line || [[ -n $line ]]; do
-        [[ -n $line && $line != \#* ]] || continue
-        fields=(); token=''
-        for ((i=0;i<${#line};i++)); do
-            char=${line:i:1}
-            if [[ $char == \\ && ${line:i+1:1} == ' ' ]]; then
-                token+=' '; ((i+=1)); continue
-            elif [[ $char == ' ' || $char == $'\t' ]]; then
-                [[ -z $token ]] || { fields+=("$token"); token=''; }
-            else token+=$char
-            fi
-        done
-        [[ -z $token ]] || fields+=("$token")
-        [[ ${#fields[@]} == 2 ]] || return 1
-        printf '%s\0%s\0' "${fields[0]}" "${fields[1]}"
-    done <<< "$snapshot"
-}
+ov_vault_read_binds() (
+    set -o pipefail
+    ov_vault_bind_snapshot "$1" | zsh -f "${BASH_SOURCE[0]%/*}/tomb-bind-compat.zsh" --inspect
+)
 
 # Export only the callback context, never the vault's credentials or the
 # original request. Local exported variables in the caller limit its lifetime.

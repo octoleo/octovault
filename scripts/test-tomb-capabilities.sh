@@ -32,14 +32,21 @@ zsh -f -c '
     source /usr/bin/tomb source || exit 1
     source "$1" || exit 1
     HOME="$2/home" mnt="$2/mount"
-    mkdir -p "$HOME/Bind Destination" "$mnt/Source Records" || exit 1
-    print -r -- "Source\\ Records Bind\\ Destination" > "$mnt/bind-hooks"
+    mkdir -p "$HOME/Bind Destination" "$HOME/Old" "$HOME/Group" "$HOME/Single" \
+        "$mnt/Source Records" "$mnt/#" "$mnt/Single" || exit 1
+    print -rl -- "Source\ Records Old" "# Group other words" "Single" \
+        "Source\ Records Bind\ Destination extra" > "$mnt/bind-hooks"
     _sudo() {
-        [[ $# == 5 && $1 == mount && $2 == -o && $3 == bind,* &&
-           $4 == "$mnt/Source Records" && $5 == "$HOME/Bind Destination" ]] || exit 1
-        print -r -- mounted > "$mnt/request"
+        [[ $# == 5 && $1 == mount && $2 == -o && $3 == bind,* ]] || exit 1
+        print -r -- "${4#"$mnt/"} -> ${5#"$HOME/"}" >> "$mnt/request"
     }
-    exec_safe_bind_hooks "$mnt" && [[ -f "$mnt/request" ]]
+    exec_safe_bind_hooks "$mnt" || exit 1
+    zsh -f "$1" --inspect < "$mnt/bind-hooks" | {
+        while IFS= read -r -d "" src && IFS= read -r -d "" dst; do
+            print -r -- "$src -> $dst"
+        done
+    } > "$mnt/inventory"
+    [[ $(wc -l < "$mnt/request") == 3 ]] && diff <(sort "$mnt/request") <(sort "$mnt/inventory")
 ' octovault-capabilities "$project/lib/octovault/tomb-bind-compat.zsh" "$work"
 printf 'Synthetic encrypted-key test bytes\n\000\001\377\n' >"$work/key"
 "$helper" encode "$work/key" "$cipher" "$work/cloaked.txt"
