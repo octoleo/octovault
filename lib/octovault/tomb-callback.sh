@@ -16,12 +16,16 @@ case $1 in
         ov_vault_expose "$OV_TOMB_RECORD"
         ;;
     snapshot) ov_vault_bind_snapshot "$OV_TOMB_PUBLIC/bind-hooks" ;;
-    bind) ov_vault_native_bind "$OV_TOMB_PUBLIC" "$2" "$3" ;;
+    bind)
+        [[ $2 == "$OV_TOMB_PUBLIC/"* && $3 == "$OV_HOME/"* ]] || exit 1
+        /usr/libexec/octovault/tomb-mount bind "$OV_TOMB_ENGINE" "$OV_USER" "${2#"$OV_TOMB_PUBLIC/"}" "${3#"$OV_HOME/"}"
+        ov_vault_mount_safe "$3"
+        ;;
     unbind)
         engine=$(findmnt -rn --mountpoint "$OV_TOMB_ENGINE" --output SOURCE) || exit 1
         mounted=$(findmnt -rn --mountpoint "$2" --output SOURCE) || exit 1
         [[ $engine == /dev/mapper/tomb.* && ${mounted%%\[*} == "$engine" && $2 != "$OV_TOMB_ENGINE" ]] || exit 1
-        umount -- "$2"
+        /usr/libexec/octovault/tomb-mount unbind "$OV_TOMB_ENGINE" "$2"
         ;;
     exec)
         ov_vault_is_exposed "$OV_TOMB_RECORD" && ov_vault_mount_safe "$OV_TOMB_PUBLIC" || exit 1

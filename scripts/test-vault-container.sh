@@ -15,6 +15,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
     ca-certificates build-essential pkg-config libglib2.0-dev tomb cryptsetup-bin jq rsync pinentry-curses \
     gnupg scdaemon steghide qrencode lsof systemd util-linux procps
 mkdir -p build
+cc -std=c11 -O2 -Wall -Wextra src/service/tomb-mount.c -o build/tomb-mount
 cc -std=c11 -O2 -Wall -Wextra src/service/pinentry.c -o build/pinentry-octovault
 cc -std=c11 -O2 -Wall -Wextra src/service/steghide.c -o build/steghide -lutil
 read -r -a glib_cflags <<<"$(pkg-config --cflags glib-2.0)"
@@ -23,7 +24,7 @@ cc -std=c11 -O2 -Wall -Wextra "${glib_cflags[@]}" src/service/text-carrier.c -o 
 install -d /usr/lib/octovault /usr/libexec/octovault /usr/share/octovault/cloak-ciphers /dev/mapper
 install -m 0755 build/pinentry-octovault /usr/bin/pinentry-octovault
 install -m 0755 build/steghide /usr/libexec/octovault/steghide
-install -m 0755 build/text-carrier /usr/libexec/octovault/text-carrier
+install -m 0755 build/text-carrier build/tomb-mount /usr/libexec/octovault/
 install -m 0644 lib/octovault/*.sh lib/octovault/*.zsh /usr/lib/octovault/
 install -m 0644 data/cloak-ciphers/words /usr/share/octovault/cloak-ciphers/words
 test -c /dev/mapper/control || mknod /dev/mapper/control c 10 236

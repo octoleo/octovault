@@ -125,6 +125,8 @@ cc -std=c11 -Wall -Wextra -Werror -Isrc/service "${cflags[@]}" \
 chmod 0755 "$work/agent"
 install -Dm 0755 build/octovaultd /usr/libexec/octovault/daemon
 install -Dm 0755 build/octovault /usr/bin/octovault
+make build/tomb-mount
+install -Dm 0755 build/tomb-mount /usr/libexec/octovault/tomb-mount
 install -Dm 0755 lib/octovault/backend /usr/libexec/octovault/backend
 install -Dm 0755 lib/octovault/priority-backend /usr/libexec/octovault/priority-backend
 install -d /usr/lib/octovault

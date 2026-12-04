@@ -914,22 +914,6 @@ ov_vault_read_binds() {
     done <<< "$snapshot"
 }
 
-# Tomb chooses the mapping. Pin and validate both endpoints before honoring
-# its privileged mount request in a worker that is shared by multiple users.
-ov_vault_native_bind() (
-    local mountpoint=$1 src=$2 dst=$3 src_fd dst_fd
-    [[ $src == "$mountpoint/"* && $dst == "$OV_HOME/"* ]] || return 1
-    [[ $(realpath -e -- "$src") == "$src" && $(realpath -e -- "$dst") == "$dst" ]] || return 1
-    [[ ( -d $src && -d $dst ) || ( -f $src && -f $dst ) ]] || return 1
-    ov_as_user test -r "$src" && ov_as_user test -w "$dst" || return 1
-    exec {src_fd}< "$src" && exec {dst_fd}< "$dst" || return 1
-    [[ $(readlink -f "/proc/self/fd/$src_fd") == "$src" &&
-       $(readlink -f "/proc/self/fd/$dst_fd") == "$dst" &&
-       $(stat -Lc %d -- "/proc/self/fd/$src_fd") == "$(stat -Lc %d -- "$mountpoint")" ]] || return 1
-    mount --no-canonicalize --bind "/proc/self/fd/$src_fd" "/proc/self/fd/$dst_fd" >&2 || return 1
-    ov_vault_mount_safe "$dst"
-)
-
 # Export only the callback context, never the vault's credentials or the
 # original request. Local exported variables in the caller limit its lifetime.
 ov_vault_hook_context() {
@@ -1274,6 +1258,7 @@ ov_vault_rename() {
     if [[ $old == "$new" ]]; then ov_ok "$(ov_vault_status "$record")"; return; fi
     # Dispatch holds the source inode lock. Keep it open and reserve the new
     # path too, including against another account creating a vault there.
+    # shellcheck disable=SC2034 # Dynamically scoped for ov_resource_lock/unlock.
     local OV_RESOURCE_FD
     [[ ! -e $new && ! -L $new ]] || ov_fail exists "That filename is already in use. Choose an unused filename."
     ov_resource_lock "$new"
@@ -1303,6 +1288,9 @@ ov_vault_rename() {
         any(.sources[]?, .excludes[]?; .==$old))' <<< "$plans")
     jq -n --arg old "$old" --arg new "$new" --arg identity "$identity" \
         '{old:$old,new:$new,identity:$identity}' > "$prepared/intent"
+    [[ ! -L $old && $(stat -c '%d:%i' -- "$old" 2>/dev/null) == "$identity" ]] ||
+        ov_fail conflict "The registered file changed while preparing its rename."
+    ov_vault_require_closed "$OV_RECORD"
     mv -T -- "$prepared" "$pending"; sync -f -- "$OV_ROOT"
     if ! ov_as_user mv -nT -- "$old" "$new" || [[ -e $old || -L $old ]]; then
         ov_vault_finish_rename
