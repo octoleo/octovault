@@ -93,7 +93,11 @@ test_native_binds() {
     printf 'literal$(touch-nope) plain\n' >> "$dir/bind-hooks"
     mapfile -d '' -t values < <(ov_vault_read_binds "$dir/bind-hooks")
     assert_equal "${values[2]}" 'literal$(touch-nope)'
-    printf 'one two three\n' > "$dir/bind-hooks"
+    printf '%s\n' 'one Old' '# Group ignored words' 'one Final trailing words' 'Single' > "$dir/bind-hooks"
+    mapfile -d '' -t values < <(ov_vault_read_binds "$dir/bind-hooks")
+    assert_equal "${#values[@]}" 6
+    assert_equal "${values[*]}" 'one Final # Group Single Single'
+    printf ' \t \n' > "$dir/bind-hooks"
     assert_fails ov_vault_read_binds "$dir/bind-hooks"
     # Native Tomb accepts a last record without a final line feed. Appending
     # another mapping must preserve both complete records.
@@ -105,9 +109,9 @@ test_native_binds() {
     assert_equal "${values[1]}" Earlier
     assert_equal "${values[2]}" Documents
     assert_equal "${values[3]}" 'My Documents'
-    printf 'invalid existing mapping' > "$dir/bind-hooks"
+    printf '  ' > "$dir/bind-hooks"
     assert_fails ov_migration_write_bind "$dir" Other Other
-    assert_equal "$(cat "$dir/bind-hooks")" 'invalid existing mapping'
+    assert_equal "$(cat "$dir/bind-hooks")" '  '
     printf 'ok - native escaped-space binds, literal metacharacters and atomic newline-safe updates\n'
 }
 
@@ -435,7 +439,7 @@ test_native_protection_status() (
     MOCK_STATUS_EXPOSED=true; MOCK_STATUS_OPEN=false
     status=$(ov_vault_status "$record"); jq -e '.status == "closed" and .protected_locations == null and .has_contents == null' <<< "$status" >/dev/null
     MOCK_STATUS_OPEN=true
-    for status in 'invalid three fields' '../outside Documents' 'Documents ../outside'; do
+    for status in '  ' '../outside Documents' 'Documents ../outside'; do
         printf '%s\n' "$status" > "$status_mountpoint/bind-hooks"
         status=$(ov_vault_status "$record")
         jq -e '.protected_locations == null' <<< "$status" >/dev/null
@@ -599,6 +603,9 @@ test_migration_source_safety() (
     assert_source_rejected exists
     printf 'Existing Elsewhere\n' > "$mountpoint/bind-hooks"
     OV_PARAMS=$(jq -n --arg source "$source" '{id:"safetyvault",source:$source,relative:"Existing/child"}')
+    assert_source_rejected exists
+    printf 'Safety\\ Documents\n' > "$mountpoint/bind-hooks"
+    OV_PARAMS=$(jq -n --arg source "$source" '{id:"safetyvault",source:$source,relative:"Other"}')
     assert_source_rejected exists
     printf 'ok - nested mounts, live container, key or cipher self-inclusion, and overlapping mappings are rejected before moving originals\n'
 )

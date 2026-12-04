@@ -69,22 +69,24 @@ if [[ $1 == close || $1 == slam ]]; then
             awk -v expected="$ov_mapper" '$1 == expected { print $1 ";" $2 ";" $3 ";(" $4 ");[" $5 "]" }'
     }
     # Tomb's internal command substitutions discard the lookup's exit code.
-    # Validate a snapshot before starting native close, while the engine
-    # mount still exists. findmnt --raw already selects a flat listing.
-    setopt pipefail
-    ov_bind_list=$(command findmnt -rn --source "$ov_mapper" --output SOURCE,TARGET,FSTYPE,OPTIONS,LABEL |
-        awk -v engine="$OV_TOMB_ENGINE" -v public="$OV_TOMB_PUBLIC" '
+    # Validate the inventory before starting and refresh it after close hooks.
+    # findmnt --raw already selects a flat listing.
+    list_tomb_binds() {
+        setopt localoptions pipefail
+        command findmnt -rn --source "$ov_mapper" --output SOURCE,TARGET,FSTYPE,OPTIONS,LABEL |
+        awk -v engine="$OV_TOMB_ENGINE" -v public="$OV_TOMB_PUBLIC" -v mapper="$ov_mapper" '
             $2 == engine {found=1; next}
             {
                 is_public=($2==public)
                 n=split($2,parts,";"); target=parts[1]
                 for(i=2;i<=n;i++) target=target "\\x3b" parts[i]
-                row=$1 ";" target ";" $3 ";(" $4 ");[" $5 "]"
+                row=mapper ";" target ";" $3 ";(" $4 ");[" $5 "]"
                 if (is_public) exposure=row; else print row
             }
             END {if (!found) exit 1; if (exposure!="") print exposure}
-        ') || exit 1
-    list_tomb_binds() { [[ -z $ov_bind_list ]] || print -r -- "$ov_bind_list"; }
+        '
+    }
+    list_tomb_binds >/dev/null || exit 1
     functions[octovault_native_sudo]=$functions[_sudo]
     _sudo() {
         if [[ $1 == umount && $# == 2 && $2 != "$OV_TOMB_ENGINE" ]]; then
@@ -94,6 +96,11 @@ if [[ $1 == close || $1 == slam ]]; then
             (( $+functions[slam_tomb] )) && target=$(printf '%b' "$target")
             callback unbind "$target"
         else
+            if [[ $1 == umount && $2 == "$OV_TOMB_ENGINE" ]]; then
+                local remaining
+                remaining=$(list_tomb_binds) || return 1
+                [[ -z $remaining ]] || return 1
+            fi
             octovault_native_sudo "$@"
         fi
     }

@@ -25,6 +25,11 @@ SCRIPT
 request=$(jq -cn --arg path "$external" '{open:$path,close:$path}')
 change "$request"
 [[ $(status | jq -r .exec_hook_state) == managed ]]
+opening=$(status | jq -r .native_scripts.open)
+chmod 0600 "$opening"
+jq -e --arg directory "$(basename -- "$(dirname -- "$opening")")" \
+    '.exec_hook_state=="invalid" and .native_script_folder==$directory' <<< "$(status)" >/dev/null
+chmod 0700 "$opening"
 rm -- "$external"
 "$mountpoint/exec-hooks" open "$mountpoint"
 "$mountpoint/exec-hooks" close "$mountpoint" label /dev/loop42 /dev/mapper/test

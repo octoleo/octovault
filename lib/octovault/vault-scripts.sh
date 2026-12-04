@@ -34,8 +34,8 @@ inspect() {
     candidate=${entry#scripts=}
     [[ $candidate =~ ^\.octovault/scripts\.[[:alnum:]]{10}$ ]] || return 0
     cmp -s -- "$hook" <(dispatcher "$candidate") || return 0
-    if [[ -L .octovault || ! -d $candidate || -L $candidate ]]; then state=invalid; return; fi
     script_directory=$candidate
+    if [[ -L .octovault || ! -d $candidate || -L $candidate ]]; then state=invalid; return; fi
     for entry in open close; do
         if [[ -L $candidate/$entry || ( -e $candidate/$entry && ( ! -f $candidate/$entry || ! -x $candidate/$entry ) ) ]]; then
             state=invalid; return
@@ -50,8 +50,9 @@ report() {
         [[ ! -f $script_directory/open ]] || opening="$mountpoint/$script_directory/open"
         [[ ! -f $script_directory/close ]] || closing="$mountpoint/$script_directory/close"
     fi
-    jq -cn --arg state "$state" --arg opening "$opening" --arg closing "$closing" \
-        '{exec_hook_state:$state,native_scripts:{open:$opening,close:$closing}}'
+    jq -cn --arg state "$state" --arg folder "${script_directory##*/}" --arg opening "$opening" --arg closing "$closing" \
+        '{exec_hook_state:$state,native_scripts:{open:$opening,close:$closing}} +
+         (if $folder=="" then {} else {native_script_folder:$folder} end)'
 }
 
 inspect
