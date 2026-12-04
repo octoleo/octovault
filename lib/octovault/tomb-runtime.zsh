@@ -68,15 +68,23 @@ if [[ $1 == close || $1 == slam ]]; then
         command findmnt -rn --mountpoint "$OV_TOMB_ENGINE" --output SOURCE,TARGET,FSTYPE,OPTIONS,LABEL |
             awk -v expected="$ov_mapper" '$1 == expected { print $1 ";" $2 ";" $3 ";(" $4 ");[" $5 "]" }'
     }
-    list_tomb_binds() {
-        command findmnt -rn --list --source "$ov_mapper" --output SOURCE,TARGET,FSTYPE,OPTIONS,LABEL |
-            awk -v engine="$OV_TOMB_ENGINE" -v public="$OV_TOMB_PUBLIC" '$2 != engine {
+    # Tomb's internal command substitutions discard the lookup's exit code.
+    # Validate a snapshot before starting native close, while the engine
+    # mount still exists. findmnt --raw already selects a flat listing.
+    setopt pipefail
+    ov_bind_list=$(command findmnt -rn --source "$ov_mapper" --output SOURCE,TARGET,FSTYPE,OPTIONS,LABEL |
+        awk -v engine="$OV_TOMB_ENGINE" -v public="$OV_TOMB_PUBLIC" '
+            $2 == engine {found=1; next}
+            {
                 is_public=($2==public)
-                gsub(/;/, "\\\\x3b", $2)
-                row=$1 ";" $2 ";" $3 ";(" $4 ");[" $5 "]"
+                n=split($2,parts,";"); target=parts[1]
+                for(i=2;i<=n;i++) target=target "\\x3b" parts[i]
+                row=$1 ";" target ";" $3 ";(" $4 ");[" $5 "]"
                 if (is_public) exposure=row; else print row
-            } END {if (exposure!="") print exposure}'
-    }
+            }
+            END {if (!found) exit 1; if (exposure!="") print exposure}
+        ') || exit 1
+    list_tomb_binds() { [[ -z $ov_bind_list ]] || print -r -- "$ov_bind_list"; }
     functions[octovault_native_sudo]=$functions[_sudo]
     _sudo() {
         if [[ $1 == umount && $# == 2 && $2 != "$OV_TOMB_ENGINE" ]]; then
