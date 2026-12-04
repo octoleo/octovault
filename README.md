@@ -40,7 +40,9 @@ Saved schedules do not need an open management session. Personal schedules still
 
 ## Vaults
 
-Creating a vault makes an **empty encrypted container**. It does not select, move, or protect your existing Documents folder. Give the container a **Vault file name**, choose the **Folder for the encrypted vault file**, and set its capacity in decimal GB. For example, `Document_vault` saved in `/home/alex` creates `/home/alex/Document_vault.tomb`. Your protected folders can have different names; `Documents` does not need to be renamed to `Document_vault`.
+Creating a vault makes an **empty encrypted container**. It does not select, move, or protect your existing Documents folder. Give the container a **Vault file name**, choose the **Folder for the encrypted vault file**, and set its capacity in decimal GB. For example, `Document_vault` saved in `/home/alex` creates `/home/alex/Document_vault`. The filename includes exactly the extension you enter. To rename an existing container, lock it, choose **More actions → Change Tomb Name**, edit the filename, and select **Save**. Its registration and backup plans follow the new path. Your protected folders can have different names; `Documents` does not need to be renamed to `Document_vault`.
+
+In **Advanced options**, choose how the vault handles active system swap. You can keep swap enabled with Tomb’s `-f` option or use administrator access to disable swap for the whole computer. OctoVault leaves it off when the vault closes. If you defer the choice, OctoVault asks at the first unlock with active swap and preselects **Keep swap enabled**. Change the saved choice later under **More actions → Vault settings → Advanced options**.
 
 The vault card lists its protected locations separately from storage capacity. Available space is reduced by the filesystem and reserved space even before documents are added; it does not establish that Documents has been protected.
 
@@ -48,7 +50,7 @@ These locations serve different purposes:
 
 | Item | What it contains | Where it is used |
 | --- | --- | --- |
-| Encrypted container, such as `Document_vault.tomb` | The encrypted filesystem and its protected files | Stays in the storage folder chosen during creation, whether the vault is locked or unlocked |
+| Encrypted container, such as `Document_vault` | The encrypted filesystem and its protected files | Stays in the storage folder chosen during creation, whether the vault is locked or unlocked |
 | Encrypted key file or image/text key carrier | The key needed to unlock that container | Stored separately; OctoVault manages its location automatically by default |
 | Unlocked vault folder | The decrypted view of the container while it is open | Managed automatically under `~/.local/share/octovault/mounts/` |
 | Protected original path, such as `~/Documents` | The protected folder while unlocked; a separate ordinary folder while locked | Remains the familiar path your applications use after folder protection succeeds |
@@ -85,13 +87,17 @@ To protect an existing folder or file:
 
 **Browse files** opens the protected original path when exactly one mapping is active. With multiple mappings, or none, it opens the vault folder. A new or unlinked vault may contain only `lost+found`; locking that empty container does not hide ordinary files in `~/Documents`.
 
-OctoVault creates the folder mapping automatically. You do not need to configure bind hooks or custom scripts. Advanced script hooks run user-provided programs on vault events and are optional; they are separate from folder protection.
+OctoVault writes folder mappings to the native `bind-hooks` file at the root of the vault. Tomb reads it when opening the vault and removes its mounts when closing. You can also copy files directly into an unlocked vault. The dashboard shows when it contains data, even if no files are mapped into your home directory. After editing `bind-hooks`, reopen the vault to apply the new mappings.
+
+Open the vault to configure its unlock and before-lock scripts. OctoVault copies the selected scripts into the encrypted filesystem and uses Tomb’s executable `exec-hooks` file to dispatch the `open` and `close` events. The scripts travel with the vault and receive Tomb’s mountpoint as their second argument. Edit a hand-written `exec-hooks` directly inside the vault. OctoVault recognizes it and preserves its contents. The optional **after-lock** script stays outside the vault and runs after OctoVault verifies closure.
+
+If an earlier OctoVault release stored your script paths outside the vault, unlock it and open **Vault settings… → Advanced options**. Review the suggested paths, enable **Trust scripts stored inside this vault** for scripts you trust, and choose **Save**. Tomb uses the copied scripts on subsequent close and open events.
 
 After successful protection, the original folder remains present when the vault locks. It starts empty. You can put separate files there while locked, but those files are **outside the encrypted vault**. Unlocking covers that ordinary folder with the protected contents; locking reveals the ordinary folder again. OctoVault does not monitor, erase, merge, or reconcile files written there. A mapped individual file similarly has a separate underlying file while locked.
 
 If the original folder disappears or a `.octovault-staging-…` folder remains, protection has not finished normally. That staging folder is a retained, unencrypted original, not the encrypted container. Do not delete it or repeat protection on it. Open **Folder protection & recovery** for the recorded operation and follow the [interrupted protection guidance](docs/recovery.md#interrupted-folder-protection). **Resume protection…** finishes the move into the vault. **Restore original location…** cancels protection and leaves ordinary files at their original path; choose **Protect a folder or file…** again to protect those restored files.
 
-A vault protects the working copy in its container. It does not create versioned backups or protect against losing the only container and key. Configure a separate backup plan for recoverable copies. When copying a closed vault for recovery, preserve both its `.tomb` container and its encrypted key or carrier, with the required passphrase or OpenPGP recovery arrangement.
+A vault protects the working copy in its container. It does not create versioned backups or protect against losing the only container and key. Configure a separate backup plan for recoverable copies. When copying a closed vault for recovery, preserve both its encrypted container and its encrypted key or carrier, with the required passphrase or OpenPGP recovery arrangement.
 
 ## Backups and recovery
 

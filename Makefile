@@ -69,7 +69,7 @@ install: all
 	install -m 0755 build/text-carrier $(DESTDIR)$(PREFIX)/libexec/octovault/text-carrier
 	install -m 0755 lib/octovault/backend $(DESTDIR)$(PREFIX)/libexec/octovault/backend
 	install -m 0755 lib/octovault/run-plan lib/octovault/event-system lib/octovault/priority-backend $(DESTDIR)$(PREFIX)/libexec/octovault/
-	install -m 0644 lib/octovault/*.sh $(DESTDIR)$(PREFIX)/lib/octovault/
+	install -m 0644 lib/octovault/*.sh lib/octovault/*.zsh $(DESTDIR)$(PREFIX)/lib/octovault/
 	install -d $(DESTDIR)$(PREFIX)/share/octovault/cloak-ciphers
 	install -m 0644 data/cloak-ciphers/words $(DESTDIR)$(PREFIX)/share/octovault/cloak-ciphers/
 	install -d $(DESTDIR)$(PREFIX)/share/applications $(DESTDIR)$(PREFIX)/share/metainfo

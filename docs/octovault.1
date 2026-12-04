@@ -34,7 +34,7 @@ select the local account for grant or revoke. Changing another account's
 personal access requires fresh administrator approval.
 .TP
 .B vault
-list, get, create, import, open, close, update, remove, resize, passwd,
+list, get, create, import, open, close, update, rename, remove, resize, passwd,
 setkey, key-export, index, search, and auth-check.
 .TP
 .B migration
@@ -94,7 +94,9 @@ Boolean options accept true or false, a bare flag, or a --no-flag form.
 --size-gb is capacity in decimal gigabytes.
 .PP
 For vault create, --directory selects the folder holding the new container;
---name determines its filename. Advanced callers may supply --file instead.
+--name is its exact filename, including any extension supplied. Advanced callers may supply --file instead.
+To change an existing container filename, lock the vault, then use vault rename
+with --id and --filename. OctoVault updates its registration and backup plans.
 A new encrypted key is generated and kept in the account's private managed key
 directory unless --use-existing-key selects an existing --key-file.
 For a new image key, --image-source supplies a cover image whose original is

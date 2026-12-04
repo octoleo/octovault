@@ -15,7 +15,7 @@ static guint64 access_transition_revision;
 static GFileMonitor *access_monitor;
 static guint access_subscriptions[6];
 static const gchar *access_managed_operations[] = {
-    "vault.create", "vault.import", "vault.open", "vault.close", "vault.update", "vault.resize",
+    "vault.create", "vault.import", "vault.open", "vault.close", "vault.update", "vault.rename", "vault.resize",
     "vault.passwd", "vault.setkey", "vault.key-export", "vault.index", "vault.search", "vault.remove",
     "migration.add", "migration.recover", "destination.save", "destination.test", "destination.remove",
     "repository.create", "repository.import", "repository.check", "repository.restore", "repository.forget",

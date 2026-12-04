@@ -11,7 +11,7 @@ dpkg --compare-versions "$version" ge 2.9
 # shellcheck disable=SC2016
 zsh -f -c '
     source /usr/bin/tomb source || exit
-    for capability in forge_key lock_tomb_with_key mount_tomb umount_tomb change_tomb_key resize_tomb; do
+    for capability in forge_key lock_tomb_with_key mount_tomb umount_tomb change_tomb_key resize_tomb exec_safe_func_hooks exec_safe_bind_hooks; do
         (( $+functions[$capability] )) || exit 1
     done
 '
@@ -25,6 +25,22 @@ test -r "$cipher"
 command -v qrencode >/dev/null
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+# Exercise the distro's actual hook parser up to its privilege boundary.
+# Mixed case and escaped spaces must reach the kernel as two exact paths.
+# shellcheck disable=SC2016
+zsh -f -c '
+    source /usr/bin/tomb source || exit 1
+    source "$1" || exit 1
+    HOME="$2/home" mnt="$2/mount"
+    mkdir -p "$HOME/Bind Destination" "$mnt/Source Records" || exit 1
+    print -r -- "Source\\ Records Bind\\ Destination" > "$mnt/bind-hooks"
+    _sudo() {
+        [[ $# == 5 && $1 == mount && $2 == -o && $3 == bind,* &&
+           $4 == "$mnt/Source Records" && $5 == "$HOME/Bind Destination" ]] || exit 1
+        print -r -- mounted > "$mnt/request"
+    }
+    exec_safe_bind_hooks "$mnt" && [[ -f "$mnt/request" ]]
+' octovault-capabilities "$project/lib/octovault/tomb-bind-compat.zsh" "$work"
 printf 'Synthetic encrypted-key test bytes\n\000\001\377\n' >"$work/key"
 "$helper" encode "$work/key" "$cipher" "$work/cloaked.txt"
 "$helper" decode "$work/cloaked.txt" "$cipher" "$work/recovered.key"
