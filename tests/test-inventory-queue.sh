@@ -23,6 +23,17 @@ case "$operation" in
         : > "$work/$operation"
         until [[ -e $work/release-inventory ]]; do sleep .01; done
         ;;
+    event.session)
+        event=$(jq -r '.params.event' <<< "$request")
+        : > "$work/event-$event"
+        ;;
+    vault.get|vault.auth-check|vault.update)
+        : > "$work/$operation"
+        ;;
+    vault.open)
+        : > "$work/unlock-started"
+        until [[ -e $work/release-unlock ]]; do sleep .01; done
+        ;;
     vault.close)
         : > "$work/close-started"
         [[ -e $work/reader-exited ]] || : > "$work/close-before-reader-exit"

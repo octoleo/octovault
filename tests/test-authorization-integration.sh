@@ -220,11 +220,23 @@ check '(.response.ok|not) and .authentications == 0'
 query "$ordinary" '{"op":"access.status","params":{}}'
 check '(.response.data.authorized|not)'
 
-step 'authenticating an administrator from the ordinary user session'
-query "$ordinary" '{"test":"mode","value":"approve"}'
-query "$ordinary" '{"op":"access.unlock","params":{"scope":"system"}}'
-check '.response.ok and .response.data.authorized and .response.data.scope == "system" and .authentications == 1'
+step 'keeping one administrator approval when a different login session locks during PAM'
+query "$ordinary" '{"test":"mode","value":"wait"}'
 prompts=$(jq -r .challenges <<< "$last")
+query "$ordinary" '{"op":"access.unlock","params":{"scope":"system"}}'
+check ".response.awaiting_approval and .challenges == ($prompts + 1) and .authentications == 0"
+loginctl lock-session "${sessions[$other]}"
+query "$other" '{"test":"set-locked","value":true}'
+check '.response.ok'
+query "$ordinary" '{"test":"approve-prompt"}'
+check ".response.ok and .response.data.authorized and .response.data.scope == \"system\" and .challenges == ($prompts + 1) and .authentications == 1"
+prompts=$(jq -r .challenges <<< "$last")
+query "$other" '{"test":"set-locked","value":false}'
+check '.response.ok'
+# The missing fixture ID produces a distinctive worker result after successful
+# authorization, without requiring a loop device in the Polkit/PAM job.
+query "$ordinary" '{"op":"vault.open","params":{"id":"missing-integration-vault"}}'
+check ".response.error.code == \"not_found\" and .challenges == $prompts and .authentications == 1"
 query "$ordinary" "$(jq -cn --arg path "/home/$ordinary/backups" '{op:"destination.save",params:{name:"System authorized destination",type:"local",path:$path}}')"
 check ".response.ok and .challenges == $prompts"
 system_destination=$(jq -r .response.data.id <<< "$last")
@@ -357,6 +369,19 @@ check '.response.ok'
 query "$ordinary" '{"op":"access.status","params":{}}'
 check '(.response.data.authorized|not)'
 query "$ordinary" '{"test":"set-locked","value":false}'
+query "$ordinary" '{"op":"access.status","params":{}}'
+check '(.response.data.authorized|not)'
+prompts=$(jq -r .challenges <<< "$last")
+query "$ordinary" '{"op":"vault.open","params":{"id":"missing-integration-vault"}}'
+check "(.response.error.code | endswith(\".AuthorizationRequired\")) and .challenges == $prompts"
+
+step 'rejecting an in-flight approval when the caller locks their own session'
+query "$ordinary" '{"test":"mode","value":"wait"}'
+query "$ordinary" '{"op":"access.unlock","params":{"scope":"system"}}'
+check '.response.awaiting_approval'
+loginctl lock-session "${sessions[$ordinary]}"
+query "$ordinary" '{"test":"approve-prompt"}'
+check '(.response.ok|not) and .response.error.code == "AUTH_REVOKED"'
 query "$ordinary" '{"op":"access.status","params":{}}'
 check '(.response.data.authorized|not)'
 

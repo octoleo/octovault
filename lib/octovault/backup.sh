@@ -265,12 +265,12 @@ ov_backup_execute() {
 ov_backup_check_result() {
     case ${OV_RESTIC_STATUS:-1} in
         0) return 0 ;;
-        3) ov_fail partial 'The backup engine completed with unreadable source files or incomplete removals. Review source permissions and retry.' ;;
+        3) ov_fail partial 'Some files could not be read or removed.' ;;
         10) ov_fail repository_missing 'The backup repository does not exist at the configured location.' ;;
-        11) ov_fail repository_locked 'The repository is in use. Wait for the other operation to finish.' ;;
+        11) ov_fail repository_locked 'The backup repository is locked.' ;;
         12) ov_fail incorrect_password 'The repository password is incorrect.' ;;
         130|143) ov_fail cancelled 'The backup operation was cancelled.' ;;
-        *) ov_fail restic_failed 'The backup engine could not complete the operation. Check destination access, available storage, and the selected paths.' ;;
+        *) ov_fail restic_failed "Restic failed (exit code ${OV_RESTIC_STATUS:-1})." ;;
     esac
 }
 
@@ -627,17 +627,19 @@ ov_backup_vault_guard() {
     mode=$(jq -r '.vault_mode // "none"' <<<"$plan")
     [[ $mode != none ]] || return 0
     ov_load vaults "$(jq -r .vault_id <<<"$plan")"; vault=$OV_RECORD
-    ov_resource_lock "$(jq -r .file <<<"$vault")"
+    # An open-triggered job can start before the unlock worker releases the
+    # container. Check the mount only after that worker finishes.
+    ov_resource_lock "$(jq -r .file <<<"$vault")" 300
     if [[ $mode == open-files ]]; then
         declare -F ov_vault_is_open >/dev/null || ov_fail vault_verification_unavailable 'Vault mount verification is unavailable.'
         declare -F ov_vault_is_exposed >/dev/null || ov_fail vault_verification_unavailable 'Vault exposure verification is unavailable.'
-        ov_vault_is_open "$vault" || ov_fail vault_closed 'The linked vault is not open at its verified mountpoint; no backup was started.'
-        ov_vault_is_exposed "$vault" || ov_fail vault_not_exposed 'The linked vault is open, but its user mountpoint no longer exposes the verified filesystem; no backup was started.'
+        ov_vault_is_open "$vault" || ov_fail vault_closed 'The linked vault is locked.'
+        ov_vault_is_exposed "$vault" || ov_fail vault_not_exposed 'The linked vault folder is not mounted.'
         expected_device=$(findmnt -rn --mountpoint "$(jq -r .mountpoint <<<"$vault")" --output MAJ:MIN) || ov_fail vault_verification_failed 'Unable to identify the mounted vault filesystem.'
         [[ $expected_device =~ ^[0-9]+:[0-9]+$ ]] || ov_fail vault_verification_failed 'The mounted vault filesystem identity is invalid.'
         for source in "${OV_BACKUP_SOURCES[@]}"; do
             source_device=$(findmnt -rn --target "$source" --output MAJ:MIN) || ov_fail source_not_in_vault 'A selected source is not available on the linked vault.'
-            [[ $source_device == "$expected_device" ]] || ov_fail source_not_in_vault 'A selected source is not mounted from the linked vault. Open-files backups require protected sources; use independent mode for mixed or unrelated sources.'
+            [[ $source_device == "$expected_device" ]] || ov_fail source_not_in_vault 'A backup source is outside the linked vault.'
         done
     else
         declare -F ov_vault_attached >/dev/null || ov_fail vault_verification_unavailable 'Vault mount verification is unavailable.'
@@ -670,7 +672,7 @@ ov_backup_run_plan() {
     local -a args=() retention_args=()
     ov_backup_use_record "$plan"
     if [[ $OV_BACKUP_SCOPE == personal ]] && ! ov_personal_enrolled; then
-        ov_fail access_revoked 'Personal backup access is no longer enabled for this account. Ask an administrator to enable it again; saved data and safety-lock policies are retained.'
+        ov_fail access_revoked 'Personal backup access was revoked.'
     fi
     id=$(jq -r .id <<<"$plan")
     ov_load repositories "$(jq -r .repository_id <<<"$plan")"; record=$OV_RECORD
@@ -679,9 +681,9 @@ ov_backup_run_plan() {
     while IFS= read -r -d '' source; do OV_BACKUP_SOURCES+=("$source"); done < <(jq -j '.sources[] | ., "\u0000"' <<<"$plan")
     ov_backup_vault_guard "$plan"
     for source in "${OV_BACKUP_SOURCES[@]}"; do
-        [[ -e $source || -L $source ]] || ov_fail source_missing 'A configured backup source is unavailable; no incomplete replacement backup was started.'
+        [[ -e $source || -L $source ]] || ov_fail source_missing 'A backup source is missing.'
         if [[ $OV_BACKUP_SCOPE == personal ]]; then
-            ov_as_user test -r "$source" || ov_fail permission_denied 'A configured source is no longer readable by your account; personal backups cannot read administrator-only files.'
+            ov_as_user test -r "$source" || ov_fail permission_denied 'A backup source is unreadable.'
         fi
     done
     args=(backup --tag "octovault-plan:$id")

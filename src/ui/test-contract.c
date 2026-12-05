@@ -556,8 +556,116 @@ static void test_fido_and_shared_key_contract(void)
 }
 static void test_login_unlock_authorization_contract(void)
 {
-    App app={0};app.access_background_launch=TRUE;app.access_state=json_object_new();app.pending_unlocks=g_queue_new();json_object_set_boolean_member(app.access_state,"available",TRUE);json_object_set_boolean_member(app.access_state,"can_request_system",TRUE);
-    g_assert_null(access_startup_scope(&app));g_queue_push_tail(app.pending_unlocks,g_strdup("vault"));g_assert_cmpstr(access_startup_scope(&app),==,"system");app.access_startup_attempted=TRUE;g_assert_null(access_startup_scope(&app));g_queue_free_full(app.pending_unlocks,g_free);json_object_unref(app.access_state);
+    App app={.access_background_launch=TRUE};
+    app.pending_unlocks=g_queue_new();app.access_state=json_object_new();
+    json_object_set_boolean_member(app.access_state,"available",TRUE);
+    json_object_set_boolean_member(app.access_state,"delegated_personal",TRUE);
+    json_object_set_boolean_member(app.access_state,"can_request_system",TRUE);
+    g_queue_push_tail(app.pending_unlocks,"personal");
+    g_assert_null(access_startup_scope(&app));
+    g_assert_null(queued_unlock_scope(&app)); /* Inventory has not arrived yet. */
+    app.collections[0]=parse_json("[{\"id\":\"personal\",\"execution_scope\":\"personal\",\"status\":\"closed\"},"
+        "{\"id\":\"system\",\"status\":\"closed\"},{\"id\":\"open\",\"status\":\"open\"},"
+        "{\"id\":\"busy\",\"status\":\"unknown\"}]",NULL);
+    g_assert_cmpstr(queued_unlock_scope(&app),==,"personal");
+    g_queue_push_tail(app.pending_unlocks,"system");
+    g_assert_cmpstr(queued_unlock_scope(&app),==,"system");
+    g_queue_clear(app.pending_unlocks);
+    g_queue_push_tail(app.pending_unlocks,"removed");g_queue_push_tail(app.pending_unlocks,"open");g_queue_push_tail(app.pending_unlocks,"busy");
+    g_assert_null(queued_unlock_scope(&app));
+    g_queue_free(app.pending_unlocks);json_node_free(app.collections[0]);json_object_unref(app.access_state);
+}
+
+/* Exercise the actual scheduler, GTK password forms, and service-result
+ * handlers. The private test process replays job results on the GTK thread.
+ * Its system bus points to an unused address so it can never prompt Polkit. */
+static void test_native_login_unlock_batch(void)
+{
+    if(!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")){g_test_skip("Run under Xvfb for the native authorization flow.");return;}
+    if(!g_test_subprocess()){
+        g_test_trap_subprocess(NULL,20*G_USEC_PER_SEC,0);
+        g_test_trap_assert_passed();return;
+    }
+    gtk_init();adw_init();
+    App app={.access_background_launch=TRUE,.access_startup_pending=TRUE,.access_status_pending=TRUE};
+    app.jobs=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,0));app.window=GTK_WINDOW(gtk_window_new());
+    gtk_window_set_child(app.window,GTK_WIDGET(app.jobs));
+    app.access_label=GTK_LABEL(gtk_label_new(NULL));app.access_hint=GTK_LABEL(gtk_label_new(NULL));
+    app.access_button=gtk_button_new();
+    app.activity=g_ptr_array_new_with_free_func(g_free);app.pending_unlocks=g_queue_new();
+    const char *ids[]={"personal","management"};
+    const char *passphrases[]={"first test vault passphrase","second test vault passphrase"};
+    for(guint i=0;i<G_N_ELEMENTS(ids);i++)g_queue_push_tail(app.pending_unlocks,g_strdup(ids[i]));
+
+    Operation status={.app=&app,.op="access.status",.collection=-2,.access_generation=0};
+    JsonNode *initial=parse_json("{\"available\":true,\"can_request_system\":true,\"delegated_personal\":true,\"authorized\":false}",NULL);
+    g_assert_true(access_handle_result(&status,initial,NULL,NULL));
+    g_assert_null(app.active); /* No speculative personal authorization before vault.list. */
+    app.collections[0]=parse_json("[{\"id\":\"personal\",\"name\":\"Private\",\"auth\":\"key\",\"execution_scope\":\"personal\",\"status\":\"closed\"},"
+        "{\"id\":\"management\",\"name\":\"Company\",\"auth\":\"key\",\"execution_scope\":\"system\",\"status\":\"closed\"}]",NULL);
+    drain_unlocks(&app);
+    Operation *authorization=app.active;
+    g_assert_nonnull(authorization);g_assert_cmpstr(authorization->op,==,"access.unlock");
+    g_assert_cmpstr(authorization->title,==,"Authorize management");
+    GListModel *toplevels=gtk_window_get_toplevels();guint before=g_list_model_get_n_items(toplevels);
+    GtkWidget *unlock=action_button(&app,"Unlock","vault.open",registered_vault(&app,"personal"),NULL);
+    g_object_ref_sink(unlock);g_signal_emit_by_name(unlock,"clicked");g_object_unref(unlock);
+    g_assert_cmpuint(g_queue_get_length(app.pending_unlocks),==,2);
+    g_assert_cmpuint(g_list_model_get_n_items(toplevels),==,before);
+    drain_unlocks(&app);g_assert_true(app.active==authorization);g_assert_cmpuint(app.access_generation,==,1);
+
+    /* operation_done clears the foreground job before handling its reply.
+     * Keep inventory refreshes in flight so each response can be replayed in order. */
+    app.active=NULL;
+    for(guint i=0;i<G_N_ELEMENTS(app.collections);i++)app.collection_pending[i]=TRUE;
+    JsonNode *granted=parse_json("{\"available\":true,\"delegated_personal\":true,\"authorized\":true,\"scope\":\"system\",\"capabilities\":[\"vault.open\"]}",NULL);
+    g_assert_true(access_handle_result(authorization,granted,NULL,NULL));
+    g_assert_true(access_handle_result(&status,initial,NULL,NULL)); /* Late pre-authorization result. */
+    g_assert_true(access_system(&app));
+
+    for(guint i=0;i<G_N_ELEMENTS(ids);i++){
+        drain_unlocks(&app);g_assert_true(app.automatic_prompt);g_assert_cmpstr(app.current_unlock,==,ids[i]);
+        GListModel *windows=gtk_window_get_toplevels();
+        GtkWindow *window=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);
+        Form *form=g_object_get_data(G_OBJECT(window),"form");g_assert_nonnull(form);
+        Field *password=find_field(form,"password");g_assert_true(gtk_widget_get_visible(password->row));
+        gtk_editable_set_text(GTK_EDITABLE(password->widget),passphrases[i]);
+        gboolean accepted=FALSE;JsonObject *params=form_parameters(form,&accepted);
+        g_assert_true(accepted);g_assert_cmpstr(str(params,"id"),==,ids[i]);
+        g_assert_cmpstr(str(params,"password"),==,passphrases[i]);json_object_unref(params);
+        gtk_window_destroy(window);g_object_unref(window);
+    }
+    g_assert_true(g_queue_is_empty(app.pending_unlocks));g_assert_cmpuint(app.access_generation,==,1);g_assert_null(app.active);
+    /* A manually opened system vault must also ask for the correct scope.
+     * Keep its original form and enable the passphrase field after a grant. */
+    access_apply(&app,json_node_get_object(initial));
+    open_form(&app,"vault.open","Unlock vault",registered_vault(&app,"management"));
+    GListModel *windows=gtk_window_get_toplevels();
+    GtkWindow *window=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);
+    Form *manual=g_object_get_data(G_OBJECT(window),"form");g_assert_nonnull(manual);
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(manual->authorize)),==,"Authorize management");
+    g_assert_false(gtk_widget_get_sensitive(manual->submit));g_assert_false(gtk_widget_get_sensitive(manual->content));
+    access_apply(&app,json_node_get_object(granted));
+    g_assert_true(gtk_widget_get_sensitive(manual->submit));g_assert_true(gtk_widget_get_sensitive(manual->content));
+    g_assert_false(gtk_widget_get_visible(manual->authorize));
+    gtk_window_destroy(window);g_object_unref(window);
+    json_node_free(initial);json_node_free(granted);
+}
+
+static void test_old_job_does_not_revoke_new_lease(void)
+{
+    App app={.access_generation=2};app.pending_unlocks=g_queue_new();app.activity=g_ptr_array_new_with_free_func(g_free);
+    app.access_state=json_object_new();json_object_set_boolean_member(app.access_state,"authorized",TRUE);
+    json_object_set_string_member(app.access_state,"scope","system");
+    /* Replay a delayed service failure for a job submitted before the grant. */
+    Operation *old=g_new0(Operation,1);old->app=&app;old->op=g_strdup("destination.list");
+    old->access_generation=1;old->background=TRUE;old->collection=1;
+    GTask *task=g_task_new(NULL,NULL,NULL,NULL);
+    g_task_return_pointer(task,parse_json("{\"ok\":false,\"error\":{\"code\":\"AUTH_EXPIRED\",\"message\":\"Expired\"}}",NULL),(GDestroyNotify)json_node_free);
+    operation_done(NULL,G_ASYNC_RESULT(task),old);g_object_unref(task);
+    g_assert_true(access_system(&app));g_assert_cmpuint(app.access_generation,==,2);
+    while(g_main_context_iteration(NULL,FALSE)){}
+    g_queue_free(app.pending_unlocks);g_ptr_array_unref(app.activity);json_object_unref(app.access_state);
 }
 
 static void test_inventory_failure_preserves_records(void)
@@ -626,6 +734,30 @@ static void test_inventory_refresh_coalescing(void)
     g_assert_false(app.collection_pending[2]);g_clear_error(&error);
 }
 
+static void test_unlock_during_manual_backup(void)
+{
+    Operation backup={.op="backup.run"},unlock={.op="vault.open"};
+    App app={.backup=&backup};
+    g_assert_true(foreground_available(&app,"access.unlock"));
+    g_assert_true(foreground_available(&app,"vault.open"));
+    g_assert_true(foreground_available(&app,"vault.close"));
+    g_assert_false(foreground_available(&app,"access.lock"));
+    g_assert_false(foreground_available(&app,"backup.run"));
+    g_assert_false(foreground_available(&app,"vault.rename"));
+    app.active=&unlock;
+    g_assert_false(foreground_available(&app,"vault.open"));
+    g_assert_false(foreground_available(&app,"access.unlock"));
+    g_assert_true(foreground_available(&app,"vault.close"));
+    app.priority_lock=json_object_new();
+    g_assert_false(foreground_available(&app,"vault.open"));
+    g_assert_false(foreground_available(&app,"vault.close"));
+    json_object_unref(app.priority_lock);app.priority_lock=NULL;
+    app.backup=NULL;
+    g_assert_false(foreground_available(&app,"backup.run"));
+    app.active=NULL;
+    g_assert_true(foreground_available(&app,"backup.run"));
+}
+
 static void test_unknown_vault_status_keeps_registration(void)
 {
     App app={0};app.smoke=TRUE;app.pending_unlocks=g_queue_new();GError *error=NULL;
@@ -633,7 +765,7 @@ static void test_unknown_vault_status_keeps_registration(void)
     g_assert_no_error(error);collection_refresh_complete(&app,0,payload,&error);json_node_free(payload);g_assert_no_error(error);
     g_assert_cmpint(collection_count(&app,0),==,1);g_assert_null(collection_notice(&app,0));
     JsonObject *record=registered_vault(&app,"saved-vault");g_assert_nonnull(record);g_assert_true(vault_status_unknown(record));g_assert_null(vault_protected_locations(record));
-    g_assert_nonnull(strstr(vault_status_notice(record),"Another operation is running"));
+    g_assert_nonnull(strstr(vault_status_notice(record),"Vault status is being updated."));
     g_queue_push_tail(app.pending_unlocks,g_strdup("saved-vault"));
     g_assert_cmpint(drain_unlocks(&app),==,G_SOURCE_REMOVE);g_assert_cmpuint(g_queue_get_length(app.pending_unlocks),==,1);g_assert_false(app.automatic_prompt);
     json_object_set_string_member(record,"status","closed");g_assert_false(vault_status_unknown(record));g_assert_null(vault_status_notice(record));
@@ -643,10 +775,13 @@ static void test_unknown_vault_status_keeps_registration(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/ui/unlock-during-manual-backup",test_unlock_during_manual_backup);
     g_test_add_func("/ui/inventory-failure-preserves-records",test_inventory_failure_preserves_records);
     g_test_add_func("/ui/inventory-refresh-coalescing",test_inventory_refresh_coalescing);
     g_test_add_func("/ui/unknown-vault-keeps-registration",test_unknown_vault_status_keeps_registration);
     g_test_add_func("/ui/fido-shared-key-contract",test_fido_and_shared_key_contract);
+    g_test_add_func("/ui/native-login-unlock-batch",test_native_login_unlock_batch);
+    g_test_add_func("/ui/old-job-preserves-new-lease",test_old_job_does_not_revoke_new_lease);
     g_test_add_func("/ui/login-unlock-authorization",test_login_unlock_authorization_contract);
     g_test_add_func("/ui/protected-location-browsing",test_protected_location_browsing);
     g_test_add_func("/ui/live-vault-monitor",test_live_vault_monitor);

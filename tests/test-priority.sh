@@ -29,6 +29,15 @@ grep -q -F 'stop octovault-backup-1001-active.service octovault-backup-1001-star
 jq -e '.plan_id=="active" and .reason=="priority-close"' "$OV_PRIORITY_STATE/events/interrupted-active.json" >/dev/null
 jq -e '.plan_id=="starting"' "$OV_PRIORITY_STATE/events/interrupted-starting.json" >/dev/null
 [[ $(stat -c %a "$OV_PRIORITY_STATE/events/interrupted-active.json") == 600 ]]
+# The publisher must wait for a recovery worker to finish checking/removing
+# the old marker. Use a nonblocking contender so this fixture cannot hang.
+(
+    exec 8< "$OV_PRIORITY_STATE/events"
+    command flock 8
+    flock() { command flock -n "$@"; }
+    if ov_priority_defer active "new interruption"; then exit 1; fi
+    jq -e '.reason=="priority-close"' "$OV_PRIORITY_STATE/events/interrupted-active.json" >/dev/null
+)
 ov_priority_leave
 if ov_priority_blocked; then echo 'priority marker retained after completion' >&2; exit 1; fi
 # An abandoned marker cannot block this owner indefinitely or another owner.

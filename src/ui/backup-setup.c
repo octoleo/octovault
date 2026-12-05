@@ -97,7 +97,7 @@ static void backup_setup_cache(App *app, guint index, const char *id, const char
 
 static void backup_setup_open_form(BackupSetup *setup, const char *operation,
                                    const char *title, JsonObject *record) {
-  if (setup->app->active) {
+  if (!foreground_available(setup->app, operation)) {
     backup_setup_show(setup, "Wait for the current operation to finish, then continue.");
     return;
   }
@@ -123,7 +123,7 @@ static void backup_setup_open_form(BackupSetup *setup, const char *operation,
 
 static void backup_setup_begin_recovery(BackupSetup *setup) {
   setup->stage = BACKUP_SETUP_RECOVERY;
-  if (setup->app->active) {
+  if (!foreground_available(setup->app, "repository.recovery")) {
     backup_setup_show(setup, "Wait for the current operation, then show your recovery information.");
     return;
   }
@@ -152,7 +152,7 @@ static void backup_setup_continue(GtkButton *button, gpointer data) {
   (void)button;
   BackupSetup *setup = data;
   if (setup->waiting) return;
-  if (setup->app->active) {
+  if (!foreground_available(setup->app, "backup.save")) {
     backup_setup_show(setup, "Wait for the current operation to finish, then continue.");
     return;
   }
@@ -313,7 +313,7 @@ static void open_backup_setup(App *app) {
     gtk_window_present(app->backup_setup->window);
     return;
   }
-  if (app->active) {
+  if (!foreground_available(app, "backup.save")) {
     error_window(app, "An operation is already running", "Wait for the current operation to finish, or cancel it, before setting up a backup.");
     return;
   }

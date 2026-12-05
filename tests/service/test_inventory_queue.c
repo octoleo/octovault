@@ -32,7 +32,7 @@ static void capture_error(GDBusMethodInvocation *invocation, const gchar *name, 
     submission_error = g_strdup_printf("%s: %s", name, message);
 }
 
-static gchar *submit(const gchar *op)
+static gchar *submit_request(const gchar *op, const gchar *params)
 {
     g_clear_pointer(&submitted_id, g_free);
     g_clear_pointer(&submission_error, g_free);
@@ -44,9 +44,14 @@ static gchar *submit(const gchar *op)
     p->sender = g_strdup(":test.1");
     p->scope = g_strdup("system");
     p->op = g_strdup(op);
-    p->request = g_strdup_printf("{\"op\":\"%s\",\"params\":{}}", op);
+    p->request = g_strdup_printf("{\"op\":\"%s\",\"params\":%s}", op, params);
     submit_authorized(p);
     return g_steal_pointer(&submitted_id);
+}
+
+static gchar *submit(const gchar *op)
+{
+    return submit_request(op, "{}");
 }
 
 static void dispatch(void)
@@ -103,6 +108,7 @@ static void cleanup(void)
     release("release-inventory");
     release("release-backup");
     release("release-reader-shutdown");
+    release("release-unlock");
     release("release-close");
     gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
     gboolean finished = FALSE;
@@ -139,7 +145,7 @@ static void cleanup(void)
 int main(void)
 {
     int result = 0;
-    gchar *ids[23] = { NULL };
+    gchar *ids[29] = { NULL };
     gchar *rejected = NULL;
     const gchar *inventories[] = { "vault.list", "destination.list", "repository.list", "backup.list" };
     jobs = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, job_free);
@@ -200,7 +206,46 @@ int main(void)
     release("release-inventory");
     ids[22] = submit("vault.list");
     CHECK(ids[22] && wait_finished(g_hash_table_lookup(jobs, ids[22]), 5), "inventory resumes after priority close");
-    g_print("Inventory queue regression passed: bounded readers bypass a full queue; mutations serialize; priority close drains and excludes readers.\n");
+    /* Startup can send idle or hardware events before the login offer. They
+     * and the unlock preflight must complete while the first backup is held. */
+    remove_marker("release-backup");
+    remove_marker("backup-started");
+    remove_marker("release-close");
+    remove_marker("close-started");
+    ids[23] = submit("backup.run");
+    CHECK(ids[23] && wait_marker("backup-started"), "second backup worker started");
+    ids[24] = submit("vault.update");
+    CHECK(ids[24], "vault settings write admitted to the queue");
+    const gchar *const events[] = { "idle", "drive", "token", "resume", "screen-unlock" };
+    for (guint i = 0; i < G_N_ELEMENTS(events); i++) {
+        g_autofree gchar *params = g_strdup_printf("{\"event\":\"%s\"}", events[i]);
+        g_autofree gchar *job_id = submit_request("event.session", params);
+        CHECK(job_id && wait_finished(g_hash_table_lookup(jobs, job_id), 5), "desktop observer completed during backup");
+    }
+    ids[25] = submit_request("event.session", "{\"event\":\"login\"}");
+    CHECK(ids[24] && ids[25] && wait_finished(g_hash_table_lookup(jobs, ids[25]), 5), "login prompt completed during manual backup");
+    CHECK(marker("event-login") && !marker("vault.update"), "login completed while the settings write stayed queued");
+    const gchar *const preflights[] = { "vault.get", "vault.auth-check" };
+    for (guint i = 0; i < G_N_ELEMENTS(preflights); i++) {
+        g_autofree gchar *job_id = submit(preflights[i]);
+        CHECK(job_id && wait_finished(g_hash_table_lookup(jobs, job_id), 5), "vault preflight completed during backup");
+    }
+    ids[26] = submit("vault.open");
+    CHECK(ids[26] && wait_marker("unlock-started"), "vault unlock started during manual backup");
+    CHECK(g_str_equal(((Job *)g_hash_table_lookup(jobs, ids[23]))->state, "running"), "unlock did not stop the backup");
+    ids[27] = submit("vault.close");
+    ids[28] = submit_request("event.session", "{\"event\":\"login\"}");
+    CHECK(ids[27] && ids[28], "priority close and subsequent login accepted");
+    Job *closing = g_hash_table_lookup(jobs, ids[27]);
+    Job *later_login = g_hash_table_lookup(jobs, ids[28]);
+    CHECK(g_str_equal(closing->state, "queued") && g_str_equal(later_login->state, "queued"), "priority close waits for active unlock and blocks later login");
+    release("release-unlock");
+    CHECK(wait_marker("close-started"), "priority close runs after unlock and cancelled backup");
+    CHECK(g_str_equal(((Job *)g_hash_table_lookup(jobs, ids[23]))->state, "cancelled"), "priority close cancelled the backup");
+    CHECK(!marker("vault.update") && g_str_equal(later_login->state, "queued"), "settings changes and later login wait for close");
+    release("release-close");
+    CHECK(wait_finished(closing, 5) && wait_finished(later_login, 5) && marker("vault.update"), "queued operations resume after locking");
+    g_print("Inventory queue regression passed: bounded readers, concurrent backup and unlock, and priority close ordering.\n");
 done:
     g_free(rejected);
     cleanup();

@@ -915,7 +915,7 @@ ov_vault_open_record() {
     mountpoint=$(ov_vault_field "$record" mountpoint)
     if ov_vault_is_open "$record"; then
         if ! ov_vault_mount_safe "$(ov_vault_active_mount "$record")" || ! ov_vault_mount_safe "$mountpoint"; then
-            ov_fail unsafe_mount "This vault was opened without required filesystem protections. Close it and reopen it before use."
+            ov_fail unsafe_mount "The vault mount lacks required protections."
         fi
         return 0
     fi
@@ -932,15 +932,15 @@ ov_vault_open_record() {
     ov_vault_hook_context "$record"
     ov_progress unlock "Unlocking the vault" 20
     ov_vault_tomb_keyed "$record" open "$(ov_vault_field "$record" file)" "$engine" -p "${swap_args[@]}" -o rw,noatime,nodev,nosuid ||
-        ov_fail unlock_failed "The vault could not be unlocked. Check the key and passphrase."
+        ov_fail unlock_failed "Tomb could not unlock the vault."
     ov_vault_is_open "$record" || ov_fail verification_failed "The unlocked device could not be verified."
     if ! ov_vault_mount_safe "$engine"; then
         ov_vault_tomb close "$(ov_vault_selector "$record")" -n || true
-        ov_fail unsafe_mount "Required filesystem protections could not be verified. The vault has not been exposed."
+        ov_fail unsafe_mount "Vault mount protections could not be verified."
     fi
     if ! ov_vault_is_exposed "$record" || [[ $(cat "$OV_VAULT_TEMP_DIR/hook-error" 2>/dev/null) == mapping ]]; then
         ov_vault_tomb close "$(ov_vault_selector "$record")" -n || true
-        ov_fail mapping_failed "A native mapping or the registered mountpoint could not be exposed safely. Check the mount state before retrying."
+        ov_fail mapping_failed "The vault mountpoint or a bind hook failed."
     fi
     [[ ! -e $OV_VAULT_TEMP_DIR/hook-error ]] || ov_fail hook_failed "The vault is open, but its native open hook failed."
     record=$(jq --arg time "$(ov_now)" --arg user "$OV_USER" '.last_opened_at=$time | .last_opened_by=$user | .updated_at=$time' <<< "$record")
@@ -955,7 +955,7 @@ ov_vault_close_record() {
     local record=$1 force=${2:-false} id name
     local -x OV_TOMB_RECORD OV_TOMB_PUBLIC OV_TOMB_TRUST OV_TOMB_HOME
     if [[ ${OV_EXECUTION_SCOPE:-system} == personal && $force == true ]]; then
-        ov_fail admin_required 'Force locking can terminate other processes. Unlock administrator access, or close applications and use normal locking.'
+        ov_fail admin_required 'Force close requires administrator access.'
     fi
     id=$(ov_vault_field "$record" id)
     OV_VAULT_ENGINE_MOUNT=$(ov_vault_active_mount "$record")
@@ -969,8 +969,8 @@ ov_vault_close_record() {
     local action=close rc=0
     [[ $force != true ]] || action=slam
     ov_vault_tomb "$action" "$name" || rc=$?
-    [[ ! -e $OV_VAULT_TEMP_DIR/hook-error ]] || ov_fail hook_failed "The native close hook failed; the vault remains open."
-    ((rc == 0)) || ov_fail busy "The vault could not close. Close applications using it, or explicitly request force close."
+    [[ ! -e $OV_VAULT_TEMP_DIR/hook-error ]] || ov_fail hook_failed "The native close hook failed. The vault is still open."
+    ((rc == 0)) || ov_fail busy "Tomb could not close the vault."
     ov_vault_require_closed "$record"
     ov_vault_unpin "$record" || ov_fail cleanup_failed "The vault is closed, but its temporary container reference could not be detached."
     rmdir -- "$(ov_vault_engine_mount "$record")" 2>/dev/null || true
@@ -1194,10 +1194,17 @@ ov_vault_update() {
 # Configuration replacements are prepared on the state filesystem before the
 # user's rename. Publishing each prepared record is atomic. An interrupted
 # worker leaves enough information for the next worker to finish the commit.
-ov_vault_finish_rename() {
+ov_vault_finish_rename() (
     local pending="$OV_ROOT/.rename-pending" prepared="$OV_ROOT/.rename-prepare"
     local old new identity replacement collection directory
     [[ -d $pending ]] || return 0
+    # A backup normally needs only backup.lock. Serialize publication with
+    # vault workers if the preceding rename was interrupted.
+    if [[ -z ${OV_LOCK_FD:-} ]]; then
+        exec {OV_LOCK_FD}>"$OV_ROOT/operation.lock"
+        flock -w 300 "$OV_LOCK_FD" || ov_fail busy 'The vault rename is in progress.'
+        [[ -d $pending ]] || return 0
+    fi
     if [[ -f $pending/intent ]]; then
         old=$(jq -er .old "$pending/intent"); new=$(jq -er .new "$pending/intent")
         identity=$(jq -er .identity "$pending/intent")
@@ -1225,7 +1232,7 @@ ov_vault_finish_rename() {
     done
     sync -f -- "$OV_ROOT"
     mv -T -- "$pending" "$prepared" && rm -rf -- "$prepared"
-}
+)
 
 ov_vault_rename() {
     local id record old new name identity plan plan_id plans record_set

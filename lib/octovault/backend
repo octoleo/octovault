@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
-unset BASH_ENV ENV CDPATH GLOBIGNORE OV_SECRET_FD OV_OLD_SECRET_FD OV_OLD_KEY_PATH OV_RESOURCE_FD OV_ERROR_FILE OV_STAGE OV_RETAINED_PATHS OV_USER_ENV OV_EXECUTION_SCOPE OV_BACKUP_SCOPE OV_BACKUP_IO OV_BACKUP_TMP OV_BACKUP_WORKSPACE_SCOPE OV_ACCESS_FILE
+unset BASH_ENV ENV CDPATH GLOBIGNORE OV_SECRET_FD OV_OLD_SECRET_FD OV_OLD_KEY_PATH OV_RESOURCE_FD OV_LOCK_FD OV_BACKUP_LOCK_FD OV_ERROR_FILE OV_STAGE OV_RETAINED_PATHS OV_USER_ENV OV_EXECUTION_SCOPE OV_BACKUP_SCOPE OV_BACKUP_IO OV_BACKUP_TMP OV_BACKUP_WORKSPACE_SCOPE OV_ACCESS_FILE
 cd /
 readonly OV_LIB=/usr/lib/octovault
 source "$OV_LIB/common.sh"
@@ -20,11 +20,11 @@ request=$(head -c 1048577)
 ((${#request} <= 1048576)) || ov_fail request_too_large 'Request exceeds the supported size.'
 jq -e 'type=="object" and (.op|type=="string") and ((.params // {})|type=="object")' <<<"$request" >/dev/null || ov_fail invalid_request 'Invalid operation request.'
 OV_OP=$(jq -r .op <<<"$request")
-ov_operation_lock "$OV_OP"
 # shellcheck disable=SC2034 # Shared request consumed by sourced adapters.
 OV_PARAMS=$(jq -c '.params // {}' <<<"$request")
 jq -e 'has("execution_scope") or has("scope")' <<< "$OV_PARAMS" >/dev/null &&
     ov_fail invalid_request 'Execution permissions cannot be selected in operation parameters.'
+ov_operation_lock "$OV_OP"
 source "$OV_LIB/vault.sh"
 # Inventory has independent lock rules. Safety closure and diagnostics must
 # remain available if a drive disappears during a rename. Close-triggered

@@ -21,7 +21,10 @@ ov_priority_defer() {
         rm -f -- "$temporary"; return 1
     fi
     chmod 0600 "$temporary"
-    mv -fT -- "$temporary" "$OV_PRIORITY_STATE/events/interrupted-$id.json"
+    # Recovery checks and unlinks its original marker under the same directory lock.
+    flock "$OV_PRIORITY_STATE/events" mv -fT -- "$temporary" "$OV_PRIORITY_STATE/events/interrupted-$id.json" || {
+        rm -f -- "$temporary"; return 1
+    }
 }
 
 ov_priority_blocked() {
