@@ -39,6 +39,22 @@ For an interrupted publication, use **Actions → Test and package → Run workf
 
 GitHub publication and optional APT publication are separate jobs. Missing APT credentials never prevent a versioned GitHub release. GitHub receives both `.deb` packages and their separate SHA-256 manifests using the workflow's temporary `GITHUB_TOKEN`; publication rejects an incomplete pair of distribution builds. No publisher signing key, personal access token, or store account is required. Install a matching newer `.deb` through APT or the desktop package installer to upgrade. Tomb, Restic, and other declared dependencies are installed and updated through the normal Ubuntu package sources.
 
+## OctoLeo package registry
+
+In the GitHub organization’s **Settings → Secrets and variables → Actions**, grant the following organization entries to the publishing repositories. Use **Selected repositories** to start with OctoVault and OctoShield.
+
+| Type | Name | Value |
+| --- | --- | --- |
+| Variable | `VDM_PACKAGES_URL` | `https://get.vastdevelopmentmethod.com` |
+| Variable | `VDM_PACKAGES_USER` | Gitea username of the publishing account with package write access to the `octoleo` owner |
+| Secret | `VDM_PACKAGES_TOKEN` | That account’s Gitea personal access token with `write:package` scope |
+
+The nonempty URL enables publication. The workflow obtains the Gitea owner from GitHub’s repository owner. Configure this repository’s `vdm-packages` environment to allow deployments from the `main` branch. Environment deployment rules apply to the publish job. The shared organization secret is available to workflows in every repository you grant access to, so scope that grant independently.
+
+OctoVault uploads the two stable GitHub release assets for the exact tested commit to `noble/main` and `resolute/main`. A retry accepts identical bytes and fails on a conflict. Anonymous downloads are matched to the GitHub release, attested, and verified against this workflow and commit. The workflow summary records the served URLs and hashes. Re-run the failed jobs for an interrupted publication. A new workflow-only commit does not republish an older GitHub tag.
+
+Pull requests exercise an upgrade from a checksum-pinned GitHub release to the test artifacts on both native Ubuntu VMs. After publication, the VMs enroll using the [reviewed registry key](../.github/vdm-apt-fingerprint), verify the signed APT candidate and its digest, and install the application. They upgrade the newest earlier version from that suite when available. For the first publication they migrate the matching GitHub package. Each VM opens a pre-upgrade vault, restores a pre-upgrade backup, and checks the installed service. The existing GitHub Pages feed remains independently deployable.
+
 ## Optional signed APT updates
 
 The workflow also builds an inspectable unsigned APT repository from both tested amd64 packages. It contains separate `noble` and `resolute` package pools, indexes, and AppStream metadata, plus the application icon, and is explicitly marked `UNSIGNED-TEST-ONLY`. Each suite indexes only its own Ubuntu build. This artifact is for inspection and tests, never client enrollment. Unit tests additionally use a fresh, passphrase-protected disposable GnuPG key to verify actual signatures, altered index and metadata rejection, fingerprint checks, and separation of private signing material from public files.

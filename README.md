@@ -6,6 +6,23 @@ OctoVault provides two independent tracks. Vaults protect local working folders;
 
 ## Install
 
+### OctoLeo APT updates
+
+When `octovault` appears in the [OctoLeo installation guide](https://get.vastdevelopmentmethod.com/assets/install.html?owner=octoleo), select Ubuntu 24.04 (`noble`) or 26.04 (`resolute`), component `main`, architecture `amd64`. Compare the registry key’s full primary fingerprint with the [fingerprint in this repository](.github/vdm-apt-fingerprint) before enrolling. OctoVault and OctoShield share this source, so a computer enrolled for either application needs only one subscription.
+
+After enrolling, these commands show the selected feed, install OctoVault, and upgrade it on subsequent releases:
+
+```bash
+sudo apt update
+apt-cache policy octovault
+sudo apt install octovault
+sudo apt install --only-upgrade octovault
+```
+
+To remove the application, run `sudo apt remove octovault`. Your registered vaults and backup data stay on disk. Existing subscribers can continue using the OctoVault GitHub Pages feed. The versioned GitHub downloads are also available during rollout.
+
+### Download a Debian package
+
 Download the `.deb` and checksum manifest matching **your Ubuntu release and CPU architecture** from [Releases](https://github.com/octoleo/octovault/releases). CI builds and tests separate Ubuntu 24.04 LTS and 26.04 LTS packages for amd64, with GNOME as the tested desktop. Open the matching package in the desktop package installer, or use APT.
 
 **Ubuntu 24.04:**
@@ -161,7 +178,7 @@ Upgrading with a newer matching `.deb` preserves configuration, encrypted creden
 
 Read [packaging and release](docs/packaging.md), [security](docs/security.md), and [recovery](docs/recovery.md). CI builds the real GUI and CLI, tests the backend and service, runs native GTK smoke checks as an ordinary user, and verifies Debian install/upgrade/removal behavior. Tests run on pull requests; public release publication occurs only after a new version is merged into `main` and the required workflow jobs pass. Existing published versions are never overwritten.
 
-GitHub releases use the built-in workflow token and require no store or signing credentials. An optional, separate job publishes a signed APT repository through GitHub Pages when its signing key, fingerprint, and public URL are configured. Without that configuration, APT deployment is skipped and versioned GitHub downloads remain available. This is native Debian/APT distribution, not a Snap Store upload; see the [publisher setup](docs/packaging.md).
+The release workflow publishes stable GitHub assets to the OctoLeo APT registry when the organization enables publishing. Its Ubuntu VMs verify the served packages and exercise vault access and backup restore across a package upgrade. The existing GitHub Pages APT publication has its own signing and deployment settings. See the [publisher setup](docs/packaging.md).
 
 ## Credits and licenses
 
