@@ -1,3 +1,9 @@
+octovault (1.3.6) unstable; urgency=medium
+
+  * Point the Debian and AppStream homepages to the OctoVault project.
+
+ -- Vast Development Method <octoleo@users.noreply.github.com>  Sat, 05 Dec 2026 15:14:52 +0200
+
 octovault (1.3.5) unstable; urgency=medium
 
   * Allow a vault to unlock while an unrelated backup is running.

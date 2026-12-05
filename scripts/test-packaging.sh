@@ -8,6 +8,8 @@ desktop-file-validate data/io.vdm.OctoVault.desktop data/io.vdm.OctoVault.Sessio
 xmllint --noout data/io.vdm.OctoVault.metainfo.xml data/io.vdm.octovault.policy data/io.vdm.OctoVault1.conf
 appstreamcli validate --no-net data/io.vdm.OctoVault.metainfo.xml
 [[ $(xmllint --xpath 'string(/component/id)' data/io.vdm.OctoVault.metainfo.xml) == io.vdm.OctoVault ]]
+project_homepage=https://github.com/octoleo/octovault
+[[ $(xmllint --xpath 'string(/component/url[@type="homepage"])' data/io.vdm.OctoVault.metainfo.xml) == "$project_homepage" ]]
 for action in manage recovery; do
     [[ $(xmllint --xpath "count(/policyconfig/action[@id='io.vdm.octovault.$action'])" data/io.vdm.octovault.policy) == 1 ]]
 done
@@ -15,6 +17,7 @@ if [[ $# == 1 ]]; then
     package=$(realpath -- "$1")
     [[ $(dpkg-deb -f "$package" Package) == octovault ]]
     [[ $(dpkg-deb -f "$package" Version) == "$(cat VERSION)" ]]
+    [[ $(dpkg-deb -f "$package" Homepage) == "$project_homepage" ]]
     contents=$(dpkg-deb --contents "$package")
     for path in usr/bin/octovault usr/bin/octovault-gtk usr/bin/octovault-session usr/bin/pinentry-octovault usr/libexec/octovault/backend usr/libexec/octovault/daemon usr/libexec/octovault/fido2 usr/libexec/octovault/text-carrier usr/libexec/octovault/run-plan usr/libexec/octovault/event-system usr/libexec/octovault/priority-backend usr/share/octovault/cloak-ciphers/words usr/share/polkit-1/actions/io.vdm.octovault.policy usr/share/dbus-1/system.d/io.vdm.OctoVault1.conf; do
         [[ $contents == *"./$path"* ]] || { printf 'Package missing %s\n' "$path" >&2; exit 1; }
