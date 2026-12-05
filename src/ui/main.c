@@ -469,7 +469,7 @@ static void access_update_header(App *app){
       gtk_widget_set_visible(form->authorize,!permitted);gtk_widget_set_sensitive(form->authorize,app->access_state&&!app->access_busy);
       if(!strcmp(permission,"vault.open")){
         gtk_widget_set_sensitive(form->content,permitted);
-        gtk_widget_set_sensitive(form->submit,permitted&&!form->fido_process&&!form->submitted);
+        gtk_widget_set_sensitive(form->submit,permitted&&!app->access_busy&&!form->fido_process&&!form->submitted);
       }
       if(permitted&&form->access_blocked){form->access_blocked=FALSE;gtk_label_set_text(form->error,"");}
     }
@@ -1359,7 +1359,16 @@ static void update_form_visibility(GObject *object,GParamSpec *pspec,gpointer da
   if(form->compact&&form->content&&form->scroll){int minimum=0,natural=0;gtk_widget_measure(form->content,GTK_ORIENTATION_VERTICAL,480,&minimum,&natural,NULL,NULL);gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(form->scroll),MIN(MAX(minimum,natural),500));}
 }
 static void field_free(gpointer data){Field*f=data;if(f->values)g_ptr_array_unref(f->values);g_free(f);}
-static void form_free(gpointer data){Form*f=data;if(f->guided_backup)backup_setup_form_closed(f->app,f->operation,f->submitted);if(f->automatic){f->app->automatic_prompt=FALSE;g_clear_pointer(&f->app->current_unlock,g_free);g_idle_add(drain_unlocks,f->app);}g_free(f->operation);json_object_unref(f->base);json_object_unref(f->original);g_ptr_array_unref(f->fields);g_free(f->suggested_relative);g_free(f);}
+static void form_free(gpointer data){
+  Form *f=data;
+  if(f->guided_backup)backup_setup_form_closed(f->app,f->operation,f->submitted);
+  if(f->automatic)f->app->automatic_prompt=FALSE;
+  if(!strcmp(f->operation,"vault.open")&&!g_strcmp0(f->app->current_unlock,str(f->original,"id"))){
+    g_clear_pointer(&f->app->current_unlock,g_free);g_idle_add(drain_unlocks,f->app);
+  }
+  g_free(f->operation);json_object_unref(f->base);json_object_unref(f->original);
+  g_ptr_array_unref(f->fields);g_free(f->suggested_relative);g_free(f);
+}
 static char *field_text(Field *f){
   if(GTK_IS_TEXT_VIEW(f->widget)){GtkTextBuffer *b=gtk_text_view_get_buffer(GTK_TEXT_VIEW(f->widget));GtkTextIter start,end;gtk_text_buffer_get_bounds(b,&start,&end);return gtk_text_buffer_get_text(b,&start,&end,FALSE);}
   return g_strdup(gtk_editable_get_text(GTK_EDITABLE(f->widget)));
@@ -1746,9 +1755,13 @@ static void open_form(App*app,const char*operation,const char*title,JsonObject*r
     if(access_record_requires_system(app,permission,record)){access_require(app,"access.grant");return;}
     if(!access_require(app,permission))return;
   }
-  if(!foreground_available(app,permission)){error_window(app,"Operation in progress","Finish or cancel the current operation first.");return;}
+  gboolean authorizing_unlock=!strcmp(operation,"vault.open")&&app->active&&!strcmp(app->active->op,"access.unlock")&&!app->priority_lock;
+  if(!authorizing_unlock&&!foreground_available(app,permission)){error_window(app,"Operation in progress","Finish or cancel the current operation first.");return;}
   Form*f=g_new0(Form,1);f->app=app;f->operation=g_strdup(operation);f->base=json_object_new();f->original=copy_object(record);f->fields=g_ptr_array_new_with_free_func(field_free);f->acknowledge=!strcmp(operation,"repository.create");f->automatic=app->automatic_prompt&&!strcmp(operation,"vault.open");
-  if(record&&*str(record,"id"))json_object_set_string_member(f->base,"id",str(record,"id"));
+  if(record&&*str(record,"id")){
+    json_object_set_string_member(f->base,"id",str(record,"id"));
+    if(!strcmp(operation,"vault.open")&&!app->current_unlock)app->current_unlock=g_strdup(str(record,"id"));
+  }
   if(!strcmp(operation,"migration.recover")){
     json_object_set_string_member(f->base,"migration_id",str(record,"migration_id"));
     json_object_set_string_member(f->base,"action",str(record,"action"));
@@ -1870,6 +1883,12 @@ static void action_clicked(GtkButton*button,gpointer data){
   Action*a=data;GtkWidget*ancestor=gtk_widget_get_ancestor(GTK_WIDGET(button),GTK_TYPE_POPOVER);if(ancestor)gtk_popover_popdown(GTK_POPOVER(ancestor));
   if(!strcmp(a->operation,"ui.backup-setup")){if(access_require(a->app,"backup.save"))open_backup_setup(a->app);return;}
   if(!strcmp(a->operation,"ui.browse-vault")){browse_vault(a->app,a->record);return;}
+  if(!strcmp(a->operation,"vault.open")&&a->app->pending_unlocks&&!g_queue_is_empty(a->app->pending_unlocks)){
+    const char *id=str(a->record,"id");
+    if(g_strcmp0(a->app->current_unlock,id)&&!g_queue_find_custom(a->app->pending_unlocks,id,(GCompareFunc)g_strcmp0))
+      g_queue_push_head(a->app->pending_unlocks,g_strdup(id));
+    g_idle_add(drain_unlocks,a->app);return;
+  }
   if(!strcmp(a->operation,"diagnostic.list")||!strcmp(a->operation,"migration.list")||!strcmp(a->operation,"vault.get")){
     JsonObject*params=json_object_new();if(*str(a->record,"id"))json_object_set_string_member(params,"id",str(a->record,"id"));start_operation(a->app,a->operation,params,a->title,-1,FALSE);json_object_unref(params);return;
   }
@@ -2318,7 +2337,7 @@ static const char *queued_unlock_scope(App *app){
 }
 static gboolean drain_unlocks(gpointer data){
   App *app=data;
-  if(!foreground_available(app,"vault.open")||app->automatic_prompt||app->access_status_pending||!app->collections[0])return G_SOURCE_REMOVE;
+  if(!foreground_available(app,"vault.open")||app->current_unlock||app->access_status_pending||!app->collections[0])return G_SOURCE_REMOVE;
   if(g_queue_is_empty(app->pending_unlocks)){clear_shared_unlock(app);return G_SOURCE_REMOVE;}
   JsonObject *record=registered_vault(app,g_queue_peek_head(app->pending_unlocks));
   if(record&&vault_status_unknown(record))return G_SOURCE_REMOVE;

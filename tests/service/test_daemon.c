@@ -321,6 +321,18 @@ static void pending_session_discovery(void)
     g_assert_false(access_pending_current(&p));
     access_unwatch_request(&p);
 }
+static void stale_session_failure(void)
+{
+    reset_access();
+    Pending status = access_pending(":1.1"); status.op = "access.status";
+    Pending unlock = access_pending(status.sender);
+    access_create_lease(&unlock, "system");
+    access_revoke_failed_sender(&status);
+    g_assert_true(g_hash_table_contains(access_leases, status.sender));
+    Pending current = access_pending(status.sender);
+    access_revoke_failed_sender(&current);
+    g_assert_false(g_hash_table_contains(access_leases, status.sender));
+}
 static void pending_bound_session(void)
 {
     reset_access();
@@ -471,6 +483,7 @@ int main(int argc, char **argv)
     g_test_add_func("/daemon/access/display-notifications", display_notifications);
     g_test_add_func("/daemon/access/pending-revocation", pending_revocation);
     g_test_add_func("/daemon/access/pending-session-discovery", pending_session_discovery);
+    g_test_add_func("/daemon/access/stale-session-failure", stale_session_failure);
     g_test_add_func("/daemon/access/pending-bound-session", pending_bound_session);
     g_test_add_func("/daemon/access/lease-scope-and-expiry", lease_scope_and_expiry);
     g_test_add_func("/daemon/access/recovery-result-lifetime", recovery_result_lifetime);

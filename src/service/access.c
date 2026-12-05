@@ -316,11 +316,17 @@ static void access_check_polkit(Pending *p, const gchar *action, gboolean intera
             action, g_variant_builder_end(&details), interactive ? 1u : 0u, ""),
         G_VARIANT_TYPE("((bba{ss}))"), G_DBUS_CALL_FLAGS_NONE, interactive ? 180000 : 5000, NULL, access_polkit_done, p);
 }
+static void access_revoke_failed_sender(Pending *p)
+{
+    /* A lookup started before a new lease cannot revoke that lease on failure. */
+    if (g_hash_table_contains(access_sender_revisions, p->sender) &&
+        p->sender_revision == access_revision(access_sender_revisions, p->sender)) access_revoke_sender(p->sender);
+}
 static void access_session_failed(Pending *p, const gchar *message)
 {
     p->session_active = FALSE;
     g_free(p->availability_reason); p->availability_reason = g_strdup(message);
-    access_revoke_sender(p->sender);
+    access_revoke_failed_sender(p);
     if (!strcmp(p->op, "access.status") || !strcmp(p->op, "access.lock")) access_send_status(p);
     else access_error(p, "AUTH_SESSION_UNAVAILABLE", message);
 }
@@ -530,14 +536,14 @@ static void access_session_path_done(GObject *bus, GAsyncResult *result, gpointe
         gchar *remote = error ? g_dbus_error_get_remote_error(error) : NULL;
         gboolean no_session = remote && g_str_has_suffix(remote, ".NoSessionForPID");
         g_free(remote); g_clear_error(&error);
-        if (no_session && p->caller_session_path) access_session_failed(p, "The calling application's login session ended during authentication.");
+        if (no_session && p->caller_session_path) access_session_failed(p, "Login session ended.");
         else if (no_session) access_resolve_display(p);
         else access_session_failed(p, "The calling application is not attached to a login session recognized by logind.");
         return;
     }
     const gchar *path; g_variant_get(reply, "(&o)", &path);
     if (p->auth_action && g_strcmp0(p->caller_session_path, path)) {
-        g_variant_unref(reply); access_session_failed(p, "The calling application's login session changed during authentication."); return;
+        g_variant_unref(reply); access_session_failed(p, "Login session changed."); return;
     }
     if (!p->caller_session_path) p->caller_session_path = g_strdup(path);
     access_load_session_properties(p, path); g_variant_unref(reply);

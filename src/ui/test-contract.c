@@ -590,6 +590,8 @@ static void test_native_login_unlock_batch(void)
     App app={.access_background_launch=TRUE,.access_startup_pending=TRUE,.access_status_pending=TRUE};
     app.jobs=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,0));app.window=GTK_WINDOW(gtk_window_new());
     gtk_window_set_child(app.window,GTK_WIDGET(app.jobs));
+    app.access_label=GTK_LABEL(gtk_label_new(NULL));app.access_hint=GTK_LABEL(gtk_label_new(NULL));
+    app.access_button=gtk_button_new();
     app.activity=g_ptr_array_new_with_free_func(g_free);app.pending_unlocks=g_queue_new();
     const char *ids[]={"personal","management"};
     const char *passphrases[]={"first test vault passphrase","second test vault passphrase"};
@@ -605,6 +607,11 @@ static void test_native_login_unlock_batch(void)
     Operation *authorization=app.active;
     g_assert_nonnull(authorization);g_assert_cmpstr(authorization->op,==,"access.unlock");
     g_assert_cmpstr(authorization->title,==,"Authorize management");
+    GListModel *toplevels=gtk_window_get_toplevels();guint before=g_list_model_get_n_items(toplevels);
+    GtkWidget *unlock=action_button(&app,"Unlock","vault.open",registered_vault(&app,"personal"),NULL);
+    g_object_ref_sink(unlock);g_signal_emit_by_name(unlock,"clicked");g_object_unref(unlock);
+    g_assert_cmpuint(g_queue_get_length(app.pending_unlocks),==,2);
+    g_assert_cmpuint(g_list_model_get_n_items(toplevels),==,before);
     drain_unlocks(&app);g_assert_true(app.active==authorization);g_assert_cmpuint(app.access_generation,==,1);
 
     /* operation_done clears the foreground job before handling its reply.
@@ -629,6 +636,19 @@ static void test_native_login_unlock_batch(void)
         gtk_window_destroy(window);g_object_unref(window);
     }
     g_assert_true(g_queue_is_empty(app.pending_unlocks));g_assert_cmpuint(app.access_generation,==,1);g_assert_null(app.active);
+    /* A manually opened system vault must also ask for the correct scope.
+     * Keep its original form and enable the passphrase field after a grant. */
+    access_apply(&app,json_node_get_object(initial));
+    open_form(&app,"vault.open","Unlock vault",registered_vault(&app,"management"));
+    GListModel *windows=gtk_window_get_toplevels();
+    GtkWindow *window=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);
+    Form *manual=g_object_get_data(G_OBJECT(window),"form");g_assert_nonnull(manual);
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(manual->authorize)),==,"Authorize management");
+    g_assert_false(gtk_widget_get_sensitive(manual->submit));g_assert_false(gtk_widget_get_sensitive(manual->content));
+    access_apply(&app,json_node_get_object(granted));
+    g_assert_true(gtk_widget_get_sensitive(manual->submit));g_assert_true(gtk_widget_get_sensitive(manual->content));
+    g_assert_false(gtk_widget_get_visible(manual->authorize));
+    gtk_window_destroy(window);g_object_unref(window);
     json_node_free(initial);json_node_free(granted);
 }
 
