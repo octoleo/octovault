@@ -30,9 +30,9 @@ static void remember_shared_unlock(Form *form,JsonObject *params){
 static void run_form_operation(Form *form,JsonObject *params,const char *operation){
   form->submitted=TRUE;gtk_label_set_text(form->error,"");
   if(!strcmp(operation,"vault.open"))remember_shared_unlock(form,params);
-  start_operation(form->app,operation,params,!strcmp(operation,"vault.update")&&!strcmp(form->operation,"ui.fido-enroll")?"Register FIDO2 security key":gtk_window_get_title(form->window),-1,form->acknowledge);
-  if(form->app->active&&!strcmp(form->app->active->op,operation)){
-    form->app->active->setup_window=g_object_ref(form->window);clear_form_secrets(form);gtk_widget_set_visible(GTK_WIDGET(form->window),FALSE);
+  Operation *job=start_operation(form->app,operation,params,!strcmp(operation,"vault.update")&&!strcmp(form->operation,"ui.fido-enroll")?"Register FIDO2 security key":gtk_window_get_title(form->window),-1,form->acknowledge);
+  if(job){
+    job->setup_window=g_object_ref(form->window);clear_form_secrets(form);gtk_widget_set_visible(GTK_WIDGET(form->window),FALSE);
   }else gtk_window_destroy(form->window);
 }
 static const char *fido_error_message(const char *code){

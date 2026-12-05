@@ -177,34 +177,52 @@ ov_event_queue_plan() {
     }
 }
 
+ov_event_retry_plan() (
+    local id=$1 record=$2 marker=$3 vault OV_RECORD
+    # priority-close can replace a marker while systemd accepts the start.
+    exec 3< "$marker" || return 1
+    if [[ $(jq -r '.vault_mode // "none"' <<<"$record") == open-files ]]; then
+        vault=$(jq -r '.vault_id // empty' <<<"$record")
+        [[ $vault =~ ^[a-zA-Z0-9_-]{1,64}$ && -f $OV_ROOT/vaults/$vault.json ]] || return 0
+        ov_load vaults "$vault"
+        ov_vault_is_exposed "$OV_RECORD" || return 0
+    fi
+    ov_event_queue_plan "$id" "$record" || return 0
+    # Hold the publisher's directory lock only for the identity check and unlink.
+    exec 4< "$OV_ROOT/events" || return 1
+    flock 4 || return 1
+    if [[ $marker -ef /proc/self/fd/3 ]]; then rm -f -- "$marker"; fi
+)
+
 ov_event_vault_transition() {
-    local event=$1 vault=$2 record trigger id records
+    local event=$1 vault=$2 record trigger id records marker
     [[ "$event" == vault-open || "$event" == vault-close ]] || return 1
     records=$(ov_event_records plans) || return 1
     while IFS= read -r record; do
-        [[ -n "$record" ]] || continue
+        [[ -n "$record" && $(jq -r '.vault_id // ""' <<<"$record") == "$vault" ]] || continue
         trigger=$(jq -r '.trigger // "manual"' <<<"$record")
-        [[ "$trigger" == "$event" && $(jq -r '.vault_id // ""' <<<"$record") == "$vault" ]] || continue
-        id=$(jq -er '.id' <<<"$record") || continue
-        ov_event_queue_plan "$id" "$record" || true
+        id=$(jq -er '.id' <<<"$record") || continue; ov_id "$id"
+        marker="$OV_ROOT/events/interrupted-$id.json"
+        if [[ $event == vault-open && -f $marker && ! -L $marker ]] &&
+            [[ $trigger == "$event" || $(jq -r '.vault_mode' <<<"$record") == open-files ]]; then
+            ov_event_retry_plan "$id" "$record" "$marker" || true
+        elif [[ $trigger == "$event" ]]; then
+            ov_event_queue_plan "$id" "$record" || true
+        fi
     done <<<"$records"
 }
 
 ov_event_resume_plans() {
-    local marker id record queue_status
+    local marker id OV_RECORD
     [[ -d "$OV_ROOT/events" ]] || return 0
     for marker in "$OV_ROOT/events/"interrupted-*.json; do
         [[ -f "$marker" && ! -L "$marker" ]] || continue
         id=$(jq -er '.plan_id' "$marker") || continue
         ov_id "$id"
-        if [[ ! -f "$OV_ROOT/plans/$id.json" ]]; then rm -f -- "$marker"; continue; fi
-        ov_load plans "$id"; record=$OV_RECORD
-        if ov_event_queue_plan "$id" "$record"; then
-            rm -f -- "$marker"
-        else
-            queue_status=$?
-            [[ $queue_status == 2 ]] || ov_progress scheduling 'An interrupted backup remains queued for a later session event.'
-        fi
+        [[ $marker == "$OV_ROOT/events/interrupted-$id.json" ]] || continue
+        if [[ ! -f "$OV_ROOT/plans/$id.json" ]]; then flock "$OV_ROOT/events" rm -f -- "$marker"; continue; fi
+        ov_load plans "$id"
+        ov_event_retry_plan "$id" "$OV_RECORD" "$marker" || true
     done
 }
 

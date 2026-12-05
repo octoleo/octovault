@@ -137,6 +137,63 @@ OV_PARAMS='{"event":"resume"}'
 out=$(ov_event_dispatch); assert_json "$out" '.ok and .data.unlock_requests == []'
 [[ ! -e "$OV_ROOT/events/interrupted-daily.json" ]]
 assert_contains "$log" 'start --no-block octovault-backup-1001-daily.service'
+# Independent interrupted jobs start at login. The linked job keeps its marker
+# until Tomb exposes its files and the network policy permits a service start.
+(
+    OV_ROOT="$work/recovery"
+    mkdir -p "$OV_ROOT/events"
+    : > "$log"
+    ov_vault_is_exposed() {
+        printf 'probe\n' >> "$log"
+        ov_vault_is_open "$1" && jq -e '.test_exposed == true' <<<"$1" >/dev/null
+    }
+    rm() {
+        if [[ ${*: -1} == "$OV_ROOT/events/interrupted-"* ]] && flock -n "$OV_ROOT/events" true; then
+            touch "$work/unlocked-removal"
+        fi
+        command rm "$@"
+    }
+    interrupt_plan() { jq -nc --arg id "$1" '{plan_id:$id}' > "$OV_ROOT/events/interrupted-$1.json"; }
+    starts() { grep -Fxc "start --no-block octovault-backup-1001-$1.service" "$log" || true; }
+    ov_save vaults files '{"open_on":"manual"}'
+    ov_save plans first '{"trigger":"calendar"}'
+    ov_save plans second '{"trigger":"boot"}'
+    ov_save plans linked '{"trigger":"vault-open","vault_id":"files","vault_mode":"open-files"}'
+    ov_save plans manual '{"trigger":"manual","vault_id":"files","vault_mode":"open-files"}'
+    for id in first second linked; do interrupt_plan "$id"; done
+    OV_PARAMS='{"event":"login"}'
+    ov_event_dispatch >/dev/null
+    [[ $(starts first) == 1 && $(starts second) == 1 && $(starts linked) == 0 ]]
+    ov_event_vault_transition vault-open unrelated
+    [[ $(grep -c '^probe$' "$log") == 1 && -e $OV_ROOT/events/interrupted-linked.json ]]
+
+    ov_save vaults files '{"test_open":true,"test_exposed":false}'
+    ov_event_vault_transition vault-open files
+    ov_save vaults files '{"test_open":true,"test_exposed":true}'
+    busctl() { printf 'u 1\n'; }
+    ov_event_vault_transition vault-open files
+    [[ $(starts linked) == 0 && -e $OV_ROOT/events/interrupted-linked.json ]]
+
+    busctl() { printf 'u 0\n'; }
+    ov_event_vault_transition vault-open files
+    ov_event_dispatch >/dev/null
+    [[ $(starts linked) == 1 && $(starts manual) == 0 && ! -e $OV_ROOT/events/interrupted-linked.json ]]
+    [[ $(starts first) == 1 && $(starts second) == 1 && $(grep -c '^probe$' "$log") == 4 ]]
+    interrupt_plan manual
+    ov_event_vault_transition vault-open files
+    [[ $(starts linked) == 2 && $(starts manual) == 1 && ! -e $OV_ROOT/events/interrupted-manual.json ]]
+
+    # run-plan may atomically publish a new interruption during the start.
+    source lib/octovault/priority.sh
+    interrupt_plan first
+    systemctl() {
+        flock -n "$OV_ROOT/events" true || return 1
+        OV_PRIORITY_STATE=$OV_ROOT ov_priority_defer first "new close"
+    }
+    ov_event_resume_plans
+    jq -e '.reason == "new close"' "$OV_ROOT/events/interrupted-first.json" >/dev/null
+    [[ ! -e $work/unlocked-removal ]]
+)
 # Damaged root-owned state cannot silently report a successful lock.
 printf '{broken' > "$OV_ROOT/vaults/broken.json"
 OV_PARAMS='{"event":"sleep"}'

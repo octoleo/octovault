@@ -46,8 +46,8 @@ done
 sha256sum --check --status "$work/before.sha256"
 printf 'ok - all four inventories read unchanged records while the operation lock is held\n'
 
-# Only the four inventories bypass the lock, never data access or mutation.
-for operation in backup.run vault.open diagnostic.list; do
+# Vault work and configuration changes still wait for a vault writer.
+for operation in vault.open diagnostic.list; do
     request=$(jq -cn --arg op "$operation" '{op:$op,params:{id:"existing"}}')
     status=0
     timeout --kill-after=1 1 env OV_TEST_ROOT="$work/state" \

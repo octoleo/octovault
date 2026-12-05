@@ -626,6 +626,30 @@ static void test_inventory_refresh_coalescing(void)
     g_assert_false(app.collection_pending[2]);g_clear_error(&error);
 }
 
+static void test_unlock_during_manual_backup(void)
+{
+    Operation backup={.op="backup.run"},unlock={.op="vault.open"};
+    App app={.backup=&backup};
+    g_assert_true(foreground_available(&app,"access.unlock"));
+    g_assert_true(foreground_available(&app,"vault.open"));
+    g_assert_true(foreground_available(&app,"vault.close"));
+    g_assert_false(foreground_available(&app,"access.lock"));
+    g_assert_false(foreground_available(&app,"backup.run"));
+    g_assert_false(foreground_available(&app,"vault.rename"));
+    app.active=&unlock;
+    g_assert_false(foreground_available(&app,"vault.open"));
+    g_assert_false(foreground_available(&app,"access.unlock"));
+    g_assert_true(foreground_available(&app,"vault.close"));
+    app.priority_lock=json_object_new();
+    g_assert_false(foreground_available(&app,"vault.open"));
+    g_assert_false(foreground_available(&app,"vault.close"));
+    json_object_unref(app.priority_lock);app.priority_lock=NULL;
+    app.backup=NULL;
+    g_assert_false(foreground_available(&app,"backup.run"));
+    app.active=NULL;
+    g_assert_true(foreground_available(&app,"backup.run"));
+}
+
 static void test_unknown_vault_status_keeps_registration(void)
 {
     App app={0};app.smoke=TRUE;app.pending_unlocks=g_queue_new();GError *error=NULL;
@@ -633,7 +657,7 @@ static void test_unknown_vault_status_keeps_registration(void)
     g_assert_no_error(error);collection_refresh_complete(&app,0,payload,&error);json_node_free(payload);g_assert_no_error(error);
     g_assert_cmpint(collection_count(&app,0),==,1);g_assert_null(collection_notice(&app,0));
     JsonObject *record=registered_vault(&app,"saved-vault");g_assert_nonnull(record);g_assert_true(vault_status_unknown(record));g_assert_null(vault_protected_locations(record));
-    g_assert_nonnull(strstr(vault_status_notice(record),"Another operation is running"));
+    g_assert_nonnull(strstr(vault_status_notice(record),"Vault status is being updated."));
     g_queue_push_tail(app.pending_unlocks,g_strdup("saved-vault"));
     g_assert_cmpint(drain_unlocks(&app),==,G_SOURCE_REMOVE);g_assert_cmpuint(g_queue_get_length(app.pending_unlocks),==,1);g_assert_false(app.automatic_prompt);
     json_object_set_string_member(record,"status","closed");g_assert_false(vault_status_unknown(record));g_assert_null(vault_status_notice(record));
@@ -643,6 +667,7 @@ static void test_unknown_vault_status_keeps_registration(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/ui/unlock-during-manual-backup",test_unlock_during_manual_backup);
     g_test_add_func("/ui/inventory-failure-preserves-records",test_inventory_failure_preserves_records);
     g_test_add_func("/ui/inventory-refresh-coalescing",test_inventory_refresh_coalescing);
     g_test_add_func("/ui/unknown-vault-keeps-registration",test_unknown_vault_status_keeps_registration);

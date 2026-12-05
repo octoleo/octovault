@@ -38,7 +38,7 @@ typedef struct {
     GString *output, *errors;
     JsonNode *result;
     gboolean stdin_done, stdout_done, stderr_done, process_done, success, cancelled, overflow, priority;
-    gboolean requires_session, one_shot, auth_invalidated, inventory;
+    gboolean requires_session, one_shot, auth_invalidated, inventory, can_share_backup;
     guint kill_timer;
     GPid pid;
 } Job;
@@ -292,20 +292,40 @@ static void start_job(Job *j)
     g_subprocess_wait_check_async(j->process, NULL, process_done, j);
 }
 
-static void start_next(guint32 uid)
+/* Keep one worker available alongside a backup for vault access or desktop
+ * observers. They still serialize with one another. The backend checks the
+ * backing inode before opening a vault or backing up its container. */
+static Job *next_job(guint32 uid)
 {
-    if (shutting_down) return;
-    GHashTableIter iter; gpointer value; Job *next = NULL;
+    GHashTableIter iter; gpointer value;
+    Job *running = NULL, *next = NULL, *alongside_backup = NULL;
     gboolean inventory_running = FALSE;
     g_hash_table_iter_init(&iter, jobs);
     while (g_hash_table_iter_next(&iter, NULL, &value)) {
         Job *j = value;
         if (j->uid != uid || terminal(j)) continue;
         if (j->inventory) { inventory_running = TRUE; continue; }
-        if (g_str_equal(j->state, "running")) return;
-        if (!next || (j->priority && !next->priority) || (j->priority == next->priority && j->created < next->created)) next = j;
+        if (g_str_equal(j->state, "running")) {
+            if (running) return NULL;
+            running = j;
+            continue;
+        }
+        if (!next || (j->priority && !next->priority) || (j->priority == next->priority && j->created < next->created))
+            next = j;
+        if (j->can_share_backup && (!alongside_backup || j->created < alongside_backup->created)) alongside_backup = j;
     }
-    if (next && (!next->priority || !inventory_running)) start_job(next);
+    if (!next) return NULL;
+    if (next->priority) return running || inventory_running ? NULL : next;
+    if (!running) return next;
+    if (g_str_equal(running->op, "backup.run")) return alongside_backup;
+    if (running->can_share_backup && g_str_equal(next->op, "backup.run")) return next;
+    return NULL;
+}
+
+static void start_next(guint32 uid)
+{
+    Job *next;
+    while (!shutting_down && (next = next_job(uid)) != NULL) start_job(next);
 }
 
 static gboolean has_close_policy(guint32 uid, const gchar *event)
@@ -341,22 +361,26 @@ static gboolean has_close_policy(guint32 uid, const gchar *event)
     g_free(directory); return matched;
 }
 
-static gboolean closes_vaults(guint32 uid, const gchar *op, const gchar *request)
+static void classify_vault_job(Job *j)
 {
-    if (g_str_equal(op, "vault.close")) return TRUE;
-    if (!g_str_equal(op, "event.session")) return FALSE;
-    JsonParser *parser = json_parser_new(); gboolean closes = FALSE;
-    if (json_parser_load_from_data(parser, request, -1, NULL)) {
+    static const gchar *const vault_ops[] = { "vault.open", "vault.get", "vault.auth-check", NULL };
+    static const gchar *const observers[] = { "login", "resume", "screen-unlock", "drive", "token", "idle", NULL };
+    j->priority = g_str_equal(j->op, "vault.close");
+    j->can_share_backup = g_strv_contains(vault_ops, j->op);
+    if (!g_str_equal(j->op, "event.session")) return;
+    JsonParser *parser = json_parser_new();
+    if (json_parser_load_from_data(parser, j->request, -1, NULL)) {
         JsonObject *object = json_node_get_object(json_parser_get_root(parser));
         JsonObject *params = json_object_get_object_member(object, "params");
         JsonNode *node = json_object_get_member(params, "event");
         if (node && JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_STRING) {
             const gchar *event = json_node_get_string(node);
-            closes = (g_str_equal(event, "screen-lock") || g_str_equal(event, "sleep") ||
-                     g_str_equal(event, "shutdown") || g_str_equal(event, "logout")) && has_close_policy(uid, event);
+            j->can_share_backup = g_strv_contains(observers, event);
+            j->priority = (g_str_equal(event, "screen-lock") || g_str_equal(event, "sleep") ||
+                           g_str_equal(event, "shutdown") || g_str_equal(event, "logout")) && has_close_policy(j->uid, event);
         }
     }
-    g_object_unref(parser); return closes;
+    g_object_unref(parser);
 }
 
 static gboolean inventory_read(const gchar *op)
@@ -406,7 +430,7 @@ static void submit_authorized(Pending *p)
     j->one_shot = p->one_shot;
     j->policy_revision = p->policy_revision; j->sender_revision = p->sender_revision; j->session_revision = p->session_revision;
     j->request = g_steal_pointer(&p->request); j->state = g_strdup("queued"); j->inventory = inventory;
-    j->priority = closes_vaults(j->uid, j->op, j->request);
+    classify_vault_job(j);
     j->stage = g_strdup("queued"); j->message = g_strdup("Waiting to start"); j->percent = -1;
     j->created = g_get_monotonic_time(); j->created_at = g_get_real_time() / G_USEC_PER_SEC;
     j->output = g_string_new(NULL); j->errors = g_string_new(NULL);

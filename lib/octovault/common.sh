@@ -263,7 +263,7 @@ ov_resource_lock() {
         identity=$(realpath -m -- "$1" | sha256sum | cut -d' ' -f1)
     fi
     exec {OV_RESOURCE_FD}>"/run/octovault/locks/$identity.lock"
-    flock -n "$OV_RESOURCE_FD" || ov_fail busy 'Another OctoVault operation is using this container. Retry after it completes.'
+    flock -w "${2:-0}" "$OV_RESOURCE_FD" || ov_fail busy 'The vault container is in use.'
 }
 ov_resource_unlock() {
     if [[ ${OV_RESOURCE_FD-} =~ ^[0-9]+$ ]]; then exec {OV_RESOURCE_FD}>&-; fi
@@ -285,13 +285,33 @@ ov_init() {
 }
 # shellcheck disable=SC2034 # Busy state is consumed by the sourced vault adapter.
 ov_operation_lock() {
-    # Saved records are published atomically. Vault live-status probes also
-    # read inside mounted filesystems, so protect them from concurrent unmounts
-    # without waiting behind a backup to show the saved registrations.
+    local operation=$1
     OV_VAULT_INVENTORY_BUSY=false
-    case "$1" in destination.list|repository.list|backup.list) return ;; esac
+    case "$operation" in
+        destination.list|repository.list|backup.list) return ;;
+        event.handle|event.session) operation+=".$(ov_param event)" ;;
+    esac
+
+    # Backups and vault opens can overlap. Configuration changes take both
+    # locks, backup first, so a waiting writer never blocks a vault unlock.
+    case "$operation" in
+        vault.list|vault.get|vault.auth-check|vault.open|event.session.login|event.session.screen-unlock|event.session.resume|event.session.drive|event.session.token|event.session.idle) ;;
+        *)
+            exec {OV_BACKUP_LOCK_FD}>"$OV_ROOT/backup.lock"
+            if [[ $operation == event.handle.timer ]]; then
+                # systemd can cancel queued plans on shutdown or priority close.
+                flock "$OV_BACKUP_LOCK_FD" || ov_fail busy 'Backup queue unavailable.'
+            else
+                flock -w 300 "$OV_BACKUP_LOCK_FD" || ov_fail busy 'Another backup or configuration change is running.'
+            fi
+            if [[ $operation == backup.run || $operation == event.handle.timer ]]; then
+                return 0
+            fi
+            ;;
+    esac
+
     exec {OV_LOCK_FD}>"$OV_ROOT/operation.lock"
-    if [[ $1 == vault.list ]]; then
+    if [[ $operation == vault.list ]]; then
         local status=0
         flock -sn "$OV_LOCK_FD" || status=$?
         if ((status)); then
@@ -302,6 +322,5 @@ ov_operation_lock() {
         fi
         return
     fi
-    # Every other operation retains the exclusive per-user lock.
-    flock -w 300 "$OV_LOCK_FD" || ov_fail busy 'Another operation is still running. Try again when it completes.'
+    flock -w 300 "$OV_LOCK_FD" || ov_fail busy 'Another vault operation is running.'
 }
