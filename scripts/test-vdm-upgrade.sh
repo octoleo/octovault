@@ -98,6 +98,10 @@ cmp "$work/before-upgrade" "$mountpoint/record"
 request vault.close "$close" >/dev/null
 request repository.restore "$(jq -cn --arg id "$repository" --arg target "$work/restored" \
     '{id:$id,target:$target,snapshot:"latest",overwrite:"never"}')" >/dev/null
-cmp "$work/before-upgrade" "$work/restored$work/before-upgrade"
+# The system-scope worker creates private, root-owned restore directories.
+# Verify the restored file as that worker and check its original ownership and mode.
+restored="$work/restored$work/before-upgrade"
+sudo cmp "$work/before-upgrade" "$restored"
+test "$(stat -c '%u:%g:%a' "$work/before-upgrade")" = "$(sudo stat -c '%u:%g:%a' "$restored")"
 printf 'Ubuntu %s amd64: OctoVault %s upgraded to %s (%s); service, vault access and backup restore passed.\n' \
     "$VERSION_ID" "$prior" "$version" "${mode#--}" >> "$GITHUB_STEP_SUMMARY"
