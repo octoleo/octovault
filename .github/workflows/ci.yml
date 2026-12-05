@@ -153,6 +153,7 @@ jobs:
         run: |
           bash tests/test-release.sh
           bash tests/test-publication-config.sh
+          python3 tests/test_publish_vdm_debs.py
           bash tests/test-apt-repository.sh
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -201,6 +202,103 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: bash scripts/publish-release.sh "$GITHUB_SHA" release
+
+  vdm-publish:
+    name: Publish stable release to the OctoLeo APT registry
+    needs: release
+    if: github.repository == 'octoleo/octovault' && needs.release.outputs.available == 'true' && vars.VDM_PACKAGES_URL != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: vdm-packages
+    outputs:
+      noble_sha256: ${{ steps.provenance.outputs.noble_sha256 }}
+      resolute_sha256: ${{ steps.provenance.outputs.resolute_sha256 }}
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ needs.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Download the public release for this tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$RELEASE_TAG" = "v$(cat VERSION)"
+          gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,tagName |
+            jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and (.isDraft or .isPrerelease | not)'
+          test "$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release download "$RELEASE_TAG" --dir release --pattern '*.deb' --pattern 'SHA256SUMS-ubuntu*'
+      - name: Publish and download both Ubuntu packages anonymously for verification
+        env:
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+          VDM_PACKAGES_USER: ${{ vars.VDM_PACKAGES_USER }}
+          VDM_PACKAGES_TOKEN: ${{ secrets.VDM_PACKAGES_TOKEN }}
+        run: bash scripts/publish-vdm-debs.sh octovault "$RELEASE_TAG" release verified
+      - name: Attest the bytes served by the registry
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: 'verified/*.deb'
+          create-storage-record: false
+      - name: Verify both attestations against this workflow and commit
+        id: provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for ubuntu in 24.04 26.04; do
+            suite=noble
+            if [[ $ubuntu == 26.04 ]]; then suite=resolute; fi
+            deb="verified/octovault_${RELEASE_TAG#v}_ubuntu${ubuntu}_amd64.deb"
+            gh attestation verify "$deb" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+              --source-ref refs/heads/main --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+            hash=$(sha256sum "$deb")
+            echo "${suite}_sha256=${hash%% *}" >> "$GITHUB_OUTPUT"
+          done
+
+  vdm-install:
+    name: Verify OctoVault upgrade and recovery on Ubuntu ${{ matrix.ubuntu }}
+    needs: [package, vdm-publish]
+    if: >-
+      !cancelled() && needs.package.result == 'success' &&
+      (github.event_name == 'pull_request' || needs.vdm-publish.result == 'success')
+    runs-on: ubuntu-${{ matrix.ubuntu }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['24.04', '26.04']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: github.event_name == 'pull_request'
+        with:
+          name: octovault-ubuntu-${{ matrix.ubuntu }}-amd64
+          path: packages
+      - name: Enroll the VM in signed OctoLeo updates
+        if: needs.vdm-publish.result == 'success'
+        env:
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+        run: sudo env VDM_PACKAGES_URL="$VDM_PACKAGES_URL" GITHUB_REPOSITORY_OWNER="$GITHUB_REPOSITORY_OWNER" bash scripts/configure-vdm-apt.sh
+      - name: Exercise the installed application across a genuine package upgrade
+        env:
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+          VERIFY_FEED: ${{ needs.vdm-publish.result == 'success' }}
+          VERIFIED_SHA256: ${{ matrix.ubuntu == '24.04' && needs.vdm-publish.outputs.noble_sha256 || needs.vdm-publish.outputs.resolute_sha256 }}
+        run: |
+          if [[ $VERIFY_FEED == true ]]; then
+            bash scripts/test-vdm-upgrade.sh --feed
+          else
+            bash scripts/test-vdm-upgrade.sh --artifact
+          fi
 
   apt-configuration:
     name: Check optional APT publication configuration
