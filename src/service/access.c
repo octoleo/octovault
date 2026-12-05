@@ -10,8 +10,10 @@ typedef struct {
     guint64 policy_revision, sender_revision, session_revision, display_revision;
 } AccessLease;
 static GHashTable *access_leases, *access_sender_revisions, *access_session_revisions;
+static GHashTable *access_display_identities;
 static guint64 access_policy_revision = 1;
-static guint64 access_transition_revision;
+static GList *access_pending_requests;
+#define MAX_DISCOVERY_CHANGES 64
 static GFileMonitor *access_monitor;
 static guint access_subscriptions[6];
 static const gchar *access_managed_operations[] = {
@@ -44,6 +46,7 @@ static void access_runtime_init(void)
     access_leases = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, access_lease_free);
     access_sender_revisions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     access_session_revisions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    access_display_identities = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_variant_unref);
 }
 static guint64 access_revision(GHashTable *table, const gchar *key)
 {
@@ -124,9 +127,39 @@ static void access_revoke_sender(const gchar *sender)
     }
     access_clear_recovery();
 }
+static void access_watch_request(Pending *p)
+{
+    if (!p->watching_sessions) {
+        access_pending_requests = g_list_prepend(access_pending_requests, p);
+        p->watching_sessions = TRUE;
+    }
+}
+static void access_unwatch_request(Pending *p)
+{
+    if (p->watching_sessions) {
+        access_pending_requests = g_list_remove(access_pending_requests, p);
+        p->watching_sessions = FALSE;
+    }
+    g_clear_pointer(&p->discovery_changes, g_hash_table_unref);
+}
 static void access_revoke_session(const gchar *path)
 {
-    access_transition_revision++;
+    g_hash_table_remove(access_display_identities, path);
+    for (GList *item = access_pending_requests; item; item = item->next) {
+        Pending *p = item->data;
+        if (!g_strcmp0(path, p->caller_session_path) || !g_strcmp0(path, p->auth_session_path) ||
+            !g_strcmp0(path, p->display_user_path)) p->session_changed = TRUE;
+        else if (!p->auth_action && !p->session_changed) {
+            /* GetSessionByPID and GetUserByPID are asynchronous. Remember
+             * transitions until the corresponding identities are known. */
+            if (!p->discovery_changes)
+                p->discovery_changes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+            if (!g_hash_table_contains(p->discovery_changes, path)) {
+                if (g_hash_table_size(p->discovery_changes) >= MAX_DISCOVERY_CHANGES) p->session_changed = TRUE;
+                else g_hash_table_add(p->discovery_changes, g_strdup(path));
+            }
+        }
+    }
     if (g_hash_table_contains(access_session_revisions, path)) access_bump(access_session_revisions, path);
     GHashTableIter iter; gpointer value;
     g_hash_table_iter_init(&iter, access_leases);
@@ -147,6 +180,7 @@ static void access_revoke_all(void)
 {
     access_policy_revision++;
     g_hash_table_remove_all(access_leases);
+    g_hash_table_remove_all(access_display_identities);
     access_clear_recovery();
 }
 static JsonNode *access_success(JsonObject *data)
@@ -179,8 +213,12 @@ static const gchar *access_string(JsonObject *object, const gchar *key)
 }
 static gboolean access_pending_current(Pending *p)
 {
-    return g_hash_table_contains(access_sender_revisions, p->sender) &&
-        p->transition_revision == access_transition_revision && p->policy_revision == access_policy_revision &&
+    if (p->discovery_changes &&
+        ((p->caller_session_path && g_hash_table_contains(p->discovery_changes, p->caller_session_path)) ||
+         (p->auth_session_path && g_hash_table_contains(p->discovery_changes, p->auth_session_path)) ||
+         (p->display_user_path && g_hash_table_contains(p->discovery_changes, p->display_user_path)))) return FALSE;
+    return !p->session_changed && g_hash_table_contains(access_sender_revisions, p->sender) &&
+        p->policy_revision == access_policy_revision &&
         p->sender_revision == access_revision(access_sender_revisions, p->sender) &&
         (!p->display_user_path || (g_hash_table_contains(access_session_revisions, p->display_user_path) &&
          p->display_revision == access_revision(access_session_revisions, p->display_user_path))) &&
@@ -294,12 +332,12 @@ static void access_one_shot(Pending *p)
         access_session_failed(p, "Reusable authorization requires an active, unlocked local login session."); return;
     }
     p->one_shot = TRUE;
+    if (!access_pending_current(p)) { access_error(p, "AUTH_REVOKED", "Authorization ended before the operation could start."); return; }
     if (!p->auth_completed) {
         p->session_revision = access_revision(access_session_revisions, p->session_path);
         access_check_polkit(p, !strcmp(p->op, "repository.recovery") ? "io.vdm.octovault.recovery" : "io.vdm.octovault.manage", TRUE);
         return;
     }
-    if (!access_pending_current(p)) { access_error(p, "AUTH_REVOKED", "Authorization ended before the operation could start."); return; }
     g_free(p->scope); p->scope = g_strdup("system"); submit_authorized(p);
 }
 static gboolean access_closing_event(Pending *p)
@@ -399,6 +437,28 @@ static void access_display_unavailable(Pending *p)
     }
     access_one_shot(p);
 }
+/* logind re-announces User.Display when other sessions start and stop. Compare
+ * with its verified GetAll reply, including both session ID and object path. */
+static gboolean access_user_identity_differs(GVariant *known, GVariant *properties)
+{
+    const gchar *keys[] = { "UID", "Display", NULL };
+    for (guint i = 0; keys[i]; i++) {
+        g_autoptr(GVariant) reported = g_variant_lookup_value(properties, keys[i], NULL);
+        if (!reported) continue;
+        g_autoptr(GVariant) previous = known ? g_variant_lookup_value(known, keys[i], NULL) : NULL;
+        if (!previous || !g_variant_equal(previous, reported)) return TRUE;
+    }
+    return FALSE;
+}
+static void access_remember_display(Pending *p, GVariant *properties)
+{
+    if (!access_pending_current(p)) return;
+    GVariant *known = g_hash_table_lookup(access_display_identities, p->display_user_path);
+    if (!known)
+        g_hash_table_insert(access_display_identities, g_strdup(p->display_user_path), g_variant_ref(properties));
+    else if (access_user_identity_differs(known, properties))
+        access_revoke_session(p->display_user_path);
+}
 static void access_display_properties_done(GObject *bus, GAsyncResult *result, gpointer user_data)
 {
     Pending *p = user_data;
@@ -409,6 +469,7 @@ static void access_display_properties_done(GObject *bus, GAsyncResult *result, g
         g_variant_get(reply, "(@a{sv})", &properties);
         owner_verified = g_variant_lookup(properties, "UID", "u", &uid) && uid == p->uid;
         valid = access_display_properties(p, properties, &session, &id);
+        if (valid) access_remember_display(p, properties);
         g_variant_unref(properties); g_variant_unref(reply);
     }
     if (!owner_verified) { access_session_failed(p, "The application's logind user identity could not be verified."); return; }
@@ -469,11 +530,16 @@ static void access_session_path_done(GObject *bus, GAsyncResult *result, gpointe
         gchar *remote = error ? g_dbus_error_get_remote_error(error) : NULL;
         gboolean no_session = remote && g_str_has_suffix(remote, ".NoSessionForPID");
         g_free(remote); g_clear_error(&error);
-        if (no_session) access_resolve_display(p);
+        if (no_session && p->caller_session_path) access_session_failed(p, "The calling application's login session ended during authentication.");
+        else if (no_session) access_resolve_display(p);
         else access_session_failed(p, "The calling application is not attached to a login session recognized by logind.");
         return;
     }
     const gchar *path; g_variant_get(reply, "(&o)", &path);
+    if (p->auth_action && g_strcmp0(p->caller_session_path, path)) {
+        g_variant_unref(reply); access_session_failed(p, "The calling application's login session changed during authentication."); return;
+    }
+    if (!p->caller_session_path) p->caller_session_path = g_strdup(path);
     access_load_session_properties(p, path); g_variant_unref(reply);
 }
 static void access_pid_done(GObject *bus, GAsyncResult *result, gpointer user_data)
@@ -487,6 +553,7 @@ static void access_pid_done(GObject *bus, GAsyncResult *result, gpointer user_da
 }
 static void access_resolve_session(Pending *p)
 {
+    access_watch_request(p);
     p->resolving_display = FALSE;
     g_dbus_connection_call(connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID",
         g_variant_new("(s)", p->sender), G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, access_pid_done, p);
@@ -600,7 +667,6 @@ static void access_authorize(Pending *p)
     access_runtime_init();
     if (!g_hash_table_contains(access_sender_revisions, p->sender))
         g_hash_table_insert(access_sender_revisions, g_strdup(p->sender), g_new0(guint64, 1));
-    p->transition_revision = access_transition_revision;
     p->policy_revision = access_policy_revision; p->sender_revision = access_revision(access_sender_revisions, p->sender);
     if (!strcmp(p->op, "access.lock")) {
         access_revoke_sender(p->sender); p->sender_revision = access_revision(access_sender_revisions, p->sender);
@@ -635,7 +701,16 @@ static void access_signal(GDBusConnection *bus, const gchar *sender, const gchar
         }
         return;
     }
-    if (!strcmp(interface, "org.freedesktop.PolicyKit1.Authority") && !strcmp(signal, "Changed")) { access_revoke_all(); return; }
+    if (!strcmp(interface, "org.freedesktop.PolicyKit1.Authority") && !strcmp(signal, "Changed")) {
+        /* Polkit 125+ reports session-list changes with reason 1. logind
+         * tells us which session changed. Untyped or unknown reasons may
+         * indicate a policy change and must still end authorization. */
+        guint16 reason = 0;
+        if (g_variant_is_of_type(parameters, G_VARIANT_TYPE("(q)")))
+            g_variant_get(parameters, "(q)", &reason);
+        if (reason != 1) access_revoke_all();
+        return;
+    }
     if (!strcmp(signal, "SessionRemoved")) {
         const gchar *id, *session; g_variant_get(parameters, "(&s&o)", &id, &session); access_revoke_session(session);
         g_hash_table_remove(access_session_revisions, session); return;
@@ -667,12 +742,8 @@ static void access_signal(GDBusConnection *bus, const gchar *sender, const gchar
             if (revoke) access_revoke_session(path);
         }
         if (!strcmp(changed_interface, "org.freedesktop.login1.User")) {
-            gboolean revoke = FALSE;
-            const gchar *keys[] = { "UID", "Display", NULL };
-            for (guint i = 0; keys[i]; i++) {
-                GVariant *value = g_variant_lookup_value(changed, keys[i], NULL);
-                if (value) { revoke = TRUE; g_variant_unref(value); }
-            }
+            GVariant *known = g_hash_table_lookup(access_display_identities, path);
+            gboolean revoke = access_user_identity_differs(known, changed);
             GVariantIter iter; const gchar *key; g_variant_iter_init(&iter, invalidated);
             while (g_variant_iter_next(&iter, "&s", &key))
                 if (!strcmp(key, "UID") || !strcmp(key, "Display")) revoke = TRUE;
@@ -710,10 +781,12 @@ static void access_initialize(void)
 }
 static void access_shutdown(void)
 {
+    while (access_pending_requests) access_unwatch_request(access_pending_requests->data);
     if (access_monitor) { g_file_monitor_cancel(access_monitor); g_clear_object(&access_monitor); }
     for (guint i = 0; i < G_N_ELEMENTS(access_subscriptions); i++)
         if (access_subscriptions[i]) g_dbus_connection_signal_unsubscribe(connection, access_subscriptions[i]);
     g_clear_pointer(&access_leases, g_hash_table_destroy);
     g_clear_pointer(&access_sender_revisions, g_hash_table_destroy);
     g_clear_pointer(&access_session_revisions, g_hash_table_destroy);
+    g_clear_pointer(&access_display_identities, g_hash_table_destroy);
 }

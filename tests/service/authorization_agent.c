@@ -17,7 +17,7 @@ typedef struct {
     uid_t administrator;
     gchar *admin_password;
     gchar *self_password;
-    gint mode; /* 0: authenticate, 1: wrong password, 2: cancel */
+    gint mode; /* 0: authenticate, 1: wrong password, 2: cancel, 3: wait for the test driver */
     gint challenges;
     gint authentications;
 } TestAgent;
@@ -51,6 +51,16 @@ static void authentication_request(PolkitAgentSession *session, const gchar *mes
 {
     (void)message; (void)echo_on;
     Conversation *conversation = data;
+    if (g_atomic_int_compare_and_exchange(&conversation->agent->mode, 3, 0)) {
+        /* The main thread is blocked on the service call. Let the driver change
+         * logind state while PAM is actually waiting for this response. */
+        printf("{\"response\":{\"awaiting_approval\":true},\"challenges\":%d,\"authentications\":%d}\n",
+               g_atomic_int_get(&conversation->agent->challenges), g_atomic_int_get(&conversation->agent->authentications));
+        fflush(stdout);
+        char reply[64];
+        if (!fgets(reply, sizeof reply, stdin) || strcmp(reply, "{\"test\":\"approve-prompt\"}\n"))
+            g_error("Expected the pending authentication to be released by the test driver.");
+    }
     const gchar *password = conversation->administrator
         ? conversation->agent->admin_password : conversation->agent->self_password;
     if (g_atomic_int_get(&conversation->agent->mode) == 1)
@@ -295,7 +305,7 @@ int main(int argc, char **argv)
         if (control && !strcmp(control, "quit")) { g_object_unref(parser); break; }
         if (control && !strcmp(control, "mode")) {
             const gchar *mode = json_object_get_string_member(command, "value");
-            g_atomic_int_set(&agent->mode, !strcmp(mode, "cancel") ? 2 : !strcmp(mode, "wrong") ? 1 : 0);
+            g_atomic_int_set(&agent->mode, !strcmp(mode, "wait") ? 3 : !strcmp(mode, "cancel") ? 2 : !strcmp(mode, "wrong") ? 1 : 0);
             output(agent, json_node_copy(json_parser_get_root(parser)));
         } else if (control && !strcmp(control, "reconnect")) {
             g_dbus_connection_close_sync(bus, NULL, NULL);

@@ -2,6 +2,7 @@ octovault (1.3.5) unstable; urgency=medium
 
   * Allow a vault to unlock while an unrelated backup is running.
   * Defer interrupted backups of files inside a vault until it unlocks again.
+  * Avoid repeat management authorization when unlocking a vault at login.
 
  -- Vast Development Method <octoleo@users.noreply.github.com>  Sat, 05 Dec 2026 09:44:25 +0200
 

@@ -78,7 +78,7 @@ static void reset_access(void)
     if (jobs) g_hash_table_destroy(jobs);
     jobs = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, job_free);
     access_shutdown(); access_runtime_init();
-    access_policy_revision = 1; access_transition_revision = 0;
+    access_policy_revision = 1;
     g_unlink(test_access_path);
     g_assert_true(g_file_set_contents(test_passwd_path, "alice:x:1000:1000:Alice:/home/alice:/bin/bash\n", -1, NULL));
     g_assert_true(g_file_set_contents(test_defs_path, "UID_MIN 1000\n", -1, NULL));
@@ -94,7 +94,7 @@ static Pending access_pending(const gchar *sender)
         .op = "access.unlock", .request = "{\"params\":{\"scope\":\"personal\"}}",
         .session_path = (gchar *)path, .auth_session_path = (gchar *)path, .session_id = "c1", .session_active = TRUE,
         .policy_revision = access_policy_revision, .sender_revision = access_revision(access_sender_revisions, sender),
-        .session_revision = access_revision(access_session_revisions, path), .transition_revision = access_transition_revision };
+        .session_revision = access_revision(access_session_revisions, path) };
     return p;
 }
 static gboolean prepare_policy(void)
@@ -213,6 +213,49 @@ static void user_manager_display_mapping(void)
     props = session_properties(1001, TRUE, FALSE, FALSE);
     g_assert_false(access_session_properties(&p, props)); g_variant_unref(props); g_free(p.session_id);
 }
+static void display_notifications(void)
+{
+    const gchar *user = "/org/freedesktop/login1/user/_1000";
+    const gchar *snapshot = "{'UID': <uint32 1000>, 'Display': <('c1', objectpath '/org/freedesktop/login1/session/c1')>}";
+    const struct { const gchar *changed; const gchar *invalidated; gboolean valid; } cases[] = {
+        { snapshot, NULL, TRUE },
+        { "{'UID': <uint32 1000>}", NULL, TRUE },
+        { "{'Display': <('c1', objectpath '/org/freedesktop/login1/session/c1')>}", NULL, TRUE },
+        { "{'Display': <('c2', objectpath '/org/freedesktop/login1/session/c1')>}", NULL, FALSE },
+        { "{'Display': <('c1', objectpath '/org/freedesktop/login1/session/c2')>}", NULL, FALSE },
+        { "{'Display': <('', objectpath '/')>}", NULL, FALSE },
+        { "{'UID': <uint32 1001>}", NULL, FALSE },
+        { "{'Display': <'invalid'>}", NULL, FALSE },
+        { snapshot, "Display", FALSE },
+        { "{}", "UID", FALSE }
+    };
+    g_autoptr(GVariant) verified = g_variant_parse(G_VARIANT_TYPE_VARDICT, snapshot, NULL, NULL, NULL);
+    for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+        reset_access();
+        Pending p = access_pending(":1.1"); p.display_user_path = (gchar *)user;
+        g_hash_table_insert(access_session_revisions, g_strdup(user), g_new0(guint64, 1));
+        access_remember_display(&p, verified);
+        access_create_lease(&p, "system"); p.sender_revision = access_revision(access_sender_revisions, p.sender);
+        access_watch_request(&p);
+        Job *job = g_new0(Job, 1);
+        job->id = g_uuid_string_random(); job->display_user_path = g_strdup(user);
+        g_hash_table_insert(jobs, job->id, job);
+        GVariant *changed = g_variant_parse(G_VARIANT_TYPE_VARDICT, cases[i].changed, NULL, NULL, NULL);
+        const gchar *invalidated[] = { cases[i].invalidated, NULL };
+        g_autoptr(GVariant) signal = g_variant_ref_sink(g_variant_new("(s@a{sv}^as)",
+            "org.freedesktop.login1.User", changed, invalidated));
+        g_variant_unref(changed);
+        access_signal(NULL, NULL, user, "org.freedesktop.DBus.Properties", "PropertiesChanged", signal, NULL);
+        g_assert_cmpint(g_hash_table_contains(access_leases, p.sender), ==, cases[i].valid);
+        g_assert_cmpint(!job->auth_invalidated, ==, cases[i].valid);
+        g_assert_cmpint(access_pending_current(&p), ==, cases[i].valid);
+        if (!cases[i].valid) {
+            access_remember_display(&p, verified); /* A late GetAll cannot resurrect a stale identity. */
+            g_assert_false(g_hash_table_contains(access_display_identities, user));
+        }
+        access_unwatch_request(&p);
+    }
+}
 static void display_lease_revocation(void)
 {
     reset_access(); if (!prepare_policy()) return;
@@ -249,10 +292,58 @@ static void pending_revocation(void)
     access_revoke_sender(p.sender); g_assert_false(access_pending_current(&p));
     p = access_pending(":1.1"); access_revoke_session(p.session_path); g_assert_false(access_pending_current(&p));
     p = access_pending(":1.1"); access_revoke_all(); g_assert_false(access_pending_current(&p));
-    p = access_pending(":1.1");
-    p.auth_session_path = NULL; /* Lock racing with GetSessionByPID must also invalidate the request. */
-    access_revoke_session("/org/freedesktop/login1/session/another");
+}
+static void pending_session_discovery(void)
+{
+    reset_access();
+    const gchar *own = "/org/freedesktop/login1/session/c1";
+    const gchar *other = "/org/freedesktop/login1/session/c2";
+    const gchar *display = "/org/freedesktop/login1/user/_1000";
+    Pending p = access_pending(":1.1");
+    p.session_path = p.auth_session_path = NULL;
+    access_watch_request(&p);
+    access_revoke_session(other);
+    p.auth_session_path = (gchar *)own;
+    g_assert_true(access_pending_current(&p));
+    p.auth_session_path = NULL;
+    access_revoke_session(own);
+    /* The same object path can be removed and recreated before discovery. */
+    g_hash_table_remove(access_session_revisions, own);
+    g_hash_table_insert(access_session_revisions, g_strdup(own), g_new0(guint64, 1));
+    p.auth_session_path = (gchar *)own;
     g_assert_false(access_pending_current(&p));
+    access_unwatch_request(&p);
+
+    p = access_pending(":1.1"); access_watch_request(&p);
+    access_revoke_session(display);
+    g_hash_table_insert(access_session_revisions, g_strdup(display), g_new0(guint64, 1));
+    p.display_user_path = (gchar *)display;
+    g_assert_false(access_pending_current(&p));
+    access_unwatch_request(&p);
+}
+static void pending_bound_session(void)
+{
+    reset_access();
+    Pending p = access_pending(":1.1"); access_watch_request(&p);
+    p.auth_action = "io.vdm.octovault.session";
+    p.caller_session_path = "/org/freedesktop/login1/session/manager";
+    for (guint i = 0; i <= MAX_DISCOVERY_CHANGES; i++) {
+        gchar *other = g_strdup_printf("/org/freedesktop/login1/session/s%u", i);
+        access_revoke_session(other); g_free(other);
+    }
+    g_assert_null(p.discovery_changes);
+    g_assert_true(access_pending_current(&p));
+    access_revoke_session(p.caller_session_path);
+    g_assert_false(access_pending_current(&p));
+    access_unwatch_request(&p);
+
+    p = access_pending(":1.1"); access_watch_request(&p);
+    p.auth_action = "io.vdm.octovault.session";
+    access_revoke_session(p.auth_session_path);
+    g_hash_table_remove(access_session_revisions, p.auth_session_path);
+    g_hash_table_insert(access_session_revisions, g_strdup(p.auth_session_path), g_new0(guint64, 1));
+    g_assert_false(access_pending_current(&p));
+    access_unwatch_request(&p);
 }
 static void lease_scope_and_expiry(void)
 {
@@ -304,9 +395,23 @@ static void signal_revocation_and_bounded_tracking(void)
         access_signal(NULL, NULL, NULL, "org.freedesktop.DBus", "NameOwnerChanged", v, NULL); g_variant_unref(v);
         g_assert_false(access_pending_current(&p));
     }
-    p = access_pending(":1.1"); v = g_variant_ref_sink(g_variant_new("()"));
+    p = access_pending(":1.1");
+    access_create_lease(&p, "system");
+    p = access_pending(":1.1");
+    v = g_variant_ref_sink(g_variant_new("(q)", 1));
     access_signal(NULL, NULL, NULL, "org.freedesktop.PolicyKit1.Authority", "Changed", v, NULL); g_variant_unref(v);
-    g_assert_false(access_pending_current(&p));
+    g_assert_true(access_pending_current(&p));
+    g_assert_true(g_hash_table_contains(access_leases, p.sender));
+    GVariant *policy_changes[] = { g_variant_new("(q)", 0), g_variant_new("(q)", 2), g_variant_new("()") };
+    for (guint i = 0; i < G_N_ELEMENTS(policy_changes); i++) {
+        p = access_pending(":1.1");
+        access_create_lease(&p, "system");
+        p = access_pending(":1.1");
+        v = g_variant_ref_sink(policy_changes[i]);
+        access_signal(NULL, NULL, NULL, "org.freedesktop.PolicyKit1.Authority", "Changed", v, NULL); g_variant_unref(v);
+        g_assert_false(access_pending_current(&p));
+        g_assert_false(g_hash_table_contains(access_leases, p.sender));
+    }
     v = g_variant_ref_sink(g_variant_new("(sss)", ":1.1", ":1.1", ""));
     access_signal(NULL, NULL, NULL, "org.freedesktop.DBus", "NameOwnerChanged", v, NULL); g_variant_unref(v);
     g_assert_cmpuint(g_hash_table_size(access_sender_revisions), ==, 0);
@@ -363,7 +468,10 @@ int main(int argc, char **argv)
     g_test_add_func("/daemon/access/genuine-user-session-classes", genuine_user_session_classes);
     g_test_add_func("/daemon/access/user-manager-display-mapping", user_manager_display_mapping);
     g_test_add_func("/daemon/access/display-lease-revocation", display_lease_revocation);
+    g_test_add_func("/daemon/access/display-notifications", display_notifications);
     g_test_add_func("/daemon/access/pending-revocation", pending_revocation);
+    g_test_add_func("/daemon/access/pending-session-discovery", pending_session_discovery);
+    g_test_add_func("/daemon/access/pending-bound-session", pending_bound_session);
     g_test_add_func("/daemon/access/lease-scope-and-expiry", lease_scope_and_expiry);
     g_test_add_func("/daemon/access/recovery-result-lifetime", recovery_result_lifetime);
     g_test_add_func("/daemon/access/signals-and-bounded-tracking", signal_revocation_and_bounded_tracking);

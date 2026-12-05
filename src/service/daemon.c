@@ -47,14 +47,15 @@ typedef struct {
     GDBusMethodInvocation *invocation;
     gchar *sender, *request, *op, *id, *method;
     gchar *scope, *session_path, *session_id, *auth_session_path, *auth_action, *availability_reason;
-    gchar *display_user_path, *display_session_id;
+    gchar *display_user_path, *display_session_id, *caller_session_path;
+    GHashTable *discovery_changes;
     guint32 uid;
     guint32 pid;
     guint duration;
-    guint64 policy_revision, sender_revision, session_revision, display_revision, transition_revision;
+    guint64 policy_revision, sender_revision, session_revision, display_revision;
     JsonNode *immediate_result;
     gboolean session_active, session_remote, session_user_class, auth_completed, requires_session, one_shot, can_request_system;
-    gboolean session_manager_class, resolving_display;
+    gboolean session_manager_class, resolving_display, watching_sessions, session_changed;
     gboolean counted;
 } Pending;
 
@@ -65,6 +66,7 @@ static gboolean shutting_down;
 static int service_exit_status;
 static guint owner_id;
 static guint pending_count;
+static void access_unwatch_request(Pending *p);
 static gboolean access_job_valid(Job *j);
 static gboolean access_result_visible(Job *j, Pending *p);
 static void access_protect_result(Job *j);
@@ -85,12 +87,13 @@ static void wipe(gchar *data)
 
 static void pending_free(Pending *p)
 {
+    access_unwatch_request(p);
     if (p->counted) pending_count--;
     g_object_unref(p->invocation);
     wipe(p->request);
     g_free(p->scope); g_free(p->session_path); g_free(p->session_id); g_free(p->auth_session_path);
     g_free(p->auth_action); g_free(p->availability_reason);
-    g_free(p->display_user_path); g_free(p->display_session_id);
+    g_free(p->display_user_path); g_free(p->display_session_id); g_free(p->caller_session_path);
     if (p->immediate_result) json_node_unref(p->immediate_result);
     g_free(p->request); g_free(p->sender); g_free(p->op); g_free(p->id); g_free(p->method); g_free(p);
 }
