@@ -32,7 +32,8 @@ jq -e '.plan_id=="starting"' "$OV_PRIORITY_STATE/events/interrupted-starting.jso
 # The publisher must wait for a recovery worker to finish checking/removing
 # the old marker. Use a nonblocking contender so this fixture cannot hang.
 (
-    exec 8< "$OV_PRIORITY_STATE/events"; flock 8
+    exec 8< "$OV_PRIORITY_STATE/events"
+    command flock 8
     flock() { command flock -n "$@"; }
     if ov_priority_defer active "new interruption"; then exit 1; fi
     jq -e '.reason=="priority-close"' "$OV_PRIORITY_STATE/events/interrupted-active.json" >/dev/null
