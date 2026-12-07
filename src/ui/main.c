@@ -37,6 +37,7 @@ struct App {
   GtkWidget *unlock_button;
   gboolean dashboard_visible, preview_instance;
   guint content_generation;
+  GdkClipboard *clipboard;
   GdkContentProvider *clipboard_content;
   guint clipboard_timer;
   GCancellable *folder_requests;
@@ -520,11 +521,9 @@ static void access_update_header(App *app){
 }
 static void forget_clipboard(App *app){
   if(app->clipboard_timer){g_source_remove(app->clipboard_timer);app->clipboard_timer=0;}
-  if(app->clipboard_content&&app->window){
-    GdkClipboard *clipboard=gtk_widget_get_clipboard(GTK_WIDGET(app->window));
-    if(gdk_clipboard_get_content(clipboard)==app->clipboard_content)gdk_clipboard_set_content(clipboard,NULL);
-  }
-  g_clear_object(&app->clipboard_content);
+  if(app->clipboard&&app->clipboard_content&&gdk_clipboard_get_content(app->clipboard)==app->clipboard_content)
+    gdk_clipboard_set_content(app->clipboard,NULL);
+  g_clear_object(&app->clipboard_content);g_clear_object(&app->clipboard);
 }
 static gboolean expire_clipboard(gpointer data){
   App *app=data;app->clipboard_timer=0;forget_clipboard(app);return G_SOURCE_REMOVE;
@@ -532,7 +531,7 @@ static gboolean expire_clipboard(gpointer data){
 static void copy_private_text(App *app,const char *text){
   forget_clipboard(app);
   GdkClipboard *clipboard=gtk_widget_get_clipboard(GTK_WIDGET(app->window));
-  gdk_clipboard_set_text(clipboard,text);
+  g_set_object(&app->clipboard,clipboard);gdk_clipboard_set_text(clipboard,text);
   g_set_object(&app->clipboard_content,gdk_clipboard_get_content(clipboard));
   app->clipboard_timer=g_timeout_add_seconds(60,expire_clipboard,app);
 }

@@ -46,6 +46,11 @@ static inline gboolean app_key_verify(const gchar *public_key, const gchar *nonc
     g_autoptr(GBytes) auth = app_key_decode(app_key_string(proof, "authdata"), 37, 512);
     g_autoptr(GBytes) sig = app_key_decode(app_key_string(proof, "signature"), 8, 128);
     if (!key || !challenge || !auth || !sig) return FALSE;
+    static gsize initialized;
+    if (g_once_init_enter(&initialized)) {
+        fido_init(0);
+        g_once_init_leave(&initialized, 1);
+    }
     fido_assert_t *assertion = fido_assert_new();
     es256_pk_t *pk = es256_pk_new();
     gboolean ok = assertion && pk &&

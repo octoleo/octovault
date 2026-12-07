@@ -5,7 +5,7 @@
 
 typedef struct {
     guint32 uid;
-    gchar *scope, *session_path, *session_id, *display_user_path;
+    gchar *scope, *session_path, *session_id, *display_user_path, *profile_fingerprint;
     gint64 expires, expires_at;
     guint64 policy_revision, sender_revision, session_revision, display_revision;
 } AccessLease;
@@ -22,6 +22,7 @@ static void app_factor_revoke_session(const gchar *path);
 static void app_factor_revoke_all(void);
 static void task_invalidate(const gchar *session, const gchar *sender);
 static const gchar *app_factor_mode(JsonObject *store, guint32 uid);
+static gchar *app_factor_fingerprint(JsonObject *store, guint32 uid);
 static const gchar *access_managed_operations[] = {
     "vault.create", "vault.import", "vault.open", "vault.close", "vault.update", "vault.rename", "vault.resize",
     "vault.passwd", "vault.setkey", "vault.key-export", "vault.index", "vault.search", "vault.remove",
@@ -51,7 +52,8 @@ static gboolean config_read(const gchar *op)
 static void access_lease_free(gpointer data)
 {
     AccessLease *lease = data;
-    g_free(lease->scope); g_free(lease->session_path); g_free(lease->session_id); g_free(lease->display_user_path); g_free(lease);
+    g_free(lease->scope); g_free(lease->session_path); g_free(lease->session_id);
+    g_free(lease->display_user_path); g_free(lease->profile_fingerprint); g_free(lease);
 }
 static void access_runtime_init(void)
 {
@@ -85,7 +87,8 @@ static AccessLease *access_lease_for(const gchar *sender, guint32 uid)
     GError *error = NULL;
     JsonObject *store = access_store_load(&error);
     const gchar *mode = store ? app_factor_mode(store, uid) : NULL;
-    gboolean entitled = mode && (g_str_equal(lease->scope, "system") ||
+    g_autofree gchar *fingerprint = mode ? app_factor_fingerprint(store, uid) : NULL;
+    gboolean entitled = mode && !g_strcmp0(fingerprint, lease->profile_fingerprint) && (g_str_equal(lease->scope, "system") ||
         (g_str_equal(lease->scope, "view") && g_str_equal(mode, "none")) ||
         (g_str_equal(lease->scope, "personal") && access_store_granted(store, uid)));
     if (store) json_object_unref(store);
@@ -645,12 +648,13 @@ static void access_resolve_session(Pending *p)
     g_dbus_connection_call(connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID",
         g_variant_new("(s)", p->sender), G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, access_pid_done, p);
 }
-static void access_create_lease(Pending *p, const gchar *scope)
+static void access_create_lease(Pending *p, const gchar *scope, JsonObject *store)
 {
     /* A renewed lease must never resurrect queued work or retained recovery
      * results from its predecessor, even if expiry was not polled yet. */
     access_invalidate_sender(p->sender, FALSE);
     AccessLease *lease = g_new0(AccessLease, 1);
+    lease->profile_fingerprint = store ? app_factor_fingerprint(store, p->uid) : NULL;
     lease->uid = p->uid; lease->scope = g_strdup(scope); lease->session_path = g_strdup(p->session_path); lease->session_id = g_strdup(p->session_id);
     lease->expires = g_get_monotonic_time() + (gint64)p->duration * G_USEC_PER_SEC;
     lease->expires_at = g_get_real_time() / G_USEC_PER_SEC + p->duration;
@@ -696,11 +700,12 @@ static void access_require_lease(Pending *p)
 }
 static void access_finish_unlock(Pending *p, JsonObject *store, const gchar *scope)
 {
-    access_create_lease(p, scope);
+    access_create_lease(p, scope, store);
     p->sender_revision = access_revision(access_sender_revisions, p->sender);
     p->scope = g_strdup(scope);
     p->requires_session = TRUE;
     p->can_request_system = p->auth_completed || !strcmp(scope, "system");
+    g_message("Application access granted for UID %u with %s scope.", p->uid, scope);
     access_reply(p, access_success(access_status_data(p, store)));
 }
 
@@ -770,6 +775,7 @@ static void access_session_ready(Pending *p)
         JsonObject *params = access_params(p);
         p->duration = access_store_duration(store);
         gchar *scope = app_factor_verify(p, store, params, &error);
+        app_factor_wipe_params(params);
         json_object_unref(params);
         if (scope && (!strcmp(scope, "system") || (!strcmp(scope, "personal") && access_store_granted(store, p->uid)))) {
             access_finish_unlock(p, store, scope);
@@ -793,9 +799,13 @@ static void access_session_ready(Pending *p)
         if (begin) p->one_shot = TRUE;
         JsonNode *result = begin ? app_factor_configure_begin(p, store, params) :
             app_factor_configure_finish(p, store, params, &changed);
+        app_factor_wipe_params(params);
         json_object_unref(params);
         json_object_unref(store);
-        if (changed) access_revoke_all();
+        if (changed) {
+            g_message("Application authentication policy changed for UID %u.", p->uid);
+            access_revoke_all();
+        }
         access_reply(p, result);
         return;
     }
@@ -927,6 +937,7 @@ static gboolean access_expire_leases(gpointer unused)
 {
     (void)unused;
     gint64 now = g_get_monotonic_time();
+    gboolean expired = FALSE;
     GHashTableIter iter; gpointer sender, value;
     g_hash_table_iter_init(&iter, access_leases);
     while (g_hash_table_iter_next(&iter, &sender, &value)) {
@@ -936,8 +947,9 @@ static gboolean access_expire_leases(gpointer unused)
         app_factor_revoke_sender(sender);
         access_notify_revoked(sender);
         g_hash_table_iter_remove(&iter);
+        expired = TRUE;
     }
-    access_clear_recovery();
+    if (expired) access_clear_recovery();
     return G_SOURCE_CONTINUE;
 }
 static void access_initialize(void)

@@ -97,6 +97,11 @@ static Pending access_pending(const gchar *sender)
         .session_revision = access_revision(access_session_revisions, path) };
     return p;
 }
+static void grant_test_lease(Pending *p, const gchar *scope)
+{
+    g_autoptr(JsonObject) store = access_store_load(NULL);
+    access_create_lease(p, scope, store);
+}
 static gboolean prepare_policy(void)
 {
     if (geteuid() != 0) { g_test_skip("Root-owned access policy required for lease checks."); return FALSE; }
@@ -235,7 +240,7 @@ static void display_notifications(void)
         Pending p = access_pending(":1.1"); p.display_user_path = (gchar *)user;
         g_hash_table_insert(access_session_revisions, g_strdup(user), g_new0(guint64, 1));
         access_remember_display(&p, verified);
-        access_create_lease(&p, "system"); p.sender_revision = access_revision(access_sender_revisions, p.sender);
+        grant_test_lease(&p, "system"); p.sender_revision = access_revision(access_sender_revisions, p.sender);
         access_watch_request(&p);
         Job *job = g_new0(Job, 1);
         job->id = g_uuid_string_random(); job->display_user_path = g_strdup(user);
@@ -263,12 +268,12 @@ static void display_lease_revocation(void)
     const gchar *user = "/org/freedesktop/login1/user/_1000";
     p.display_user_path = (gchar *)user;
     g_hash_table_insert(access_session_revisions, g_strdup(user), g_new0(guint64, 1));
-    access_create_lease(&p, "personal"); Job *j = access_test_job(&p, "repository.recovery");
+    grant_test_lease(&p, "personal"); Job *j = access_test_job(&p, "repository.recovery");
     g_assert_true(access_job_valid(j));
     /* A manager lease is revoked by the real desktop's lock. */
     access_revoke_session(p.session_path); g_assert_false(access_job_valid(j));
     p = access_pending(":1.1"); p.display_user_path = (gchar *)user;
-    access_create_lease(&p, "personal"); j = access_test_job(&p, "repository.recovery");
+    grant_test_lease(&p, "personal"); j = access_test_job(&p, "repository.recovery");
     GVariantBuilder changed, invalidated;
     g_variant_builder_init(&changed, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&changed, "{sv}", "Display", g_variant_new("(so)", "", "/"));
@@ -283,7 +288,7 @@ static void display_lease_revocation(void)
     g_hash_table_remove(access_session_revisions, user);
     g_hash_table_insert(access_session_revisions, g_strdup(user), g_new0(guint64, 1));
     p = access_pending(":1.1"); p.display_user_path = (gchar *)user;
-    access_create_lease(&p, "personal"); g_assert_false(access_job_valid(j));
+    grant_test_lease(&p, "personal"); g_assert_false(access_job_valid(j));
 }
 static void pending_revocation(void)
 {
@@ -326,7 +331,7 @@ static void stale_session_failure(void)
     reset_access();
     Pending status = access_pending(":1.1"); status.op = "access.status";
     Pending unlock = access_pending(status.sender);
-    access_create_lease(&unlock, "system");
+    grant_test_lease(&unlock, "system");
     access_revoke_failed_sender(&status);
     g_assert_true(g_hash_table_contains(access_leases, status.sender));
     Pending current = access_pending(status.sender);
@@ -360,22 +365,54 @@ static void pending_bound_session(void)
 static void lease_scope_and_expiry(void)
 {
     reset_access(); if (!prepare_policy()) return;
-    Pending p = access_pending(":1.1"); access_create_lease(&p, "personal");
+    Pending p = access_pending(":1.1"); grant_test_lease(&p, "personal");
     AccessLease *lease = access_lease_for(p.sender, 1000); g_assert_nonnull(lease);
     g_assert_null(access_lease_for(p.sender, 1001)); g_assert_null(access_lease_for(":1.2", 1000));
     Job *j = access_test_job(&p, "vault.open"); g_assert_true(access_job_valid(j));
     lease->expires = g_get_monotonic_time() - 1; g_assert_false(access_job_valid(j));
-    p = access_pending(":1.1"); access_create_lease(&p, "personal");
+    p = access_pending(":1.1"); grant_test_lease(&p, "personal");
     g_assert_nonnull(access_lease_for(p.sender, 1000)); g_assert_false(access_job_valid(j));
     JsonObject *store = access_store_load(NULL); g_assert_true(access_store_change(store, "alice", FALSE, 0, NULL));
     g_assert_true(access_store_save(store, NULL)); json_object_unref(store);
     g_assert_null(access_lease_for(p.sender, 1000));
 }
+static void standalone_task_authority(void)
+{
+    reset_access();
+    Pending owner = access_pending(":1.240");
+    Pending other = access_pending(":1.241");
+    g_autofree gchar *offer = task_issue(owner.uid, owner.session_path, owner.session_revision, owner.display_user_path, owner.display_revision,
+        "saved-vault", NULL, NULL, FALSE);
+    g_assert_nonnull(offer);
+    g_assert_cmpuint(strlen(offer), ==, 32);
+    g_assert_null(strstr(offer, "saved"));
+    g_assert_nonnull(task_lookup(offer, &owner, FALSE));
+    g_assert_null(task_lookup(offer, &owner, TRUE));
+
+    g_autofree gchar *ticket = task_issue(owner.uid, owner.session_path, owner.session_revision, owner.display_user_path, owner.display_revision,
+        "saved-vault", owner.sender, "revision-of-vault", FALSE);
+    g_assert_nonnull(task_lookup(ticket, &owner, TRUE));
+    g_assert_null(task_lookup(ticket, &other, TRUE));
+    other.uid = owner.uid + 1;
+    g_assert_null(task_lookup(offer, &other, FALSE));
+    access_revoke_session(owner.session_path);
+    g_assert_null(task_lookup(offer, &owner, FALSE));
+    g_assert_null(task_lookup(ticket, &owner, TRUE));
+
+    const gchar *requests[] = {"task.open", "task.backup"};
+    for (guint i = 0; i < G_N_ELEMENTS(requests); i++) {
+        g_autoptr(JsonObject) params = json_object_new();
+        json_object_set_string_member(params, "id", "saved");
+        g_assert_true(task_arguments(params, requests[i]));
+        json_object_set_string_member(params, "swap_policy", "ignore");
+        g_assert_false(task_arguments(params, requests[i]));
+    }
+}
 static void recovery_result_lifetime(void)
 {
     reset_access(); if (!prepare_policy()) return;
     Pending p = access_pending(":1.1"), other = access_pending(":1.2");
-    access_create_lease(&p, "personal"); access_create_lease(&other, "personal");
+    grant_test_lease(&p, "personal"); grant_test_lease(&other, "personal");
     Job *j = access_test_job(&p, "repository.recovery");
     j->result = access_success(json_object_new());
     g_assert_true(access_result_visible(j, &p)); g_assert_false(access_result_visible(j, &other));
@@ -386,13 +423,13 @@ static void recovery_result_lifetime(void)
     /* Late completion after lock is scrubbed, and a later unlock cannot resurrect it. */
     json_node_unref(j->result); j->result = access_success(json_object_new());
     access_protect_result(j);
-    p = access_pending(":1.1"); access_create_lease(&p, "personal");
+    p = access_pending(":1.1"); grant_test_lease(&p, "personal");
     g_assert_false(access_result_visible(j, &p));
     g_assert_false(access_result_visible(routine, &p));
     g_assert_false(access_result_visible(routine, &other));
     access_revoke_session(p.session_path);
     g_hash_table_remove(access_session_revisions, p.session_path);
-    p = access_pending(":1.1"); access_create_lease(&p, "personal");
+    p = access_pending(":1.1"); grant_test_lease(&p, "personal");
     g_assert_false(access_job_valid(j));
 }
 static void signal_revocation_and_bounded_tracking(void)
@@ -408,7 +445,7 @@ static void signal_revocation_and_bounded_tracking(void)
         g_assert_false(access_pending_current(&p));
     }
     p = access_pending(":1.1");
-    access_create_lease(&p, "system");
+    grant_test_lease(&p, "system");
     p = access_pending(":1.1");
     v = g_variant_ref_sink(g_variant_new("(q)", 1));
     access_signal(NULL, NULL, NULL, "org.freedesktop.PolicyKit1.Authority", "Changed", v, NULL); g_variant_unref(v);
@@ -417,7 +454,7 @@ static void signal_revocation_and_bounded_tracking(void)
     GVariant *policy_changes[] = { g_variant_new("(q)", 0), g_variant_new("(q)", 2), g_variant_new("()") };
     for (guint i = 0; i < G_N_ELEMENTS(policy_changes); i++) {
         p = access_pending(":1.1");
-        access_create_lease(&p, "system");
+        grant_test_lease(&p, "system");
         p = access_pending(":1.1");
         v = g_variant_ref_sink(policy_changes[i]);
         access_signal(NULL, NULL, NULL, "org.freedesktop.PolicyKit1.Authority", "Changed", v, NULL); g_variant_unref(v);
@@ -481,6 +518,7 @@ int main(int argc, char **argv)
     g_test_add_func("/daemon/identity-overrides", identity_overrides);
     g_test_add_func("/daemon/request-and-authorization", valid_request);
     g_test_add_func("/daemon/bounded-request", bounded_request);
+    g_test_add_func("/daemon/standalone-task-authority", standalone_task_authority);
     g_test_add_func("/daemon/session-allowlist", session_allowlist);
     g_test_add_func("/daemon/access/session-binding-and-safety-events", session_binding_and_safety_events);
     g_test_add_func("/daemon/access/genuine-user-session-classes", genuine_user_session_classes);

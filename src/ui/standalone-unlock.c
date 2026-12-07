@@ -18,6 +18,7 @@ typedef struct {
     GtkWidget *secret, *recovery, *submit;
     JsonObject *details;
     const gchar *ref;
+    gchar *login_path;
     gboolean automatic, busy;
 } Prompt;
 
@@ -170,6 +171,14 @@ static void credentials_changed(GtkCheckButton *check, gpointer data)
     if (!gpg) gtk_widget_grab_focus(p->secret);
 }
 
+static gboolean close_prompt(GtkWindow *window, gpointer data);
+
+static gboolean expire_prompt(gpointer data)
+{
+    close_prompt(NULL, data);
+    return G_SOURCE_REMOVE;
+}
+
 static void completed(GObject *source, GAsyncResult *async, gpointer data)
 {
     (void)source;
@@ -188,6 +197,7 @@ static void completed(GObject *source, GAsyncResult *async, gpointer data)
     }
     if (r->submit) { json_object_unref(result); g_main_loop_quit(p->loop); return; }
     p->details = result;
+    g_timeout_add_seconds(300, expire_prompt, p);
     const gchar *name = field(result, "name");
     gtk_label_set_text(p->name, *name ? name : "Unlock a vault");
     gtk_label_set_text(p->message, "");
@@ -243,6 +253,35 @@ static void session_signal(GDBusConnection *bus, const gchar *sender, const gcha
     if (active) close_prompt(NULL, data);
 }
 
+static void login_changed(GDBusConnection *bus, const gchar *sender, const gchar *path,
+    const gchar *iface, const gchar *signal, GVariant *args, gpointer data)
+{
+    (void)bus; (void)sender; (void)iface; (void)signal;
+    Prompt *p = data;
+    if (!g_str_has_prefix(path, "/org/freedesktop/login1/session/") ||
+        (p->login_path && g_strcmp0(p->login_path, path))) return;
+    const gchar *changed_interface;
+    GVariant *props, *missing;
+    g_variant_get(args, "(&s@a{sv}@as)", &changed_interface, &props, &missing);
+    gboolean active, locked;
+    const gchar *state;
+    if (!strcmp(changed_interface, "org.freedesktop.login1.Session") &&
+        ((g_variant_lookup(props, "Active", "b", &active) && !active) ||
+         (g_variant_lookup(props, "LockedHint", "b", &locked) && locked) ||
+         (g_variant_lookup(props, "State", "&s", &state) && !strcmp(state, "closing")) ||
+         g_variant_n_children(missing))) close_prompt(NULL, data);
+    g_variant_unref(props); g_variant_unref(missing);
+}
+
+static void service_changed(GDBusConnection *bus, const gchar *sender, const gchar *path,
+    const gchar *iface, const gchar *signal, GVariant *args, gpointer data)
+{
+    (void)bus; (void)sender; (void)path; (void)iface; (void)signal;
+    const gchar *name, *old_owner, *new_owner;
+    g_variant_get(args, "(&s&s&s)", &name, &old_owner, &new_owner);
+    if (*old_owner && strcmp(old_owner, new_owner)) close_prompt(NULL, data);
+}
+
 static void show_prompt(Prompt *p)
 {
     p->window = GTK_WINDOW(gtk_window_new());
@@ -289,6 +328,20 @@ int main(int argc, char **argv)
         "ActiveChanged", "/org/gnome/ScreenSaver", NULL, 0, session_signal, &p, NULL);
     g_dbus_connection_signal_subscribe(p.bus, "org.freedesktop.login1", "org.freedesktop.login1.Manager",
         "PrepareForSleep", "/org/freedesktop/login1", NULL, 0, session_signal, &p, NULL);
+    g_dbus_connection_signal_subscribe(p.bus, "org.freedesktop.login1", "org.freedesktop.DBus.Properties",
+        "PropertiesChanged", NULL, "org.freedesktop.login1.Session", 0, login_changed, &p, NULL);
+    g_dbus_connection_signal_subscribe(p.bus, "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+        "/org/freedesktop/DBus", OV_BUS_NAME, 0, service_changed, &p, NULL);
+    /* A GUI started by systemd --user may have no session ID. In that case
+     * redact on any session lock transition; the service resolves the actual
+     * active login independently when authorizing the operation. */
+    const gchar *sid = g_getenv("XDG_SESSION_ID");
+    if (sid && *sid) {
+        g_autoptr(GVariant) path = g_dbus_connection_call_sync(p.bus, "org.freedesktop.login1", "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager", "GetSession", g_variant_new("(s)", sid), G_VARIANT_TYPE("(o)"),
+            G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+        if (path) g_variant_get(path, "(o)", &p.login_path);
+    }
     show_prompt(&p); start(&p, FALSE); g_main_loop_run(p.loop);
     /* A cancel during a long Polkit/GPG operation must release the unique bus
      * connection immediately. Process exit also terminates a live FIDO child. */

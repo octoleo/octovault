@@ -26,6 +26,8 @@ case "$operation" in
     event.session)
         event=$(jq -r '.params.event' <<< "$request")
         : > "$work/event-$event"
+        jq -cn --arg event "$event" '{ok:true,data:{event:$event,completed:0,unlock_requests:[]}}'
+        exit 0
         ;;
     vault.get|vault.auth-check|vault.update)
         : > "$work/$operation"

@@ -240,7 +240,8 @@ static void task_event_result(Job *j)
         JsonNode *replacement;
         if (ok) replacement = access_success(json_object_new());
         else {
-            JsonObject *err = json_object_get_object_member(result, "error");
+            JsonNode *err_node = json_object_get_member(result, "error");
+            JsonObject *err = err_node && JSON_NODE_HOLDS_OBJECT(err_node) ? json_node_get_object(err_node) : NULL;
             const gchar *code = access_string(err, "code");
             const gchar *message = "The operation did not complete. Unlock OctoVault to review its activity.";
             if (g_str_equal(code, "unlock_failed")) message = "The vault could not be unlocked. Check its credential and try again.";
@@ -252,12 +253,16 @@ static void task_event_result(Job *j)
     } else if (g_str_equal(j->op, "event.session")) {
         JsonNode *replacement;
         if (ok) {
-            JsonObject *data = json_object_get_object_member(result, "data");
+            JsonNode *payload = json_object_get_member(result, "data");
+            JsonObject *data = payload && JSON_NODE_HOLDS_OBJECT(payload) ? json_node_get_object(payload) : NULL;
+            JsonNode *requests = data ? json_object_get_member(data, "unlock_requests") : NULL;
             JsonArray *offers = json_array_new();
-            if (data && json_object_has_member(data, "unlock_requests") && access_job_valid(j) && j->session_path) {
-                JsonArray *ids = json_object_get_array_member(data, "unlock_requests");
+            if (requests && JSON_NODE_HOLDS_ARRAY(requests) && access_job_valid(j) && j->session_path) {
+                JsonArray *ids = json_node_get_array(requests);
                 for (guint i = 0; ids && i < json_array_get_length(ids); i++) {
-                    const gchar *id = json_array_get_string_element(ids, i);
+                    JsonNode *item = json_array_get_element(ids, i);
+                    if (json_node_get_value_type(item) != G_TYPE_STRING) continue;
+                    const gchar *id = json_node_get_string(item);
                     g_autofree gchar *offer = task_issue(j->uid, j->session_path, j->session_revision, j->display_user_path,
                         j->display_revision, id, NULL, NULL, FALSE);
                     if (offer) json_array_add_string_element(offers, offer);

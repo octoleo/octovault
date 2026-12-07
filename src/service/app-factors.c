@@ -9,6 +9,17 @@
 #define APP_FACTOR_PENDING_MAX 128
 #define APP_PIN_N ((guint64)1 << 15)
 #define APP_PIN_BYTES 32
+#define APP_PIN_KDF "scrypt-32768-8-3-v1"
+
+/* Clear each mutable JSON-GLib string before releasing a parsed request. */
+static void app_factor_wipe_params(JsonObject *params)
+{
+    const gchar *const fields[] = {"pin", "old_pin", "new_pin", "recovery_code", "new_recovery_code", NULL};
+    for (guint i = 0; fields[i]; i++) {
+        const gchar *value = app_key_string(params, fields[i]);
+        if (value) OPENSSL_cleanse((gpointer)value, strlen(value));
+    }
+}
 
 static gboolean app_factor_protected(const gchar *mode)
 {
@@ -30,7 +41,7 @@ static gboolean app_factor_pin_valid(const gchar *pin)
 static gboolean app_factor_pin_hash(const gchar *pin, const guchar *salt, guchar out[APP_PIN_BYTES])
 {
     return app_factor_pin_valid(pin) &&
-        EVP_PBE_scrypt(pin, strlen(pin), salt, 16, APP_PIN_N, 8, 1, 64 * 1024 * 1024, out, APP_PIN_BYTES) == 1;
+        EVP_PBE_scrypt(pin, strlen(pin), salt, 16, APP_PIN_N, 8, 3, 64 * 1024 * 1024, out, APP_PIN_BYTES) == 1;
 }
 
 static gboolean app_factor_decode_valid(JsonObject *profile, const char *name, gsize min, gsize max)
@@ -78,7 +89,8 @@ static const gchar *app_factor_mode(JsonObject *store, guint32 uid)
     if (!app_factor_protected(mode)) return mode;
     if (!app_factor_decode_valid(profile, "recovery_hash", 32, 32)) return NULL;
     if (!strcmp(mode, "pin")) {
-        if (!app_factor_decode_valid(profile, "salt", 16, 16) ||
+        if (g_strcmp0(app_key_string(profile, "kdf"), APP_PIN_KDF) ||
+            !app_factor_decode_valid(profile, "salt", 16, 16) ||
             !app_factor_decode_valid(profile, "verifier", APP_PIN_BYTES, APP_PIN_BYTES)) return NULL;
     } else if (!app_factor_decode_valid(profile, "credential", 1, 1024) ||
                !app_factor_decode_valid(profile, "public_key", 64, 64)) return NULL;
@@ -340,6 +352,7 @@ static gboolean app_factor_new_profile(AppChallenge *c, JsonObject *params, Json
     if (!strcmp(c->target, "pin")) {
         guchar salt[16], verifier[APP_PIN_BYTES];
         if (RAND_bytes(salt, sizeof(salt)) != 1 || !app_factor_pin_hash(app_key_string(params, "new_pin"), salt, verifier)) return FALSE;
+        json_object_set_string_member(profile, "kdf", APP_PIN_KDF);
         app_key_bytes(profile, "salt", salt, sizeof(salt));
         app_key_bytes(profile, "verifier", verifier, sizeof(verifier));
         OPENSSL_cleanse(verifier, sizeof(verifier));

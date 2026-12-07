@@ -573,6 +573,8 @@ static gboolean parse_request(Pending *p)
                         valid = valid && JSON_NODE_HOLDS_VALUE(force) && json_node_get_value_type(force) == G_TYPE_BOOLEAN;
                     }
                     if (valid) p->op = g_strdup(name);
+                    if (!strcmp(name, "access.verify") || !strcmp(name, "access.configure-finish"))
+                        app_factor_wipe_params(par);
                 }
             }
         }
