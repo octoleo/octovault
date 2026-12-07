@@ -6,7 +6,7 @@ project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/lib" "$work/state"
-cp "$project/lib/octovault/"{common,vault,backup,events}.sh "$work/lib/"
+cp "$project/lib/octovault/"{common,vault,backup,events,secure-swap,secure-swap-devices,secure-swap-support}.sh "$work/lib/"
 # Replace only the production identity/state-directory setup and live mount
 # probing. Dispatch, operation locking and JSON record reading remain real.
 cat >> "$work/lib/common.sh" <<'INIT'

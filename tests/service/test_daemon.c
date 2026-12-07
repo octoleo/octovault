@@ -436,6 +436,12 @@ static void explicit_operation_allowlist(void)
     g_assert_false(access_contains("event.handle", access_managed_operations));
     g_assert_false(access_contains("access.grant", access_managed_operations));
     g_assert_false(config_read("access.grant"));
+    g_assert_true(config_read("system.secure-swap-status"));
+    g_assert_false(config_read("system.secure-swap-enable"));
+    g_assert_false(config_read("system.secure-swap-undo"));
+    g_assert_true(access_contains("system.secure-swap-enable", access_system_operations));
+    g_assert_true(access_contains("system.secure-swap-undo", access_system_operations));
+    g_assert_false(access_contains("system.secure-swap-enable", access_managed_operations));
 }
 static void one_shot_session_removed(void)
 {

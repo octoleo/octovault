@@ -1,6 +1,16 @@
 #!/bin/sh
 set -e
 
+# Removing the boot helper while its swap units are masked would leave the
+# machine without its configured disk swap. Preserve enrollment on upgrades.
+if [ "$1" = remove ] && [ -f "${DPKG_ROOT:-}/var/lib/octovault-secure-swap/state.json" ]; then
+    if [ -n "${DPKG_ROOT:-}" ] || [ ! -d /run/systemd/system ]; then
+        echo "Undo managed secure swap on the running system before removing OctoVault." >&2
+        exit 1
+    fi
+    /usr/libexec/octovault/secure-swap-boot --undo-for-removal
+fi
+
 if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
     case "$1" in
         upgrade|remove|deconfigure)

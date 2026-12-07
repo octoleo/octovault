@@ -51,8 +51,8 @@ build/text-carrier: src/service/text-carrier.c | build
 
 lint:
 	@while IFS= read -r -d '' source; do bash -n "$$source" || exit; done < <(find lib scripts tests -type f -name '*.sh' -print0)
-	@for source in lib/octovault/backend lib/octovault/run-plan lib/octovault/event-system lib/octovault/priority-backend; do bash -n "$$source" || exit; done
-	@shellcheck --severity=warning lib/octovault/*.sh lib/octovault/backend lib/octovault/run-plan lib/octovault/event-system lib/octovault/priority-backend scripts/*.sh tests/test-*.sh
+	@for source in lib/octovault/backend lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend; do bash -n "$$source" || exit; done
+	@shellcheck --severity=warning lib/octovault/*.sh lib/octovault/backend lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend scripts/*.sh tests/test-*.sh
 	@desktop-file-validate data/io.vdm.OctoVault.desktop data/io.vdm.OctoVault.Session.desktop
 	@xmllint --noout data/io.vdm.OctoVault.metainfo.xml data/io.vdm.octovault.policy data/io.vdm.OctoVault1.conf
 	@bash scripts/version.sh --check
@@ -71,7 +71,7 @@ install: all
 	install -m 0755 build/fido2 $(DESTDIR)$(PREFIX)/libexec/octovault/fido2
 	install -m 0755 build/text-carrier build/tomb-mount $(DESTDIR)$(PREFIX)/libexec/octovault/
 	install -m 0755 lib/octovault/backend $(DESTDIR)$(PREFIX)/libexec/octovault/backend
-	install -m 0755 lib/octovault/run-plan lib/octovault/event-system lib/octovault/priority-backend $(DESTDIR)$(PREFIX)/libexec/octovault/
+	install -m 0755 lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend $(DESTDIR)$(PREFIX)/libexec/octovault/
 	install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh $(DESTDIR)$(PREFIX)/lib/octovault/
 	install -d $(DESTDIR)$(PREFIX)/share/octovault/cloak-ciphers
 	install -m 0644 data/cloak-ciphers/words $(DESTDIR)$(PREFIX)/share/octovault/cloak-ciphers/
@@ -86,8 +86,10 @@ install: all
 	install -m 0644 data/io.vdm.OctoVault1.conf $(DESTDIR)$(PREFIX)/share/dbus-1/system.d/
 	install -d $(DESTDIR)$(PREFIX)/lib/systemd/system $(DESTDIR)$(PREFIX)/lib/systemd/user
 	install -m 0644 systemd/octovault.service $(DESTDIR)$(PREFIX)/lib/systemd/system/
-	install -m 0644 systemd/octovault-sleep.service systemd/octovault-shutdown.service $(DESTDIR)$(PREFIX)/lib/systemd/system/
+	install -m 0644 systemd/octovault-secure-swap.service systemd/octovault-sleep.service systemd/octovault-shutdown.service $(DESTDIR)$(PREFIX)/lib/systemd/system/
 	@for operation in suspend hibernate hybrid-sleep suspend-then-hibernate; do install -d "$(DESTDIR)$(PREFIX)/lib/systemd/system/systemd-$$operation.service.d"; install -m 0644 systemd/sleep-dependency.conf "$(DESTDIR)$(PREFIX)/lib/systemd/system/systemd-$$operation.service.d/10-octovault.conf"; done
+	install -d $(DESTDIR)$(PREFIX)/lib/systemd/system/multi-user.target.wants
+	ln -sfn ../octovault-secure-swap.service $(DESTDIR)$(PREFIX)/lib/systemd/system/multi-user.target.wants/octovault-secure-swap.service
 	install -d $(DESTDIR)$(PREFIX)/lib/systemd/system/shutdown.target.wants
 	ln -sfn ../octovault-shutdown.service $(DESTDIR)$(PREFIX)/lib/systemd/system/shutdown.target.wants/octovault-shutdown.service
 	install -m 0644 systemd/octovault-session.service $(DESTDIR)$(PREFIX)/lib/systemd/user/

@@ -288,7 +288,7 @@ ov_operation_lock() {
     local operation=$1
     OV_VAULT_INVENTORY_BUSY=false
     case "$operation" in
-        destination.list|repository.list|backup.list) return ;;
+        destination.list|repository.list|backup.list|system.secure-swap-status|system.secure-swap-enable|system.secure-swap-undo) return ;;
         event.handle|event.session) operation+=".$(ov_param event)" ;;
     esac
 

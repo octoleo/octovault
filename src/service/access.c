@@ -25,10 +25,13 @@ static const gchar *access_managed_operations[] = {
     "repository.snapshots", "repository.files", "repository.find", "repository.diff", "repository.stats",
     "backup.save", "backup.run", "backup.remove", "schedule.sync", NULL
 };
+static const gchar *access_system_operations[] = {
+    "system.secure-swap-enable", "system.secure-swap-undo", NULL
+};
 static const gchar *access_read_operations[] = {
     "vault.list", "vault.get", "vault.auth-check", "destination.list", "destination.get",
     "repository.list", "repository.get", "backup.list", "backup.get", "backup.history", "migration.list",
-    "diagnostic.list", "diagnostic.get", "system.info", "access.status", "access.unlock", "access.lock", "access.users", NULL
+    "diagnostic.list", "diagnostic.get", "system.info", "system.secure-swap-status", "access.status", "access.unlock", "access.lock", "access.users", NULL
 };
 static gboolean access_contains(const gchar *op, const gchar *const *list)
 {
@@ -245,6 +248,8 @@ static JsonObject *access_status_data(Pending *p, JsonObject *store)
     if (lease) {
         for (guint i = 0; access_managed_operations[i]; i++) json_array_add_string_element(capabilities, access_managed_operations[i]);
         if (g_str_equal(lease->scope, "system")) {
+            for (guint i = 0; access_system_operations[i]; i++)
+                json_array_add_string_element(capabilities, access_system_operations[i]);
             json_array_add_string_element(capabilities, "access.list");
             json_array_add_string_element(capabilities, "access.grant");
             json_array_add_string_element(capabilities, "access.revoke");
@@ -334,7 +339,7 @@ static void access_session_failed(Pending *p, const gchar *message)
  * They never receive a reusable lease; a locked local desktop cannot use this. */
 static void access_one_shot(Pending *p)
 {
-    if (!access_contains(p->op, access_managed_operations)) {
+    if (!access_contains(p->op, access_managed_operations) && !access_contains(p->op, access_system_operations)) {
         access_session_failed(p, "Reusable authorization requires an active, unlocked local login session."); return;
     }
     p->one_shot = TRUE;
@@ -594,6 +599,9 @@ static void access_require_lease(Pending *p)
     p->policy_revision = lease->policy_revision; p->sender_revision = lease->sender_revision; p->session_revision = lease->session_revision;
     g_free(p->display_user_path); p->display_user_path = g_strdup(lease->display_user_path);
     p->display_revision = lease->display_revision;
+    if (access_contains(p->op, access_system_operations) && strcmp(p->scope, "system")) {
+        access_error(p, "admin_required", "Changing swap for this computer requires management authorization."); return;
+    }
     if (!strcmp(p->op, "repository.recovery") && !strcmp(p->scope, "personal")) {
         JsonObject *params = access_params(p);
         gboolean allowed = access_personal_recovery_allowed(p->uid, access_string(params, "id"));
@@ -690,7 +698,7 @@ static void access_authorize(Pending *p)
         access_error(p, "ACCESS_STORAGE_ERROR", "The service cannot monitor administrator access settings safely. Restart the OctoVault service after repairing its state directory."); return;
     }
     const gchar *access_ops[] = { "access.status", "access.unlock", "access.list", "access.grant", "access.revoke", "event.session", NULL };
-    if (!access_contains(p->op, access_managed_operations) && !access_contains(p->op, access_ops)) {
+    if (!access_contains(p->op, access_managed_operations) && !access_contains(p->op, access_system_operations) && !access_contains(p->op, access_ops)) {
         access_error(p, "UNSUPPORTED_OPERATION", "This operation is not supported by the authorization policy."); return;
     }
     access_resolve_session(p);

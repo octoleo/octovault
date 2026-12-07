@@ -1,4 +1,4 @@
-.TH OCTOVAULT 1 "December 2026" "OctoVault 1.3.5" "User Commands"
+.TH OCTOVAULT 1 "December 2026" "OctoVault 1.4.0" "User Commands"
 .SH NAME
 octovault \- manage encrypted local vaults and independent backups
 .SH SYNOPSIS
@@ -149,6 +149,20 @@ Show command usage.
 .TP
 .B --version
 Show the application version.
+.SH SECURE SWAP
+.B octovault system secure-swap-status
+shows active swap areas and their protection.
+.B octovault --system system secure-swap-enable --confirmed
+enrolls the host after administrator authorization.
+.B octovault --system system secure-swap-undo --confirmed
+restores the previous setup. Close all Tomb vaults before changing swap.
+.PP
+Managed swap uses compressed RAM, keeps verified encrypted areas and activates
+eligible dedicated swap partitions under per-boot encryption. Plaintext
+swapfiles stay offline and hibernation is unavailable while enrolled.
+The vault option
+.B --swap-policy secure
+requires verified swap whenever the vault handles keys.
 .SH DESKTOP UNLOCKING
 A saved login unlock policy starts OctoVault's unlock sequence without opening
 the dashboard first. Required operating-system authorization appears before

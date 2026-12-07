@@ -118,6 +118,54 @@ jobs:
             --env CI=true --env OCTOVAULT_DISPOSABLE_TEST=1 \
             "ubuntu:$UBUNTU_VERSION" bash scripts/test-vault-container.sh
 
+  secure-swap:
+    name: Secure swap and reboot recovery (Ubuntu ${{ matrix.ubuntu }})
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ubuntu: '24.04'
+            suite: noble
+          - ubuntu: '26.04'
+            suite: resolute
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: octovault-ubuntu-${{ matrix.ubuntu }}-amd64
+          path: ${{ runner.temp }}/packages
+      - name: Run the installed package in an isolated QEMU VM
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes autopkgtest qemu-system-x86 qemu-utils cloud-image-utils genisoimage fdisk
+          work=$(mktemp -d)
+          # Only this new regular file is partitioned on the runner. The guest
+          # formats its partitions after checking the per-run UUIDs and labels.
+          truncate -s 256M "$work/swap-disk"
+          swap_id=$(cat /proc/sys/kernel/random/uuid)
+          safe_id=$(cat /proc/sys/kernel/random/uuid)
+          printf 'label: gpt\nsize=96MiB, name="octovault-ci", uuid=%s, type=swap\nname="octovault-ci-safe", uuid=%s, type=linux\n' \
+            "$swap_id" "$safe_id" | sfdisk "$work/swap-disk"
+          sudo env PYTHONUNBUFFERED=1 autopkgtest-buildvm-ubuntu-cloud --release "$SUITE" --arch amd64 \
+            --cloud-image-url=https://cloud-images.ubuntu.com --no-apt-upgrade \
+            --cpus=2 --ram-size=2048 --disk-size=5G --output-dir "$work"
+          deps='@'
+          if [[ $SUITE == resolute ]]; then deps+=', systemd-cryptsetup'; fi
+          printf '%s\n' 'Test-Command: bash scripts/test-secure-swap-guest.sh' \
+            "Depends: $deps" 'Restrictions: needs-root, isolation-machine, needs-reboot, allow-stderr' > "$work/control"
+          sudo autopkgtest --override-control="$work/control" --no-built-binaries \
+            --env="OV_TEST_SWAP_PARTUUID=$swap_id" --env="OV_TEST_SAFE_PARTUUID=$safe_id" \
+            "$RUNNER_TEMP"/packages/*.deb . -- qemu --show-boot --cpus=2 --ram-size=2048 --timeout-reboot=240 \
+            --qemu-options="-drive file=$work/swap-disk,format=raw,if=virtio,index=1" \
+            "$work/autopkgtest-${SUITE}-amd64.img"
+
   authorization-integration:
     name: Real Polkit, PAM and login-session authorization (Ubuntu ${{ matrix.ubuntu }})
     runs-on: ubuntu-24.04
@@ -171,7 +219,7 @@ jobs:
 
   release:
     name: Publish versioned Debian packages on GitHub
-    needs: [package, vault-integration, authorization-integration, distribution]
+    needs: [package, vault-integration, secure-swap, authorization-integration, distribution]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
     runs-on: ubuntu-24.04
     timeout-minutes: 10

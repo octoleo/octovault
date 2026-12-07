@@ -29,14 +29,14 @@ Download the `.deb` and checksum manifest matching **your Ubuntu release and CPU
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu24.04
-sudo apt install ./octovault_1.3.5_ubuntu24.04_amd64.deb
+sudo apt install ./octovault_1.4.0_ubuntu24.04_amd64.deb
 ```
 
 **Ubuntu 26.04:**
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu26.04
-sudo apt install ./octovault_1.3.5_ubuntu26.04_amd64.deb
+sudo apt install ./octovault_1.4.0_ubuntu26.04_amd64.deb
 ```
 
 APT installs the required encryption, backup, desktop, and system-integration dependencies. The checksum detects damaged or changed downloads; it is not an independent publisher signature. A downloaded Debian package does not enroll the computer into an automatic update repository.
@@ -59,7 +59,25 @@ Saved schedules do not need an open management session. Personal schedules still
 
 Creating a vault makes an **empty encrypted container**. It does not select, move, or protect your existing Documents folder. Give the container a **Vault file name**, choose the **Folder for the encrypted vault file**, and set its capacity in decimal GB. For example, `Document_vault` saved in `/home/alex` creates `/home/alex/Document_vault`. The filename includes exactly the extension you enter. To rename an existing container, lock it, choose **More actions → Change Tomb Name**, edit the filename, and select **Save**. Its registration and backup plans follow the new path. Your protected folders can have different names; `Documents` does not need to be renamed to `Document_vault`.
 
-In **Advanced options**, choose how the vault handles active system swap. You can keep swap enabled with Tomb’s `-f` option or use administrator access to disable swap for the whole computer. OctoVault leaves it off when the vault closes. If you defer the choice, OctoVault asks at the first unlock with active swap and preselects **Keep swap enabled**. Change the saved choice later under **More actions → Vault settings → Advanced options**.
+In **Advanced options**, choose how the vault handles active system swap. **Require secure swap** verifies every active swap area before handling vault keys. You can also explicitly bypass Tomb’s check or disable swap for the whole computer. Disabling swap leaves it off when the vault closes. If you defer the choice, OctoVault asks at the first unlock with active swap and preselects **Require secure swap**. Change the saved choice later under **More actions → Vault settings → Advanced options**.
+
+### Set up secure swap
+
+Open **Settings → Manage system swap…**. Review the active devices, capacity, and any required Ubuntu kernel package. **Set up secure swap** needs management authorization and confirmation because it changes memory management for every user. Close open Tomb vaults before setup or undo.
+
+OctoVault adds compressed RAM swap and keeps verified encrypted areas active. On a supported dedicated Linux swap partition it preserves the original header and activates an encrypted mapping with a fresh random key each boot. Plaintext swapfiles are taken offline. If your only disk swap is a plaintext file, you lose that disk capacity while enrolled. The new zram device can hold the smaller of half your RAM or 4 GiB of uncompressed pages. The confirmation shows both sizes. Hibernation, hybrid sleep, and suspend-then-hibernate are unavailable while this setup is active. Ordinary suspend remains available.
+
+Inspect the proposed setup and enable it from a terminal.
+
+```bash
+octovault --json system secure-swap-status
+octovault --system system secure-swap-enable --confirmed
+```
+
+To undo it later, run `octovault --system system secure-swap-undo --confirmed`.
+
+**Restore previous swap** in Settings restores the recorded sources and removes OctoVault’s RAM device and encrypted mappings. Previously installed or shared Ubuntu kernel modules stay installed. Encryption protects new writes. Data written to plaintext swap before setup may still exist on disk.
+
 
 The vault card lists its protected locations separately from storage capacity. Available space is reduced by the filesystem and reserved space even before documents are added; it does not establish that Documents has been protected.
 

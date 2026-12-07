@@ -38,6 +38,13 @@ Tomb keys, encrypted containers, and Restic repositories retain their upstream f
 
 Swap policy belongs to the vault. Choosing to ignore active swap permits Tomb to open with its `-f` option. Unencrypted disk-backed swap can retain plaintext from an open vault or key material from process memory. Choosing to disable swap affects the whole machine and requires administrator access. OctoVault checks that swap is off before opening and leaves it off after locking. The operating system can enable swap again, including at boot.
 
+The secure vault policy checks Linux’s live swap devices before key operations, including automatic unlocks. It accepts verified dm-crypt storage and zram without disk writeback. A swapfile on a supported ext filesystem qualifies when the underlying device is verified. Unknown storage fails the check. After verification OctoVault uses Tomb’s swap-specific override for compatibility with distributions that cannot identify those configurations themselves. The check does not grant Tomb’s general force option.
+
+Managed swap is an administrator action for the whole host. The setup records the current swap identities, configures higher-priority RAM-only zram and keeps verified encrypted swap. A supported dedicated swap partition is accessed through dm-crypt with a fresh key each boot and a data offset preserving the original swap header. Active plaintext swapfiles stay offline while enrolled. Protect swap before entering vault credentials. The operating system retains the swap key while the mapping is active. Closing a vault does not erase process buffers or old swap contents.
+
+Setup and undo use a machine-wide lock and a root-only transaction journal. If a source has been replaced or memory pressure prevents draining swap, restore the original storage or free memory and retry from Settings. Removing the package with managed swap enabled runs the same restoration. System packages installed for kernel support are retained.
+
+
 The container filename is a user choice. Removing the conventional extension avoids a filename match. The container still has a recognizable LUKS header.
 
 Vault mounts must be visible to the user session. OctoVault enforces `nodev` and `nosuid` on opened vault filesystems, including imported vaults, so device nodes, setuid/setgid executables, and file capabilities within a vault cannot grant privileges through that mount. The privileged service intentionally does not create a private mount namespace using `ProtectSystem`, `ProtectHome`, `PrivateTmp`, or `PrivateDevices`; those directives can prevent bind mounts from appearing at their intended host paths. This makes strict authorization, path validation, ownership, and a fixed subprocess interface particularly important.
