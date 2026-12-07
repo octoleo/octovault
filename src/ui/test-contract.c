@@ -658,6 +658,116 @@ static void test_fido_and_shared_key_contract(void)
     App app={0};app.shared_password=g_strdup("test-only-secret");app.shared_key=g_strdup("/home/person/a.key");app.shared_vaults=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,NULL);g_hash_table_add(app.shared_vaults,g_strdup("test-only-id"));clear_shared_unlock(&app);g_assert_null(app.shared_password);g_assert_null(app.shared_key);g_assert_null(app.shared_vaults);
     json_object_unref(a);json_object_unref(b);
 }
+static GtkListBox *restore_test_list(GtkWidget *widget)
+{
+    if (GTK_IS_LIST_BOX(widget)) return GTK_LIST_BOX(widget);
+    for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
+        GtkListBox *list = restore_test_list(child);
+        if (list) return list;
+    }
+    return NULL;
+}
+
+static void test_native_snapshot_item_restore(void)
+{
+    if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) {
+        g_test_skip("Run under Xvfb for the native snapshot restore form.");
+        return;
+    }
+    if (!g_test_subprocess()) {
+        g_test_trap_subprocess(NULL, 20 * G_USEC_PER_SEC, 0);
+        g_test_trap_assert_passed();
+        return;
+    }
+    gtk_init(); adw_init();
+    App app = {0};
+    app.window = GTK_WINDOW(gtk_window_new());
+    g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"system\",\"capabilities\":[\"repository.restore\"]}", NULL);
+    access_apply(&app, json_node_get_object(grant));
+    const char *id = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+    const char *paths[] = {"/old home/quote[1]*?.txt\n", "/old home/report[2]"};
+    g_autoptr(JsonNode) listing = parse_json(
+        "[{\"struct_type\":\"snapshot\",\"id\":\"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\"},"
+        "{\"type\":\"file\",\"path\":\"/old home/quote[1]*?.txt\\n\"},"
+        "{\"type\":\"dir\",\"path\":\"/old home/report[2]\"}]", NULL);
+    const char *repository = "repository-id", *target = "/tmp/restore";
+    const char *fixture = g_getenv("OCTOVAULT_RESTORE_FIXTURE");
+    const char *request = g_getenv("OCTOVAULT_RESTORE_REQUEST");
+    guint path_count = G_N_ELEMENTS(paths);
+    g_autoptr(JsonNode) external = NULL;
+    if (fixture || request) {
+        g_assert_nonnull(fixture); g_assert_nonnull(request);
+        g_autofree char *contents = NULL;
+        g_assert_true(g_file_get_contents(fixture, &contents, NULL, NULL));
+        external = parse_json(contents, NULL);
+        g_assert_nonnull(external); g_assert_true(JSON_NODE_HOLDS_OBJECT(external));
+        JsonObject *input = json_node_get_object(external);
+        repository = str(input, "repository"); id = str(input, "snapshot");
+        target = str(input, "target"); paths[0] = str(input, "path"); path_count = 1;
+        g_assert_true(*repository && *target && *paths[0] && *id);
+        json_node_free(listing); listing = json_node_copy(json_object_get_member(input, "files"));
+        g_assert_true(JSON_NODE_HOLDS_ARRAY(listing));
+    }
+    files_window(&app, repository, "latest", listing);
+    GListModel *windows = gtk_window_get_toplevels();
+    g_autoptr(GtkWindow) browser = g_list_model_get_item(windows, g_list_model_get_n_items(windows) - 1);
+    GtkListBox *list = restore_test_list(GTK_WIDGET(browser));
+    g_assert_nonnull(list);
+    for (guint i = 0; i < path_count; i++) {
+        GtkListBoxRow *row = NULL;
+        for (gint j = 0; (row = gtk_list_box_get_row_at_index(list, j)) != NULL; j++)
+            if (!g_strcmp0(g_object_get_data(G_OBJECT(row), "path"), paths[i])) break;
+        g_assert_nonnull(row);
+        GtkWidget *restore = gtk_widget_get_last_child(gtk_list_box_row_get_child(row));
+        g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(restore)), ==, "Restore…");
+        g_signal_emit_by_name(restore, "clicked");
+        g_autoptr(GtkWindow) window = g_list_model_get_item(windows, g_list_model_get_n_items(windows) - 1);
+        Form *form = g_object_get_data(G_OBJECT(window), "form");
+        g_assert_nonnull(form);
+        g_assert_null(find_field(form, "snapshot")); g_assert_null(find_field(form, "include"));
+        gtk_editable_set_text(GTK_EDITABLE(find_field(form, "target")->widget), target);
+        gboolean accepted = FALSE;
+        g_autoptr(JsonObject) params = form_parameters(form, &accepted);
+        g_assert_true(accepted);
+        g_assert_cmpstr(str(params, "id"), ==, repository);
+        g_assert_cmpstr(str(params, "snapshot"), ==, id);
+        g_assert_cmpstr(str(params, "literal_path"), ==, paths[i]);
+        g_assert_false(json_object_has_member(params, "include"));
+        g_assert_cmpstr(str(params, "target"), ==, target);
+        g_assert_cmpstr(str(params, "overwrite"), ==, "never");
+        if (request) {
+            g_autoptr(JsonNode) captured = json_node_new(JSON_NODE_OBJECT);
+            json_node_set_object(captured, params);
+            g_autofree char *serialized = json_to_string(captured, FALSE);
+            g_assert_true(g_file_set_contents(request, serialized, -1, NULL));
+        }
+        gtk_window_destroy(window);
+    }
+    gtk_window_destroy(browser);
+
+    g_autoptr(JsonObject) record = json_object_new();
+    json_object_set_string_member(record, "id", "repository-id");
+    open_form(&app, "repository.restore", "Restore snapshot", record);
+    g_autoptr(GtkWindow) window = g_list_model_get_item(windows, g_list_model_get_n_items(windows) - 1);
+    Form *general = g_object_get_data(G_OBJECT(window), "form");
+    g_assert_nonnull(general);
+    gtk_editable_set_text(GTK_EDITABLE(find_field(general, "target")->widget), "/tmp/restore");
+    gboolean accepted = FALSE;
+    g_autoptr(JsonObject) whole = form_parameters(general, &accepted);
+    g_assert_true(accepted); g_assert_false(json_object_has_member(whole, "literal_path"));
+    g_assert_cmpuint(json_array_get_length(json_object_get_array_member(whole, "include")), ==, 0);
+    gtk_check_button_set_active(general->advanced, TRUE);
+    GtkTextView *include = GTK_TEXT_VIEW(find_field(general, "include")->widget);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(include), "*.pdf\n/old home/report[12]", -1);
+    g_autoptr(JsonObject) filtered = form_parameters(general, &accepted);
+    g_assert_true(accepted); g_assert_false(json_object_has_member(filtered, "literal_path"));
+    JsonArray *patterns = json_object_get_array_member(filtered, "include");
+    g_assert_cmpuint(json_array_get_length(patterns), ==, 2);
+    g_assert_cmpstr(json_array_get_string_element(patterns, 0), ==, "*.pdf");
+    g_assert_cmpstr(json_array_get_string_element(patterns, 1), ==, "/old home/report[12]");
+    gtk_window_destroy(window); gtk_window_destroy(app.window); json_object_unref(app.access_state);
+}
+
 static void test_native_dashboard_lock(void)
 {
     if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) {
@@ -853,6 +963,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/inventory-refresh-coalescing",test_inventory_refresh_coalescing);
     g_test_add_func("/ui/unknown-vault-keeps-registration",test_unknown_vault_status_keeps_registration);
     g_test_add_func("/ui/fido-shared-key-contract",test_fido_and_shared_key_contract);
+    g_test_add_func("/ui/native-snapshot-item-restore",test_native_snapshot_item_restore);
     g_test_add_func("/ui/native-dashboard-lock",test_native_dashboard_lock);
     g_test_add_func("/ui/old-job-preserves-new-lease",test_old_job_does_not_revoke_new_lease);
     g_test_add_func("/ui/protected-location-browsing",test_protected_location_browsing);

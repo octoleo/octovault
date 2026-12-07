@@ -480,7 +480,11 @@ ov_repository_action() {
         files)
             snapshot=$(ov_param snapshot latest); ov_backup_snapshot "$snapshot"
             args=(ls "$snapshot")
-            path=$(ov_param path)
+            # Restic ls takes a literal directory prefix. Keep every byte from
+            # the selected row, including a trailing newline in a folder name.
+            IFS= read -r -d '' path < <(jq -j '
+                (.path // "") | select(type == "string" and index("\u0000") == null) | ., "\u0000"
+            ' <<<"$OV_PARAMS") || ov_fail invalid_path 'The snapshot folder path is invalid.'
             [[ -z $path ]] || args+=(-- "$path")
             ;;
         find)
@@ -512,8 +516,26 @@ ov_repository_action() {
                     *) ov_fail restic_upgrade_required 'Conditional overwrite requires a newer backup engine version. Choose a new destination or update the backup engine.' ;;
                 esac
             fi
-            jq -e '(.include // []) | type == "array" and all(.[]; type == "string")' >/dev/null <<<"$OV_PARAMS" || ov_fail invalid_include 'Include must be an array of file patterns.'
-            while IFS= read -r -d '' value; do args+=(--include "$value"); done < <(jq -j '(.include // [])[] | ., "\u0000"' <<<"$OV_PARAMS")
+            if jq -e 'has("literal_path")' >/dev/null <<<"$OV_PARAMS"; then
+                # Restic takes patterns even for --include. Anchor the clicked
+                # node at the snapshot root and quote every Go glob metacharacter.
+                # A matched directory includes its descendants automatically.
+                jq -e '(.include // []) == [] and (.literal_path |
+                    type == "string" and startswith("/") and index("\u0000") == null and
+                    (split("/")[1:] | all(. != "" and . != "." and . != "..")))' \
+                    >/dev/null <<<"$OV_PARAMS" || ov_fail invalid_selection 'Select one absolute snapshot path, or use Advanced include patterns.'
+                IFS= read -r -d '' path < <(jq -j '.literal_path, "\u0000"' <<<"$OV_PARAMS") ||
+                    ov_fail invalid_selection 'The selected snapshot path could not be read.'
+                path=${path//\\/\\\\}
+                path=${path//\[/\\[}
+                path=${path//\]/\\]}
+                path=${path//\*/\\*}
+                path=${path//\?/\\?}
+                args+=(--include "$path")
+            else
+                jq -e '(.include // []) | type == "array" and all(.[]; type == "string")' >/dev/null <<<"$OV_PARAMS" || ov_fail invalid_include 'Include must be an array of file patterns.'
+                while IFS= read -r -d '' value; do args+=(--include "$value"); done < <(jq -j '(.include // [])[] | ., "\u0000"' <<<"$OV_PARAMS")
+            fi
             ;;
         forget)
             args=(forget)

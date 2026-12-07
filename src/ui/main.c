@@ -2073,6 +2073,11 @@ static void open_form(App*app,const char*operation,const char*title,JsonObject*r
   gboolean authorizing_unlock=!strcmp(operation,"vault.open")&&app->active&&!strcmp(app->active->op,"access.unlock")&&!app->priority_lock;
   if(!authorizing_unlock&&!foreground_available(app,permission)){error_window(app,"Operation in progress","Finish or cancel the current operation first.");return;}
   Form*f=g_new0(Form,1);f->app=app;f->operation=g_strdup(operation);f->base=json_object_new();f->original=copy_object(record);f->fields=g_ptr_array_new_with_free_func(field_free);f->acknowledge=!strcmp(operation,"repository.create");f->automatic=app->automatic_prompt&&!strcmp(operation,"vault.open");
+  gboolean selected_restore=!strcmp(operation,"repository.restore")&&*str(record,"literal_path");
+  if(selected_restore){
+    json_object_set_string_member(f->base,"snapshot",str(record,"snapshot"));
+    json_object_set_string_member(f->base,"literal_path",str(record,"literal_path"));
+  }
   f->needs_system=swap_change;
   if(swap_change)json_object_set_string_member(f->base,"plan_token",str(record,"plan_token"));
   if(record&&*str(record,"id")){
@@ -2089,8 +2094,15 @@ static void open_form(App*app,const char*operation,const char*title,JsonObject*r
   GtkBox*root=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,12));margin(GTK_WIDGET(root),24);append_text(root,title,"title-2");
   if(record&&*str(record,"name"))append_text(root,str(record,"name"),"dim-label");
   if(f->automatic&&app->pending_unlocks&&!g_queue_is_empty(app->pending_unlocks)){char *remaining=g_strdup_printf("%u more vault%s waiting to unlock",g_queue_get_length(app->pending_unlocks),g_queue_get_length(app->pending_unlocks)==1?"":"s");append_text(root,remaining,"dim-label");g_free(remaining);}
+  if(selected_restore){
+    append_text(root,"Selected snapshot item","heading");
+    GtkWidget *path=label(str(record,"literal_path"),NULL);
+    gtk_label_set_selectable(GTK_LABEL(path),TRUE);gtk_box_append(root,path);
+    char *snapshot=g_strdup_printf("Snapshot %s",str(record,"snapshot"));
+    append_text(root,snapshot,"dim-label");g_free(snapshot);
+  }
   const Spec*spec=specifications(operation);gboolean has_advanced=FALSE;
-  for(guint i=0;spec[i].key;i++)if(advanced_field(operation,spec[i].key))has_advanced=TRUE;
+  for(guint i=0;spec[i].key;i++)if(advanced_field(operation,spec[i].key)&&!(selected_restore&&!strcmp(spec[i].key,"include")))has_advanced=TRUE;
   if(has_advanced){f->advanced=GTK_CHECK_BUTTON(gtk_check_button_new_with_mnemonic("_Advanced options"));gtk_widget_set_tooltip_text(GTK_WIDGET(f->advanced),"Show optional technical settings. Basic mode uses defaults for new items and keeps saved settings when editing.");gtk_box_append(root,GTK_WIDGET(f->advanced));g_signal_connect(f->advanced,"notify::active",G_CALLBACK(update_form_visibility),f);}
   GtkWidget*scroll=gtk_scrolled_window_new();gtk_widget_set_vexpand(scroll,!compact);gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll),TRUE);gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),compact?500:560);GtkBox*content=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,18));margin(GTK_WIDGET(content),6);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),GTK_WIDGET(content));gtk_box_append(root,scroll);f->content=GTK_WIDGET(content);f->scroll=scroll;f->compact=compact;
   if(creating||!strcmp(operation,"vault.open")){
@@ -2138,6 +2150,7 @@ static void open_form(App*app,const char*operation,const char*title,JsonObject*r
   else if(!strcmp(operation,"vault.open")&&record&&!strcmp(str(record,"auth"),"gpg"))append_text(content,"GnuPG will ask for your software OpenPGP key's passphrase or your security key's PIN when needed. OctoVault remembers the vault key's location and does not save your passphrase or PIN.",NULL);
   else if(specifications(operation)==empty_fields)append_text(content,"Continue to run this operation. Its progress and result will appear in OctoVault.",NULL);
   for(guint i=0;spec[i].key;i++){
+    if(selected_restore&&(!strcmp(spec[i].key,"snapshot")||!strcmp(spec[i].key,"include")))continue;
     if(!strcmp(operation,"vault.open")&&record&&openpgp_auth(str(record,"auth"))&&!strcmp(spec[i].key,"password"))continue;
     if(!strcmp(operation,"migration.recover")&&!strcmp(spec[i].key,"password")&&(!strcmp(str(record,"action"),"rollback")||openpgp_auth(str(record,"auth"))))continue;
     if(creating&&!strcmp(spec[i].key,"open_on")){
@@ -2269,20 +2282,41 @@ static gboolean file_filter(GtkListBoxRow*row,gpointer data){
 static void filter_changed(GtkSearchEntry*entry,gpointer data){(void)entry;gtk_list_box_invalidate_filter(GTK_LIST_BOX(data));}
 static void files_window(App*app,const char*repository,const char*snapshot,JsonNode*node){
   if(!JSON_NODE_HOLDS_ARRAY(node)){result_window(app,"Snapshot files",node,FALSE,FALSE);return;}
+  /* A listing of "latest" can outlive that alias. Follow the snapshot ID
+   * reported by restic for both further browsing and restoring the item. */
+  JsonArray*a=json_node_get_array(node);
+  for(guint i=0;i<json_array_get_length(a);i++){
+    JsonNode *entry=json_array_get_element(a,i);
+    if(!JSON_NODE_HOLDS_OBJECT(entry))continue;
+    JsonObject *header=json_node_get_object(entry);
+    if(strcmp(str(header,"message_type"),"snapshot")&&strcmp(str(header,"struct_type"),"snapshot"))continue;
+    const char *id=str(header,"id");
+    if(strlen(id)==64&&strspn(id,"0123456789abcdefABCDEF")==64)snapshot=id;
+    break;
+  }
+  if(!*snapshot||!strcmp(snapshot,"latest")){
+    error_window(app,"Snapshot identity unavailable","Choose a snapshot from the Snapshots list and browse its files again.");
+    return;
+  }
   GtkWindow*w=dialog_window(app,"Browse snapshot files",820,680);GtkBox*root=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,14));margin(GTK_WIDGET(root),24);append_text(root,"Snapshot files","title-2");
   append_text(root,"Restore any listed file or folder to a destination you choose.","dim-label");
   GtkWidget*search=gtk_search_entry_new();gtk_widget_set_tooltip_text(search,"Filter paths in this snapshot listing");gtk_accessible_update_property(GTK_ACCESSIBLE(search),GTK_ACCESSIBLE_PROPERTY_LABEL,"Filter snapshot paths",-1);gtk_box_append(root,search);
   GtkWidget*scroll=gtk_scrolled_window_new();gtk_widget_set_vexpand(scroll,TRUE);gtk_box_append(root,scroll);GtkWidget*list=gtk_list_box_new();gtk_list_box_set_selection_mode(GTK_LIST_BOX(list),GTK_SELECTION_NONE);gtk_widget_add_css_class(list,"boxed-list");gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),list);
   gtk_list_box_set_filter_func(GTK_LIST_BOX(list),file_filter,g_object_ref(search),g_object_unref);g_signal_connect_object(search,"search-changed",G_CALLBACK(filter_changed),list,0);
-  JsonArray*a=json_node_get_array(node);guint count=0;
+  guint count=0;
   for(guint i=0;i<json_array_get_length(a);i++){
     JsonNode*n=json_array_get_element(a,i);if(!JSON_NODE_HOLDS_OBJECT(n))continue;JsonObject*file=json_node_get_object(n);const char*path=str(file,"path");if(!*path)continue;
     GtkWidget*row=gtk_list_box_row_new();g_object_set_data_full(G_OBJECT(row),"path",g_strdup(path),g_free);GtkBox*body=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,10));margin(GTK_WIDGET(body),12);gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row),GTK_WIDGET(body));gtk_list_box_append(GTK_LIST_BOX(list),row);
     gboolean directory=!strcmp(str(file,"type"),"dir");GtkWidget*icon=gtk_image_new_from_icon_name(directory?"folder-symbolic":"text-x-generic-symbolic");gtk_box_append(body,icon);
     GtkBox*text=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,4));gtk_widget_set_hexpand(GTK_WIDGET(text),TRUE);gtk_box_append(body,GTK_WIDGET(text));append_text(text,path,"heading");
     char*size=json_object_has_member(file,"size")?g_format_size((guint64)json_object_get_int_member(file,"size")):g_strdup(directory?"Folder":"File");append_text(text,size,"dim-label");g_free(size);
-    JsonObject*p=json_object_new();json_object_set_string_member(p,"id",repository);json_object_set_string_member(p,"snapshot",snapshot);json_object_set_string_member(p,"path",path);JsonArray*include=json_array_new();json_array_add_string_element(include,path);json_object_set_array_member(p,"include",include);
-    if(directory)gtk_box_append(body,action_button(app,"Browse…","repository.files",p,NULL));
+    JsonObject*p=json_object_new();json_object_set_string_member(p,"id",repository);json_object_set_string_member(p,"snapshot",snapshot);
+    if(directory){
+      json_object_set_string_member(p,"path",path);
+      gtk_box_append(body,action_button(app,"Browse…","repository.files",p,NULL));
+      json_object_remove_member(p,"path");
+    }
+    json_object_set_string_member(p,"literal_path",path);
     gtk_box_append(body,action_button(app,"Restore…","repository.restore",p,NULL));json_object_unref(p);count++;
   }
   if(!count)append_text(root,"No files were returned for this snapshot path.","dim-label");
