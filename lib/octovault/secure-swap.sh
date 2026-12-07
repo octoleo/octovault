@@ -412,7 +412,7 @@ ov_managed_swap_zram() {
         if ! ov_managed_swap_update --arg boot "$boot" --arg path "$path" --arg seq "$seq" --arg uuid "$uuid" \
             '.zram={$boot,$path,$seq,$uuid}'; then
             if [[ $(cat "/sys/class/block/zram$id/diskseq") == "$seq" && $(cat "/sys/class/block/zram$id/disksize") == 0 ]]; then
-                printf '%s\n' "$id" >/sys/class/zram-control/hot_remove || :
+                ov_managed_swap_remove_zram "/sys/class/block/zram$id" "$path" "$id" "$seq" "$uuid" || :
             fi
             return 1
         fi
