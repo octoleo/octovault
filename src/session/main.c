@@ -29,6 +29,7 @@ static gboolean session_known, desktop_active, logind_locked = TRUE, screensaver
 static gboolean login_offered, login_retry, was_locked, resume_pending;
 static guint64 desktop_generation;
 static GHashTable *pending_unlock_ids;
+static GSubprocess *unlock_prompt;
 
 typedef struct {
     gchar *id;
@@ -132,7 +133,7 @@ static void poll_finished(GObject *source, GAsyncResult *async, gpointer data) {
                             if (requests && job->desktop_generation == desktop_generation) {
                                 for (guint i = 0; i < json_array_get_length(requests); i++) {
                                     const gchar *id = json_array_get_string_element(requests, i);
-                                    if (!id || !*id || strlen(id) > 64 || strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen(id)) continue;
+                                    if (!id || strlen(id) != 32 || strspn(id, "0123456789abcdef") != 32) continue;
                                     if (!g_hash_table_contains(pending_unlock_ids, id))
                                         g_hash_table_insert(pending_unlock_ids, g_strdup(id), GINT_TO_POINTER(0));
                                 }
@@ -235,19 +236,30 @@ static gboolean desktop_ready(void) {
     return session_known && desktop_active && !logind_locked && !screensaver_locked && !exiting;
 }
 
+static void unlock_prompt_finished(GObject *source, GAsyncResult *result, gpointer unused) {
+    (void)unused;
+    g_subprocess_wait_finish(G_SUBPROCESS(source), result, NULL);
+    g_clear_object(&unlock_prompt);
+    launch_pending_unlocks();
+}
+
 static void launch_pending_unlocks(void) {
-    if (!desktop_ready()) return;
+    if (!desktop_ready() || unlock_prompt) return;
     GHashTableIter iter;
-    gpointer key, delivered;
+    gpointer key;
     g_hash_table_iter_init(&iter, pending_unlock_ids);
-    while (g_hash_table_iter_next(&iter, &key, &delivered)) {
-        if (delivered) continue;
-        const gchar *argv[] = { "/usr/bin/octovault-gtk", "--unlock", key, NULL };
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
         GError *error = NULL;
-        if (!g_spawn_async(NULL, (gchar **)argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, &error)) {
-            g_warning("Could not display the vault unlock prompt: %s", error->message);
-            g_error_free(error);
-        } else g_hash_table_iter_replace(&iter, GINT_TO_POINTER(1));
+        unlock_prompt = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, &error,
+            "/usr/libexec/octovault/unlock-prompt", "--offer", (const gchar *)key, NULL);
+        if (unlock_prompt) {
+            g_hash_table_iter_remove(&iter);
+            g_subprocess_wait_async(unlock_prompt, NULL, unlock_prompt_finished, NULL);
+            return;
+        }
+        g_warning("Could not display the vault unlock prompt: %s", error->message);
+        g_error_free(error);
+        return;
     }
 }
 
@@ -258,7 +270,11 @@ static void desktop_state_changed(void) {
         g_hash_table_remove_all(pending_unlock_ids);
         submit_event("screen-lock", NULL, 0, FALSE, FALSE);
     }
-    if (!desktop_ready()) { was_locked = locked; return; }
+    if (!desktop_ready()) {
+        if (unlock_prompt) g_subprocess_force_exit(unlock_prompt);
+        was_locked = locked;
+        return;
+    }
     if (!login_offered || login_retry) {
         login_offered = TRUE;
         login_retry = FALSE;
@@ -547,6 +563,8 @@ int main(int argc, char **argv) {
     g_main_loop_run(loop);
     release_inhibitor();
     g_free(card_identity); g_free(session_client); g_free(login_session_path);
+    if (unlock_prompt) g_subprocess_force_exit(unlock_prompt);
+    g_clear_object(&unlock_prompt);
     g_hash_table_unref(pending_unlock_ids);
     g_object_unref(volumes); g_object_unref(session_bus); g_object_unref(system_bus);
     g_main_loop_unref(loop);

@@ -262,9 +262,28 @@ static void signal_cancels_pending_authorization(void)
     interrupted = 0; g_object_unref(cancel);
 }
 
+static void saved_task_routing(void)
+{
+    g_autofree gchar *request = g_strdup("{\"op\":\"vault.open\",\"params\":{\"id\":\"work\",\"password\":\"sample\"}}");
+    g_assert_true(route_saved_task(&request, FALSE));
+    g_assert_nonnull(strstr(request, "\"task.open\""));
+    g_assert_nonnull(strstr(request, "\"password\":\"sample\""));
+    g_free(request);
+    request = g_strdup("{\"op\":\"backup.run\",\"params\":{\"id\":\"daily\"}}");
+    g_assert_true(route_saved_task(&request, TRUE));
+    g_assert_nonnull(strstr(request, "\"task.backup\""));
+    g_assert_nonnull(strstr(request, "\"system\":true"));
+    g_free(request);
+    request = g_strdup("{\"op\":\"vault.open\",\"params\":{\"id\":\"work\",\"swap_policy\":\"secure\"}}");
+    g_assert_false(route_saved_task(&request, FALSE));
+    g_assert_false(dashboard_read(request));
+    g_assert_true(dashboard_read("{\"op\":\"backup.history\"}"));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/cli/saved-task-routing", saved_task_routing);
     g_test_add_func("/cli/typed-options", typed_options);
     g_test_add_func("/cli/secure-swap-confirmation", secure_swap_confirmation);
     g_test_add_func("/cli/restore-policy", restore_policy);

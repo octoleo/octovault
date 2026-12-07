@@ -65,6 +65,15 @@ query() {
     IFS= read -r -t 150 last <&"${outputs[$user]}"
     jq -e 'type=="object" and has("response") and has("challenges")' <<< "$last" >/dev/null
 }
+expect_locked_inventory() {
+    local user=$1 operation prompts
+    prompts=$(jq -r .challenges <<< "$last")
+    for operation in vault.list vault.get vault.auth-check backup.list backup.history \
+        destination.list repository.list migration.list diagnostic.list diagnostic.get system.info access.users; do
+        query "$user" "$(jq -cn --arg op "$operation" '{op:$op,params:{}}')"
+        check "(.response.ok|not) and (.response|has(\"data\")|not) and .challenges == $prompts"
+    done
+}
 activate_client() {
     local user=$1
     loginctl activate "${sessions[$user]}"
@@ -205,6 +214,7 @@ activate_client "$ordinary"
 step 'showing permissions without prompting and refusing an unapproved operation'
 query "$ordinary" '{"op":"access.status","params":{}}'
 check '.response.ok and .response.data.available and .response.data.can_request_system and (.response.data.authorized|not) and .challenges == 0'
+expect_locked_inventory "$ordinary"
 query "$ordinary" "$(jq -cn --arg path "/home/$ordinary/backups" '{op:"destination.save",params:{name:"Unapproved",type:"local",path:$path}}')"
 check '(.response.ok|not) and .challenges == 0'
 
@@ -219,6 +229,7 @@ query "$ordinary" '{"op":"access.unlock","params":{"scope":"system"}}'
 check '(.response.ok|not) and .authentications == 0'
 query "$ordinary" '{"op":"access.status","params":{}}'
 check '(.response.data.authorized|not)'
+expect_locked_inventory "$ordinary"
 
 step 'keeping one administrator approval when a different login session locks during PAM'
 query "$ordinary" '{"test":"mode","value":"wait"}'
@@ -242,6 +253,8 @@ check ".response.ok and .challenges == $prompts"
 system_destination=$(jq -r .response.data.id <<< "$last")
 query "$ordinary" "$(jq -cn --arg id "$system_destination" '{op:"destination.test",params:{id:$id}}')"
 check ".response.ok and .challenges == $prompts"
+query "$ordinary" '{"op":"destination.list","params":{}}'
+check ".response.ok and (.response.data | map(.id) | index(\"$system_destination\") != null) and .challenges == $prompts"
 [[ -f /var/lib/octovault/users/$(id -u "$ordinary")/destinations/$system_destination.json ]]
 [[ ! -e /var/lib/octovault/users/$(id -u "$administrator")/destinations/$system_destination.json ]]
 
@@ -278,13 +291,18 @@ query "$other" '{"test":"mode","value":"cancel"}'
 query "$other" '{"op":"access.status","params":{}}'
 check '.response.ok and .response.data.delegated_personal and (.response.data.authorized|not) and .challenges == 0'
 query "$other" '{"op":"access.unlock","params":{"scope":"personal"}}'
-check '.response.ok and .response.data.scope == "personal" and .response.data.authorized and .challenges == 0'
+check '(.response.ok|not) and .challenges > 0'
+expect_locked_inventory "$other"
+query "$other" '{"test":"mode","value":"approve"}'
+query "$other" '{"op":"access.unlock","params":{"scope":"personal"}}'
+check '.response.ok and .response.data.scope == "personal" and .response.data.authorized'
+personal_prompts=$(jq -r .challenges <<< "$last")
 query "$other" "$(jq -cn --arg path "/home/$other/backups" '{op:"destination.save",params:{name:"Personal destination",type:"local",path:$path}}')"
-check '.response.ok and .challenges == 0'
+check ".response.ok and .challenges == $personal_prompts"
 personal_destination=$(jq -r .response.data.id <<< "$last")
 jq -e '.execution_scope == "personal"' "/var/lib/octovault/users/$(id -u "$other")/destinations/$personal_destination.json" >/dev/null
 query "$other" "$(jq -cn --arg id "$system_destination" '{op:"destination.test",params:{id:$id}}')"
-check '(.response.ok|not) and .challenges == 0'
+check "(.response.ok|not) and .challenges == $personal_prompts"
 query "$other" '{"op":"access.grant","params":{"user":"root"}}'
 check '(.response.ok|not)'
 
@@ -318,21 +336,81 @@ check '.response.ok and .response.data.scope == "personal"'
 query "$other" "$(jq -cn --arg destination "$personal_destination" '{op:"repository.create",params:{name:"Personal integration repository",destination_id:$destination,path:"personal-repository"}}')"
 check '.response.ok'
 personal_repository=$(jq -r .response.data.id <<< "$last")
+query "$other" '{"test":"mode","value":"cancel"}'
 prompts=$(jq -r .challenges <<< "$last")
 query "$other" "$(jq -cn --arg id "$personal_repository" '{op:"repository.recovery",params:{id:$id}}')"
 check "(.response.ok|not) and .challenges > $prompts"
 query "$other" '{"test":"mode","value":"approve"}'
+previous_auth=$(jq -r .authentications <<< "$last")
 query "$other" "$(jq -cn --arg id "$personal_repository" '{op:"repository.recovery",params:{id:$id}}')"
-check '.response.ok and (.response.data.RESTIC_PASSWORD | length > 20) and .authentications == 1'
+check ".response.ok and (.response.data.RESTIC_PASSWORD | length > 20) and .authentications == ($previous_auth + 1)"
 # The synthetic repository secret stays in the private FIFO and shell variable;
 # neither raw recovery output nor a password is printed in the CI log.
 last='{}'
 query "$other" '{"test":"mode","value":"cancel"}'
 
-step 'using the public CLI with automatic personal authorization'
+step 'opening a fresh personal CLI connection still requires application sign-in'
+query "$other" '{"test":"mode","value":"approve"}'
 prompts=$(jq -r .challenges <<< "$last")
 query "$other" "$(jq -cn --arg path "/home/$other/backups" '{test:"cli",arguments:["--json","destination","save","--name","CLI personal destination","--type","local","--path",$path]}')"
-check ".response.ok and .challenges == $prompts"
+check ".response.ok and .challenges == ($prompts + 1)"
+
+step 'running a saved personal backup with the dashboard locked and an application PIN enrolled'
+source_file="/home/$other/authorization-backup-input"
+runuser -u "$other" -- touch "$source_file"
+query "$other" "$(jq -cn --arg repo "$personal_repository" --arg source "$source_file" \
+    '{op:"backup.save",params:{name:"Existing personal plan",repository_id:$repo,sources:[$source],trigger:"manual"}}')"
+check '.response.ok'
+plan=$(jq -er .response.data.id <<< "$last")
+prompts=$(jq -er .challenges <<< "$last")
+query "$other" '{"op":"access.configure","params":{"mode":"pin"}}'
+check ".response.ok and .response.data.current_mode == \"admin\" and .challenges == ($prompts + 1)"
+challenge=$(jq -er .response.data.challenge <<< "$last")
+recovery=$(tr -d '-' </proc/sys/kernel/random/uuid)
+pin=69517804
+query "$other" "$(jq -cn --arg challenge "$challenge" --arg pin "$pin" --arg code "$recovery" \
+    '{op:"access.configure-finish",params:{challenge:$challenge,new_pin:$pin,new_recovery_code:$code}}')"
+check '.response.ok'
+query "$other" '{"op":"access.status","params":{}}'
+check '.response.data.app_mode == "pin" and (.response.data.authorized|not)'
+expect_locked_inventory "$other"
+prompts=$(jq -er .challenges <<< "$last")
+query "$other" "$(jq -cn --arg id "$plan" '{op:"task.backup",params:{id:$id}}')"
+check ".response.ok and .response.data == {} and .challenges == $prompts"
+query "$other" '{"op":"access.status","params":{}}'
+check '(.response.data.authorized|not)'
+query "$other" "$(jq -cn --arg id "$plan" '{op:"task.backup",params:{id:$id,sources:["/"]}}')"
+check '(.response.ok|not)'
+expect_locked_inventory "$other"
+
+step 'verifying both application credentials before revealing inventory'
+query "$other" '{"op":"access.unlock","params":{"scope":"personal"}}'
+check '.response.ok and .response.data.factor_required == "pin" and (.response.data.authorized|not)'
+challenge=$(jq -er .response.data.challenge <<< "$last")
+expect_locked_inventory "$other"
+query "$other" "$(jq -cn --arg challenge "$challenge" --arg pin "$pin" '{op:"access.verify",params:{challenge:$challenge,pin:$pin}}')"
+check '.response.ok and .response.data.authorized and .response.data.scope == "personal"'
+query "$other" "$(jq -cn --arg id "$plan" '{op:"backup.history",params:{id:$id}}')"
+check '.response.ok and .response.data[-1].status == "success"'
+
+step 'recovering application access requires fresh administrator approval and the recovery code'
+query "$other" '{"op":"access.lock","params":{}}'
+query "$other" '{"test":"mode","value":"cancel"}'
+query "$other" '{"op":"access.configure","params":{"mode":"none"}}'
+check '(.response.ok|not)'
+query "$other" '{"test":"mode","value":"approve"}'
+query "$other" '{"op":"access.configure","params":{"mode":"none"}}'
+check '.response.ok and .response.data.current_mode == "pin"'
+challenge=$(jq -er .response.data.challenge <<< "$last")
+query "$other" "$(jq -cn --arg challenge "$challenge" --arg code "$recovery" \
+    '{op:"access.configure-finish",params:{challenge:$challenge,recovery_code:$code}}')"
+check '.response.ok'
+unset pin recovery challenge
+prompts=$(jq -er .challenges <<< "$last")
+query "$other" '{"op":"access.unlock","params":{"scope":"app"}}'
+check ".response.data.authorized and .response.data.scope == \"personal\" and .challenges == $prompts"
+query "$other" '{"op":"access.grant","params":{"user":"root"}}'
+check '(.response.ok|not)'
 
 step 'revoking an already open personal session immediately'
 activate_client "$ordinary"
@@ -368,6 +446,7 @@ query "$ordinary" '{"test":"set-locked","value":true}'
 check '.response.ok'
 query "$ordinary" '{"op":"access.status","params":{}}'
 check '(.response.data.authorized|not)'
+expect_locked_inventory "$ordinary"
 query "$ordinary" '{"test":"set-locked","value":false}'
 query "$ordinary" '{"op":"access.status","params":{}}'
 check '(.response.data.authorized|not)'

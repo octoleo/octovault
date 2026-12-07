@@ -16,6 +16,12 @@ static GList *access_pending_requests;
 #define MAX_DISCOVERY_CHANGES 64
 static GFileMonitor *access_monitor;
 static guint access_subscriptions[6];
+static guint access_expiry_timer;
+static void app_factor_revoke_sender(const gchar *sender);
+static void app_factor_revoke_session(const gchar *path);
+static void app_factor_revoke_all(void);
+static void task_invalidate(const gchar *session, const gchar *sender);
+static const gchar *app_factor_mode(JsonObject *store, guint32 uid);
 static const gchar *access_managed_operations[] = {
     "vault.create", "vault.import", "vault.open", "vault.close", "vault.update", "vault.rename", "vault.resize",
     "vault.passwd", "vault.setkey", "vault.key-export", "vault.index", "vault.search", "vault.remove",
@@ -31,12 +37,16 @@ static const gchar *access_system_operations[] = {
 static const gchar *access_read_operations[] = {
     "vault.list", "vault.get", "vault.auth-check", "destination.list", "destination.get",
     "repository.list", "repository.get", "backup.list", "backup.get", "backup.history", "migration.list",
-    "diagnostic.list", "diagnostic.get", "system.info", "system.secure-swap-status", "access.status", "access.unlock", "access.lock", "access.users", NULL
+    "diagnostic.list", "diagnostic.get", "system.info", "system.secure-swap-status", NULL
 };
 static gboolean access_contains(const gchar *op, const gchar *const *list)
 {
     for (guint i = 0; list[i]; i++) if (g_str_equal(op, list[i])) return TRUE;
     return FALSE;
+}
+static gboolean config_read(const gchar *op)
+{
+    return access_contains(op, access_read_operations);
 }
 static void access_lease_free(gpointer data)
 {
@@ -74,7 +84,10 @@ static AccessLease *access_lease_for(const gchar *sender, guint32 uid)
         lease->display_revision != access_revision(access_session_revisions, lease->display_user_path)) return NULL;
     GError *error = NULL;
     JsonObject *store = access_store_load(&error);
-    gboolean entitled = store && (g_str_equal(lease->scope, "system") || access_store_granted(store, uid));
+    const gchar *mode = store ? app_factor_mode(store, uid) : NULL;
+    gboolean entitled = mode && (g_str_equal(lease->scope, "system") ||
+        (g_str_equal(lease->scope, "view") && g_str_equal(mode, "none")) ||
+        (g_str_equal(lease->scope, "personal") && access_store_granted(store, uid)));
     if (store) json_object_unref(store);
     g_clear_error(&error);
     return entitled ? lease : NULL;
@@ -96,13 +109,17 @@ static gboolean access_job_valid(Job *j)
 }
 static gboolean access_result_visible(Job *j, Pending *p)
 {
-    if (j->one_shot && !g_strcmp0(j->sender, p->sender)) return access_job_valid(j);
-    if (j->one_shot && g_str_equal(j->op, "repository.recovery")) return FALSE;
-    if (!j->requires_session && !j->one_shot) return TRUE;
+    if (j->uid != p->uid) return FALSE;
+    if (!g_strcmp0(j->sender, p->sender) && access_job_valid(j)) return TRUE;
+    /* A later CLI invocation may administer known long-running backup jobs
+     * after obtaining its own matching management lease. */
+    static const gchar *const manageable[] = {
+        "backup.run", "repository.check", "repository.prune", "repository.restore", "repository.copy", NULL
+    };
+    if (!j->requires_session || j->one_shot || j->task_execution || !access_contains(j->op, manageable)) return FALSE;
     AccessLease *lease = access_lease_for(p->sender, p->uid);
-    if (!lease || (g_str_equal(j->scope, "system") && !g_str_equal(lease->scope, "system"))) return FALSE;
-    if (g_str_equal(j->op, "repository.recovery")) return !g_strcmp0(j->sender, p->sender) && access_job_valid(j);
-    return TRUE;
+    return lease && (!strcmp(lease->scope, "system") ||
+        (!strcmp(lease->scope, "personal") && !strcmp(j->scope, "personal")));
 }
 static void access_protect_result(Job *j)
 {
@@ -118,10 +135,17 @@ static void access_clear_recovery(void)
     g_hash_table_iter_init(&iter, jobs);
     while (g_hash_table_iter_next(&iter, NULL, &value)) access_protect_result(value);
 }
-static void access_revoke_sender(const gchar *sender)
+static void access_notify_revoked(const gchar *sender)
 {
+    if (connection)
+        g_dbus_connection_emit_signal(connection, sender, OV_OBJECT_PATH, OV_INTERFACE, "AccessRevoked", NULL, NULL);
+}
+static void access_invalidate_sender(const gchar *sender, gboolean notify)
+{
+    app_factor_revoke_sender(sender);
+    task_invalidate(NULL, sender);
     access_bump(access_sender_revisions, sender);
-    g_hash_table_remove(access_leases, sender);
+    if (g_hash_table_remove(access_leases, sender) && notify) access_notify_revoked(sender);
     if (jobs) {
         GHashTableIter iter; gpointer value; g_hash_table_iter_init(&iter, jobs);
         while (g_hash_table_iter_next(&iter, NULL, &value)) {
@@ -129,6 +153,10 @@ static void access_revoke_sender(const gchar *sender)
         }
     }
     access_clear_recovery();
+}
+static void access_revoke_sender(const gchar *sender)
+{
+    access_invalidate_sender(sender, TRUE);
 }
 static void access_watch_request(Pending *p)
 {
@@ -147,6 +175,8 @@ static void access_unwatch_request(Pending *p)
 }
 static void access_revoke_session(const gchar *path)
 {
+    app_factor_revoke_session(path);
+    task_invalidate(path, NULL);
     g_hash_table_remove(access_display_identities, path);
     for (GList *item = access_pending_requests; item; item = item->next) {
         Pending *p = item->data;
@@ -164,11 +194,14 @@ static void access_revoke_session(const gchar *path)
         }
     }
     if (g_hash_table_contains(access_session_revisions, path)) access_bump(access_session_revisions, path);
-    GHashTableIter iter; gpointer value;
+    GHashTableIter iter; gpointer sender, value;
     g_hash_table_iter_init(&iter, access_leases);
-    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+    while (g_hash_table_iter_next(&iter, &sender, &value)) {
         AccessLease *lease = value;
-        if (!g_strcmp0(lease->session_path, path) || !g_strcmp0(lease->display_user_path, path)) g_hash_table_iter_remove(&iter);
+        if (!g_strcmp0(lease->session_path, path) || !g_strcmp0(lease->display_user_path, path)) {
+            access_notify_revoked(sender);
+            g_hash_table_iter_remove(&iter);
+        }
     }
     if (jobs) {
         g_hash_table_iter_init(&iter, jobs);
@@ -182,6 +215,11 @@ static void access_revoke_session(const gchar *path)
 static void access_revoke_all(void)
 {
     access_policy_revision++;
+    app_factor_revoke_all();
+    task_invalidate(NULL, NULL);
+    GHashTableIter iter; gpointer sender;
+    g_hash_table_iter_init(&iter, access_leases);
+    while (g_hash_table_iter_next(&iter, &sender, NULL)) access_notify_revoked(sender);
     g_hash_table_remove_all(access_leases);
     g_hash_table_remove_all(access_display_identities);
     access_clear_recovery();
@@ -196,7 +234,8 @@ static JsonNode *access_success(JsonObject *data)
 }
 static void access_reply(Pending *p, JsonNode *result)
 {
-    p->immediate_result = result; p->requires_session = FALSE; p->one_shot = FALSE; submit_authorized(p);
+    p->immediate_result = result;
+    submit_authorized(p);
 }
 static void access_error(Pending *p, const gchar *code, const gchar *message)
 {
@@ -229,28 +268,36 @@ static gboolean access_pending_current(Pending *p)
          p->session_revision == access_revision(access_session_revisions, p->auth_session_path)));
 }
 
+#include "app-factors.c"
+
 static JsonObject *access_status_data(Pending *p, JsonObject *store)
 {
+    const gchar *mode = app_factor_mode(store, p->uid);
     AccessLease *lease = p->session_active ? access_lease_for(p->sender, p->uid) : NULL;
     if (lease && g_strcmp0(lease->session_path, p->session_path)) lease = NULL;
     JsonObject *data = json_object_new();
     json_object_set_boolean_member(data, "authorized", lease != NULL);
+    json_object_set_string_member(data, "app_mode", mode ? mode : "unavailable");
     json_object_set_string_member(data, "scope", lease ? lease->scope : "none");
     if (lease) json_object_set_int_member(data, "expires_at", lease->expires_at);
     else json_object_set_null_member(data, "expires_at");
     json_object_set_boolean_member(data, "delegated_personal", access_store_granted(store, p->uid));
-    json_object_set_boolean_member(data, "available", p->session_active);
-    json_object_set_string_member(data, "reason", p->availability_reason ? p->availability_reason : "");
+    json_object_set_boolean_member(data, "available", mode && p->session_active);
+    json_object_set_string_member(data, "reason", !mode ? "Application access settings could not be verified." :
+        p->availability_reason ? p->availability_reason : "");
     json_object_set_boolean_member(data, "can_request_system", p->session_active && p->can_request_system);
     json_object_set_int_member(data, "max_duration_seconds", access_store_duration(store));
     JsonArray *capabilities = json_array_new();
-    for (guint i = 0; access_read_operations[i]; i++) json_array_add_string_element(capabilities, access_read_operations[i]);
     if (lease) {
-        for (guint i = 0; access_managed_operations[i]; i++) json_array_add_string_element(capabilities, access_managed_operations[i]);
+        for (guint i = 0; access_read_operations[i]; i++) json_array_add_string_element(capabilities, access_read_operations[i]);
+        if (strcmp(lease->scope, "view"))
+            for (guint i = 0; access_managed_operations[i]; i++) json_array_add_string_element(capabilities, access_managed_operations[i]);
+        json_array_add_string_element(capabilities, "access.configure");
         if (g_str_equal(lease->scope, "system")) {
             for (guint i = 0; access_system_operations[i]; i++)
                 json_array_add_string_element(capabilities, access_system_operations[i]);
             json_array_add_string_element(capabilities, "access.list");
+            json_array_add_string_element(capabilities, "access.users");
             json_array_add_string_element(capabilities, "access.grant");
             json_array_add_string_element(capabilities, "access.revoke");
         }
@@ -268,6 +315,8 @@ static void access_send_status(Pending *p)
 }
 static void access_session_ready(Pending *p);
 static void access_resolve_session(Pending *p);
+static gboolean task_operation(const gchar *op);
+static void task_prepare(Pending *p);
 
 static void access_polkit_done(GObject *bus, GAsyncResult *result, gpointer user_data)
 {
@@ -339,8 +388,18 @@ static void access_session_failed(Pending *p, const gchar *message)
  * They never receive a reusable lease; a locked local desktop cannot use this. */
 static void access_one_shot(Pending *p)
 {
-    if (!access_contains(p->op, access_managed_operations) && !access_contains(p->op, access_system_operations)) {
+    gboolean configured_task = !strcmp(p->op, "task.open") || !strcmp(p->op, "task.backup");
+    if (!configured_task && !config_read(p->op) && !access_contains(p->op, access_managed_operations) && !access_contains(p->op, access_system_operations)) {
         access_session_failed(p, "Reusable authorization requires an active, unlocked local login session."); return;
+    }
+    if (!configured_task) {
+        JsonObject *store = access_store_load(NULL);
+        const gchar *mode = store ? app_factor_mode(store, p->uid) : NULL;
+        gboolean allowed = mode && (!strcmp(mode, "admin") || !strcmp(mode, "none"));
+        if (store) json_object_unref(store);
+        if (!allowed) {
+            access_error(p, "AUTH_SESSION_UNAVAILABLE", "Complete your application authentication in an active local session."); return;
+        }
     }
     p->one_shot = TRUE;
     if (!access_pending_current(p)) { access_error(p, "AUTH_REVOKED", "Authorization ended before the operation could start."); return; }
@@ -349,6 +408,7 @@ static void access_one_shot(Pending *p)
         access_check_polkit(p, !strcmp(p->op, "repository.recovery") ? "io.vdm.octovault.recovery" : "io.vdm.octovault.manage", TRUE);
         return;
     }
+    if (configured_task) { task_prepare(p); return; }
     g_free(p->scope); p->scope = g_strdup("system"); submit_authorized(p);
 }
 static gboolean access_closing_event(Pending *p)
@@ -553,12 +613,28 @@ static void access_session_path_done(GObject *bus, GAsyncResult *result, gpointe
     if (!p->caller_session_path) p->caller_session_path = g_strdup(path);
     access_load_session_properties(p, path); g_variant_unref(reply);
 }
+
+/* Only the packaged session observer consumes automatic unlock offers.
+ * Its individual vault operations still undergo their own authorization. */
+static gboolean access_session_observer(guint32 pid)
+{
+    gchar exe[64];
+    g_snprintf(exe, sizeof(exe), "/proc/%u/exe", pid);
+    struct stat installed, running;
+    return stat("/usr/bin/octovault-session", &installed) == 0 &&
+        S_ISREG(installed.st_mode) && installed.st_uid == 0 && !(installed.st_mode & 0022) &&
+        stat(exe, &running) == 0 && installed.st_dev == running.st_dev && installed.st_ino == running.st_ino;
+}
 static void access_pid_done(GObject *bus, GAsyncResult *result, gpointer user_data)
 {
     Pending *p = user_data;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, NULL);
     if (!reply) { access_session_failed(p, "The calling application has disconnected."); return; }
     g_variant_get(reply, "(u)", &p->pid); g_variant_unref(reply);
+    if (!strcmp(p->op, "event.session") && !access_session_observer(p->pid)) {
+        access_error(p, "AUTH_DENIED", "Desktop events belong to the OctoVault session observer.");
+        return;
+    }
     g_dbus_connection_call(connection, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "GetSessionByPID",
         g_variant_new("(u)", p->pid), G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, access_session_path_done, p);
 }
@@ -573,7 +649,7 @@ static void access_create_lease(Pending *p, const gchar *scope)
 {
     /* A renewed lease must never resurrect queued work or retained recovery
      * results from its predecessor, even if expiry was not polled yet. */
-    access_revoke_sender(p->sender);
+    access_invalidate_sender(p->sender, FALSE);
     AccessLease *lease = g_new0(AccessLease, 1);
     lease->uid = p->uid; lease->scope = g_strdup(scope); lease->session_path = g_strdup(p->session_path); lease->session_id = g_strdup(p->session_id);
     lease->expires = g_get_monotonic_time() + (gint64)p->duration * G_USEC_PER_SEC;
@@ -599,6 +675,9 @@ static void access_require_lease(Pending *p)
     p->policy_revision = lease->policy_revision; p->sender_revision = lease->sender_revision; p->session_revision = lease->session_revision;
     g_free(p->display_user_path); p->display_user_path = g_strdup(lease->display_user_path);
     p->display_revision = lease->display_revision;
+    if (!strcmp(lease->scope, "view") && !config_read(p->op)) {
+        access_error(p, "admin_required", "Authorize management before changing this configuration."); return;
+    }
     if (access_contains(p->op, access_system_operations) && strcmp(p->scope, "system")) {
         access_error(p, "admin_required", "Changing swap for this computer requires management authorization."); return;
     }
@@ -615,50 +694,126 @@ static void access_require_lease(Pending *p)
     }
     submit_authorized(p);
 }
+static void access_finish_unlock(Pending *p, JsonObject *store, const gchar *scope)
+{
+    access_create_lease(p, scope);
+    p->sender_revision = access_revision(access_sender_revisions, p->sender);
+    p->scope = g_strdup(scope);
+    p->requires_session = TRUE;
+    p->can_request_system = p->auth_completed || !strcmp(scope, "system");
+    access_reply(p, access_success(access_status_data(p, store)));
+}
+
+static void access_unlock_application(Pending *p, JsonObject *store)
+{
+    const gchar *mode = app_factor_mode(store, p->uid);
+    if (!mode) {
+        access_error(p, "ACCESS_STORAGE_ERROR", "The application access settings could not be verified.");
+        return;
+    }
+    JsonObject *params = access_params(p);
+    const gchar *requested = access_string(params, "scope");
+    gboolean personal = access_store_granted(store, p->uid);
+    gboolean ask_admin = strcmp(mode, "none") || !strcmp(requested, "system");
+    const gchar *scope = requested;
+    if (!*scope || !strcmp(scope, "app"))
+        scope = ask_admin ? "system" : personal ? "personal" : "view";
+    else if (strcmp(scope, "personal") && strcmp(scope, "system")) {
+        json_object_unref(params);
+        access_error(p, "INVALID_ACCESS_REQUEST", "Choose application, system, or personal access.");
+        return;
+    }
+    p->duration = access_store_duration(store);
+    JsonNode *duration = json_object_get_member(params, "duration_seconds");
+    if (duration) {
+        if (!JSON_NODE_HOLDS_VALUE(duration) || json_node_get_value_type(duration) != G_TYPE_INT64 ||
+            json_node_get_int(duration) < 60 || json_node_get_int(duration) > (gint64)p->duration) {
+            json_object_unref(params);
+            access_error(p, "INVALID_ACCESS_REQUEST", "Choose a duration between one minute and the administrator limit.");
+            return;
+        }
+        p->duration = (guint)json_node_get_int(duration);
+    }
+    if (!strcmp(scope, "personal") && !personal) {
+        access_error(p, "PERSONAL_ACCESS_REQUIRED", "An administrator has not granted personal access to this account.");
+    } else if (ask_admin && !p->auth_completed) {
+        access_check_polkit(p, "io.vdm.octovault.session", TRUE);
+    } else if (!strcmp(mode, "pin") || !strcmp(mode, "key")) {
+        p->one_shot = TRUE;
+        access_reply(p, app_factor_begin(p, store, scope));
+    } else {
+        access_finish_unlock(p, store, scope);
+    }
+    json_object_unref(params);
+}
+
+#include "standalone.c"
+
 static void access_session_ready(Pending *p)
 {
     if (!strcmp(p->op, "access.status")) { access_check_polkit(p, "io.vdm.octovault.session", FALSE); return; }
     if (!strcmp(p->op, "access.lock")) { access_send_status(p); return; }
+    if (task_operation(p->op)) { task_prepare(p); return; }
     if (!strcmp(p->op, "event.session")) {
+        p->one_shot = !access_closing_event(p);
         p->scope = g_strdup("personal"); submit_authorized(p); return;
     }
     GError *error = NULL;
     JsonObject *store = access_store_load(&error);
     if (!store) { g_clear_error(&error); access_error(p, "ACCESS_STORAGE_ERROR", "The administrator access settings could not be read safely."); return; }
     if (!strcmp(p->op, "access.unlock")) {
-        JsonObject *params = access_params(p);
-        const gchar *scope = access_string(params, "scope");
-        guint maximum = access_store_duration(store);
-        if (!*scope) scope = "system";
-        gboolean valid = !strcmp(scope, "system") || !strcmp(scope, "personal");
-        p->duration = maximum;
-        if (json_object_has_member(params, "duration_seconds")) {
-            JsonNode *duration = json_object_get_member(params, "duration_seconds");
-            valid = valid && JSON_NODE_HOLDS_VALUE(duration) && json_node_get_value_type(duration) == G_TYPE_INT64 &&
-                json_node_get_int(duration) >= 60 && json_node_get_int(duration) <= maximum;
-            if (valid) p->duration = (guint)json_node_get_int(duration);
-        }
-        if (!valid) { json_object_unref(params); json_object_unref(store); access_error(p, "INVALID_ACCESS_REQUEST", "Choose personal or system authorization with a duration between one minute and the administrator limit."); return; }
-        gboolean personal = !strcmp(scope, "personal");
-        if (personal && !access_store_granted(store, p->uid)) {
-            json_object_unref(params); json_object_unref(store); access_error(p, "PERSONAL_ACCESS_REQUIRED", "An administrator has not granted personal OctoVault access to your account."); return;
-        }
-        if (!personal && !p->auth_completed) {
-            json_object_unref(params); json_object_unref(store); access_check_polkit(p, "io.vdm.octovault.session", TRUE); return;
-        }
-        access_create_lease(p, personal ? "personal" : "system"); p->can_request_system = !personal;
-        JsonObject *status = access_status_data(p, store);
-        json_object_unref(params); json_object_unref(store); access_reply(p, access_success(status)); return;
+        access_unlock_application(p, store);
+        json_object_unref(store);
+        return;
     }
-    if (!strcmp(p->op, "access.list") || !strcmp(p->op, "access.grant") || !strcmp(p->op, "access.revoke")) {
+    if (!strcmp(p->op, "access.verify")) {
+        JsonObject *params = access_params(p);
+        p->duration = access_store_duration(store);
+        gchar *scope = app_factor_verify(p, store, params, &error);
+        json_object_unref(params);
+        if (scope && (!strcmp(scope, "system") || (!strcmp(scope, "personal") && access_store_granted(store, p->uid)))) {
+            access_finish_unlock(p, store, scope);
+        } else {
+            access_error(p, "AUTH_FACTOR_DENIED", error ? error->message : "Application authentication failed.");
+        }
+        g_clear_error(&error);
+        g_free(scope);
+        json_object_unref(store);
+        return;
+    }
+    if (!strcmp(p->op, "access.configure") || !strcmp(p->op, "access.configure-finish")) {
+        gboolean begin = !strcmp(p->op, "access.configure");
+        if (begin && !p->auth_completed) {
+            json_object_unref(store);
+            access_check_polkit(p, "io.vdm.octovault.configure", TRUE);
+            return;
+        }
+        gboolean changed = FALSE;
+        JsonObject *params = access_params(p);
+        if (begin) p->one_shot = TRUE;
+        JsonNode *result = begin ? app_factor_configure_begin(p, store, params) :
+            app_factor_configure_finish(p, store, params, &changed);
+        json_object_unref(params);
+        json_object_unref(store);
+        if (changed) access_revoke_all();
+        access_reply(p, result);
+        return;
+    }
+    if (!strcmp(p->op, "access.users") || !strcmp(p->op, "access.list") || !strcmp(p->op, "access.grant") || !strcmp(p->op, "access.revoke")) {
         AccessLease *lease = access_lease_for(p->sender, p->uid);
         if (!lease || strcmp(lease->scope, "system") || g_strcmp0(lease->session_path, p->session_path)) {
             json_object_unref(store); dbus_error(p, "AuthorizationRequired", "Unlock system administration before managing account access."); return;
         }
-        if (!strcmp(p->op, "access.list")) {
+        if (!strcmp(p->op, "access.list") || !strcmp(p->op, "access.users")) {
             JsonObject *result = json_object_new();
-            json_object_set_array_member(result, "grants", json_array_ref(json_object_get_array_member(store, "grants")));
-            json_object_set_int_member(result, "max_duration_seconds", access_store_duration(store));
+            if (!strcmp(p->op, "access.users")) {
+                json_object_set_array_member(result, "users", access_store_users(store));
+            } else {
+                json_object_set_array_member(result, "grants", json_array_ref(json_object_get_array_member(store, "grants")));
+                json_object_set_int_member(result, "max_duration_seconds", access_store_duration(store));
+            }
+            p->requires_session = TRUE;
+            p->scope = g_strdup("system");
             json_object_unref(store); access_reply(p, access_success(result)); return;
         }
         if (!p->auth_completed) { json_object_unref(store); access_check_polkit(p, "io.vdm.octovault.delegate", TRUE); return; }
@@ -686,19 +841,14 @@ static void access_authorize(Pending *p)
         access_revoke_sender(p->sender); p->sender_revision = access_revision(access_sender_revisions, p->sender);
         access_resolve_session(p); return;
     }
-    if (!strcmp(p->op, "access.users")) {
-        GError *error = NULL; JsonObject *store = access_store_load(&error);
-        if (!store) { g_clear_error(&error); access_error(p, "ACCESS_STORAGE_ERROR", "The administrator access settings could not be read safely."); return; }
-        JsonObject *result = json_object_new(); json_object_set_array_member(result, "users", access_store_users(store));
-        json_object_unref(store); access_reply(p, access_success(result)); return;
-    }
-    if (config_read(p->op)) { p->scope = g_strdup("personal"); submit_authorized(p); return; }
     if (connection && (!access_monitor || g_file_monitor_is_cancelled(access_monitor)) && strcmp(p->op, "event.session")) {
         access_revoke_all();
         access_error(p, "ACCESS_STORAGE_ERROR", "The service cannot monitor administrator access settings safely. Restart the OctoVault service after repairing its state directory."); return;
     }
-    const gchar *access_ops[] = { "access.status", "access.unlock", "access.list", "access.grant", "access.revoke", "event.session", NULL };
-    if (!access_contains(p->op, access_managed_operations) && !access_contains(p->op, access_system_operations) && !access_contains(p->op, access_ops)) {
+    static const gchar *const access_ops[] = { "access.status", "access.unlock", "access.verify", "access.configure",
+        "access.configure-finish", "access.users", "access.list", "access.grant", "access.revoke", "event.session", NULL };
+    if (!config_read(p->op) && !access_contains(p->op, access_managed_operations) &&
+        !access_contains(p->op, access_system_operations) && !access_contains(p->op, access_ops) && !task_operation(p->op)) {
         access_error(p, "UNSUPPORTED_OPERATION", "This operation is not supported by the authorization policy."); return;
     }
     access_resolve_session(p);
@@ -773,9 +923,27 @@ static void access_policy_changed(GFileMonitor *monitor, GFile *file, GFile *oth
     if (!g_strcmp0(path, OV_ACCESS_PATH) || !g_strcmp0(other_path, OV_ACCESS_PATH)) access_revoke_all();
     g_free(path); g_free(other_path);
 }
+static gboolean access_expire_leases(gpointer unused)
+{
+    (void)unused;
+    gint64 now = g_get_monotonic_time();
+    GHashTableIter iter; gpointer sender, value;
+    g_hash_table_iter_init(&iter, access_leases);
+    while (g_hash_table_iter_next(&iter, &sender, &value)) {
+        AccessLease *lease = value;
+        if (lease->expires > now) continue;
+        access_bump(access_sender_revisions, sender);
+        app_factor_revoke_sender(sender);
+        access_notify_revoked(sender);
+        g_hash_table_iter_remove(&iter);
+    }
+    access_clear_recovery();
+    return G_SOURCE_CONTINUE;
+}
 static void access_initialize(void)
 {
     access_runtime_init();
+    access_expiry_timer = g_timeout_add_seconds(1, access_expire_leases, NULL);
     access_subscriptions[0] = g_dbus_connection_signal_subscribe(connection, "org.freedesktop.DBus", "org.freedesktop.DBus",
         "NameOwnerChanged", "/org/freedesktop/DBus", NULL, G_DBUS_SIGNAL_FLAGS_NONE, access_signal, NULL, NULL);
     access_subscriptions[1] = g_dbus_connection_signal_subscribe(connection, "org.freedesktop.login1", "org.freedesktop.DBus.Properties",
@@ -795,6 +963,9 @@ static void access_initialize(void)
 }
 static void access_shutdown(void)
 {
+    if (access_expiry_timer) { g_source_remove(access_expiry_timer); access_expiry_timer = 0; }
+    task_invalidate(NULL, NULL);
+    app_factor_revoke_all();
     while (access_pending_requests) access_unwatch_request(access_pending_requests->data);
     if (access_monitor) { g_file_monitor_cancel(access_monitor); g_clear_object(&access_monitor); }
     for (guint i = 0; i < G_N_ELEMENTS(access_subscriptions); i++)

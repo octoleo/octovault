@@ -380,7 +380,7 @@ static void recovery_result_lifetime(void)
     j->result = access_success(json_object_new());
     g_assert_true(access_result_visible(j, &p)); g_assert_false(access_result_visible(j, &other));
     Job *routine = access_test_job(&p, "repository.files");
-    g_assert_true(access_result_visible(routine, &other));
+    g_assert_false(access_result_visible(routine, &other));
     access_revoke_sender(p.sender); g_assert_false(access_job_valid(j));
     g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(json_node_get_object(j->result), "error"), "code"), ==, "AUTH_REVOKED");
     /* Late completion after lock is scrubbed, and a later unlock cannot resurrect it. */
@@ -388,8 +388,8 @@ static void recovery_result_lifetime(void)
     access_protect_result(j);
     p = access_pending(":1.1"); access_create_lease(&p, "personal");
     g_assert_false(access_result_visible(j, &p));
-    g_assert_true(access_result_visible(routine, &p));
-    g_assert_true(access_result_visible(routine, &other));
+    g_assert_false(access_result_visible(routine, &p));
+    g_assert_false(access_result_visible(routine, &other));
     access_revoke_session(p.session_path);
     g_hash_table_remove(access_session_revisions, p.session_path);
     p = access_pending(":1.1"); access_create_lease(&p, "personal");

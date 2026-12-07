@@ -10,6 +10,8 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
+#include <unistd.h>
+#include <errno.h>
 #include "../service/client.h"
 
 #define BUS_NAME "io.vdm.OctoVault1"
@@ -30,6 +32,14 @@ struct App {
   GDBusConnection *service_bus;
   GMutex service_bus_mutex;
   GtkWindow *window;
+  GtkStack *pages;
+  GtkLabel *lock_message;
+  GtkWidget *unlock_button;
+  gboolean dashboard_visible, preview_instance;
+  guint content_generation;
+  GdkContentProvider *clipboard_content;
+  guint clipboard_timer;
+  GCancellable *folder_requests;
   GtkBox *body;
   GtkLabel *title;
   GtkBox *jobs;
@@ -80,7 +90,7 @@ struct Operation {
   gint cancelled;
   gint collection;
   gboolean background, reveal, acknowledge;
-  guint access_generation;
+  guint access_generation, content_generation;
 };
 struct Form {
   App *app;
@@ -127,6 +137,10 @@ static void backup_setup_form_closed(App*app,const char*operation,gboolean submi
 static void backup_setup_recovery_closed(App*app,gboolean saved);
 static void access_request_status(App *app,gboolean startup);
 static void access_update_header(App *app);
+static void access_revoked(App *app);
+static void security_prompt_open(App *app,JsonObject *data);
+static void security_configure_result(App *app,JsonObject *data);
+static void security_settings_open(App *app);
 static gboolean access_can(App *app,const char *operation);
 static gboolean access_require(App *app,const char *operation);
 static void access_authorize_clicked(GtkButton *button,gpointer data);
@@ -169,25 +183,17 @@ static gboolean access_expired(App *app){
 static gboolean access_authorized(App *app){return boolean(app->access_state,"authorized")&&!access_expired(app);}
 static gboolean access_system(App *app){return access_authorized(app)&&!strcmp(str(app->access_state,"scope"),"system");}
 static const char *access_startup_scope(App *app){
-  if(app->access_startup_attempted||access_authorized(app)||!boolean(app->access_state,"available"))return NULL;
-  /* The unlock queue chooses its scope after vault.list supplies the records. */
-  if(app->current_unlock||(app->pending_unlocks&&!g_queue_is_empty(app->pending_unlocks)))return NULL;
-  if(boolean(app->access_state,"delegated_personal"))return "personal";
-  return !app->access_background_launch&&boolean(app->access_state,"can_request_system")?"system":NULL;
+  if(app->access_startup_attempted||app->access_background_launch||access_authorized(app)||!boolean(app->access_state,"available"))return NULL;
+  return "app";
+}
+static gboolean dashboard_allowed(App *app){
+  return app->smoke||access_authorized(app);
 }
 static gboolean changes_system_swap(const char *operation){
   return !strcmp(operation,"system.secure-swap-enable")||!strcmp(operation,"system.secure-swap-undo");
 }
-static gboolean access_read_operation(const char *operation){
-  const char *reads[]={"vault.list","vault.get","vault.auth-check","destination.list","destination.get",
-    "repository.list","repository.get","backup.list","backup.get","backup.history","migration.list",
-    "system.info","system.secure-swap-status","diagnostic.list","diagnostic.get","access.users",NULL};
-  for(guint i=0;reads[i];i++)if(!strcmp(operation,reads[i]))return TRUE;
-  return FALSE;
-}
 static gboolean access_can(App *app,const char *operation){
-  if(app->smoke||access_read_operation(operation)||!strcmp(operation,"access.status")||
-      !strcmp(operation,"access.unlock")||!strcmp(operation,"access.lock"))return TRUE;
+  if(app->smoke||!strcmp(operation,"access.status")||!strcmp(operation,"access.unlock")||!strcmp(operation,"access.lock"))return TRUE;
   if(!access_authorized(app)||!app->access_state||!json_object_has_member(app->access_state,"capabilities"))return FALSE;
   JsonNode *node=json_object_get_member(app->access_state,"capabilities");
   if(!JSON_NODE_HOLDS_ARRAY(node))return FALSE;
@@ -217,7 +223,7 @@ static gboolean access_record_requires_system(App *app,const char *operation,Jso
   return strcmp(scope,"personal")!=0;
 }
 static const char *access_prompt_scope(App *app,gboolean needs_system){
-  return needs_system||!boolean(app->access_state,"delegated_personal")?"system":"personal";
+  return needs_system||!access_can(app,"vault.open")?"system":"personal";
 }
 static const char *access_error_message(const char *code){
   if(!g_ascii_strcasecmp(code,"AUTH_EXPIRED")||!g_ascii_strcasecmp(code,"authorization_expired")||g_str_has_suffix(code,".AuthorizationExpired"))return "Management authorization expired.";
@@ -338,21 +344,23 @@ static GtkWindow *dialog_window(App *app,const char *title,int width,int height)
 }
 static void close_window(GtkButton *b,gpointer data) { (void)b; Form *form=g_object_get_data(G_OBJECT(data),"form");if(form){form->dismissed=TRUE;if(!form->submitted)clear_shared_unlock(form->app);if(form->fido_process)g_subprocess_force_exit(form->fido_process);}gtk_window_destroy(GTK_WINDOW(data)); }
 static void notify(App *app,const char *title,const char *body) {
-  if(!app->show_notifications || app->smoke) return;
+  if(!app->show_notifications || app->smoke || !access_authorized(app)) return;
   GNotification *n=g_notification_new(title); g_notification_set_body(n,body);
   g_application_send_notification(G_APPLICATION(app->application),"operation",n); g_object_unref(n);
 }
 static void add_activity(App *app,const char *message) {
+  if(!dashboard_allowed(app)||!app->activity)return;
   GDateTime *now=g_date_time_new_now_local(); char *time=g_date_time_format(now,"%H:%M:%S");
   g_ptr_array_insert(app->activity,0,g_strdup_printf("%s  %s",time,message));
   if(app->activity->len>100) g_ptr_array_remove_index(app->activity,100);
   g_free(time);g_date_time_unref(now);
 }
 static void operation_free(Operation *o) {
-  g_free(o->op);wipe(o->request);g_free(o->request);g_free(o->id);g_free(o->title);g_free(o->record_id);g_free(o->snapshot);g_free(o->stage);g_clear_object(&o->setup_window);g_mutex_clear(&o->mutex);g_free(o);
+  g_free(o->op);wipe(o->request);g_free(o->request);g_free(o->id);g_free(o->title);g_free(o->record_id);g_free(o->snapshot);g_free(o->stage);g_clear_object(&o->row);g_clear_object(&o->setup_window);g_mutex_clear(&o->mutex);g_free(o);
 }
 /* Only an unlock, its authorization or a priority lock can accompany a backup. */
 static gboolean foreground_available(App *app,const char *op){
+  if(!strcmp(op,"access.lock"))return TRUE;
   if(app->priority_lock)return FALSE;
   if(app->backup&&!strcmp(op,"vault.close"))return TRUE;
   if(app->active)return FALSE;
@@ -377,10 +385,33 @@ static GVariant *bus_call(GDBusConnection *bus,const char *method,GVariant *args
 }
 /* Authorization is bound to this connection's unique sender. Keep one owned
  * reference between jobs instead of depending on GLib's shared-bus cache. */
+static void authorization_signal(GDBusConnection *bus,const char *sender,const char *path,
+    const char *interface,const char *signal,GVariant *parameters,gpointer data){
+  (void)bus;(void)sender;(void)path;(void)interface;
+  if(!strcmp(signal,"NameOwnerChanged")){
+    const char *name,*previous,*current;g_variant_get(parameters,"(&s&s&s)",&name,&previous,&current);
+    if(!*previous||!strcmp(previous,current))return;
+  }
+  access_revoked(data);
+}
+static void service_closed(GDBusConnection *bus,gboolean vanished,GError *error,gpointer data){
+  (void)bus;(void)vanished;(void)error;access_revoked(data);
+}
 static GDBusConnection *app_service_bus(App *app,GError **error){
   g_mutex_lock(&app->service_bus_mutex);
   if(app->service_bus&&g_dbus_connection_is_closed(app->service_bus))g_clear_object(&app->service_bus);
-  if(!app->service_bus)app->service_bus=ov_client_connect(error);
+  if(!app->service_bus){
+    app->service_bus=ov_client_connect(error);
+    if(app->service_bus){
+      /* Signal subscriptions use GTK's default context, also for a connection
+       * first acquired by a worker. Install before submitting any operation. */
+      g_dbus_connection_signal_subscribe(app->service_bus,BUS_NAME,BUS_IFACE,"AccessRevoked",BUS_PATH,
+          NULL,G_DBUS_SIGNAL_FLAGS_NONE,authorization_signal,app,NULL);
+      g_dbus_connection_signal_subscribe(app->service_bus,"org.freedesktop.DBus","org.freedesktop.DBus","NameOwnerChanged",
+          "/org/freedesktop/DBus",BUS_NAME,G_DBUS_SIGNAL_FLAGS_NONE,authorization_signal,app,NULL);
+      g_signal_connect(app->service_bus,"closed",G_CALLBACK(service_closed),app);
+    }
+  }
   GDBusConnection *bus=app->service_bus?g_object_ref(app->service_bus):NULL;
   g_mutex_unlock(&app->service_bus_mutex);return bus;
 }
@@ -441,13 +472,20 @@ static void error_window(App *app,const char *title,const char *message) {
 static void access_update_header(App *app){
   if(!app->access_label)return;
   gboolean authorized=access_authorized(app);
-  gtk_label_set_text(app->access_label,authorized?(access_system(app)?"Management authorized":"Personal access"):"Read-only");
-  gtk_button_set_label(GTK_BUTTON(app->access_button),authorized?"End authorization":boolean(app->access_state,"delegated_personal")?"Use personal access":"Authorize management");
-  gtk_widget_set_sensitive(app->access_button,app->access_state&&!app->access_busy&&foreground_available(app,authorized?"access.lock":"access.unlock"));
-  const char *hint=authorized?(access_system(app)?"Management is authorized for this desktop session. Vault PINs and passphrases are requested separately.":"You can manage your own vaults and backups. Administrator settings need management authorization."):
-    access_expired(app)?"Authorization expired. Authorize again to make changes. Your vaults keep their current locked or unlocked state.":
-    app->access_state&&(!boolean(app->access_state,"available")||*str(app->access_state,"reason"))?access_unavailable_reason(app):
-    "View your data in read-only mode, or authorize this session to make changes.";
+  gtk_label_set_text(app->access_label,access_system(app)?"Management authorized":
+      !strcmp(str(app->access_state,"scope"),"personal")?"Personal access":authorized?"Application unlocked":"Locked");
+  gtk_button_set_label(GTK_BUTTON(app->access_button),"Lock application");
+  gtk_widget_set_sensitive(app->access_button,authorized);
+  const char *hint=access_system(app)?"System management is authorized for this session.":
+      !strcmp(str(app->access_state,"scope"),"personal")?"Personal management is authorized for this session.":
+      "System changes require administrator authorization.";
+  if(app->lock_message){
+    gtk_label_set_text(app->lock_message,app->access_notice?app->access_notice:
+        app->access_busy?"Waiting for authentication…":
+        app->access_state&&!boolean(app->access_state,"available")?access_unavailable_reason(app):
+        "Unlock OctoVault to view vaults and backups.");
+    gtk_widget_set_sensitive(app->unlock_button,!app->access_busy);
+  }
   char *timed_hint=NULL;
   if(authorized&&json_object_has_member(app->access_state,"expires_at")){
     JsonNode *expiry=json_object_get_member(app->access_state,"expires_at");
@@ -480,9 +518,110 @@ static void access_update_header(App *app){
     g_object_unref(window);
   }
 }
+static void forget_clipboard(App *app){
+  if(app->clipboard_timer){g_source_remove(app->clipboard_timer);app->clipboard_timer=0;}
+  if(app->clipboard_content&&app->window){
+    GdkClipboard *clipboard=gtk_widget_get_clipboard(GTK_WIDGET(app->window));
+    if(gdk_clipboard_get_content(clipboard)==app->clipboard_content)gdk_clipboard_set_content(clipboard,NULL);
+  }
+  g_clear_object(&app->clipboard_content);
+}
+static gboolean expire_clipboard(gpointer data){
+  App *app=data;app->clipboard_timer=0;forget_clipboard(app);return G_SOURCE_REMOVE;
+}
+static void copy_private_text(App *app,const char *text){
+  forget_clipboard(app);
+  GdkClipboard *clipboard=gtk_widget_get_clipboard(GTK_WIDGET(app->window));
+  gdk_clipboard_set_text(clipboard,text);
+  g_set_object(&app->clipboard_content,gdk_clipboard_get_content(clipboard));
+  app->clipboard_timer=g_timeout_add_seconds(60,expire_clipboard,app);
+}
+static void dismiss_access_windows(App *app){
+  if(!app->window)return;
+  GListModel *windows=gtk_window_get_toplevels();
+  GPtrArray *snapshot=g_ptr_array_new_with_free_func(g_object_unref);
+  for(guint i=0;i<g_list_model_get_n_items(windows);i++){
+    GtkWindow *window=g_list_model_get_item(windows,i);
+    GtkWindow *parent=gtk_window_get_transient_for(window);
+    while(parent&&parent!=app->window)parent=gtk_window_get_transient_for(parent);
+    if(parent)g_ptr_array_add(snapshot,window);else g_object_unref(window);
+  }
+  /* File choosers and recovery windows can be transient for another dialog. */
+  app->backup_setup=NULL;
+#if ADW_CHECK_VERSION(1, 5, 0)
+  if(ADW_IS_APPLICATION_WINDOW(app->window)){
+    AdwDialog *dialog=adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(app->window));
+    if(dialog)adw_dialog_force_close(dialog);
+  }
+#endif
+  for(guint i=snapshot->len;i>0;i--){
+    GtkWindow *window=g_ptr_array_index(snapshot,i-1);
+    Form *form=g_object_get_data(G_OBJECT(window),"form");
+    if(form&&!form->dismissed){
+      form->dismissed=TRUE;form->guided_backup=FALSE;clear_form_secrets(form);
+      if(form->fido_process)g_subprocess_force_exit(form->fido_process);
+    }
+    gtk_window_destroy(window);
+  }
+  g_ptr_array_unref(snapshot);
+}
+static void forget_dashboard(App *app){
+  app->content_generation++;
+  app->access_generation++;app->access_busy=FALSE;app->access_status_pending=FALSE;
+  if(app->pages)gtk_stack_set_visible_child_name(app->pages,"locked");
+  if(app->vault_monitor_refresh){g_source_remove(app->vault_monitor_refresh);app->vault_monitor_refresh=0;}
+  g_clear_pointer(&app->vault_monitors,g_hash_table_unref);
+  for(guint i=0;i<G_N_ELEMENTS(app->collections);i++){
+    g_clear_pointer(&app->collections[i],json_node_free);
+    app->collection_pending[i]=app->collection_failed[i]=app->collection_refresh_again[i]=FALSE;
+  }
+  if(app->activity)g_ptr_array_set_size(app->activity,0);
+  if(app->pending_unlocks)g_queue_clear_full(app->pending_unlocks,g_free);
+  clear_shared_unlock(app);g_clear_pointer(&app->current_unlock,g_free);
+  app->automatic_prompt=FALSE;app->unlock_requested_scope=NULL;app->access_open_users=FALSE;
+  g_clear_pointer(&app->priority_lock,json_object_unref);
+  Operation *inflight[]={app->active,app->backup};
+  for(guint i=0;i<G_N_ELEMENTS(inflight);i++){
+    Operation *operation=inflight[i];
+    if(!operation)continue;
+    if(operation->row&&gtk_widget_get_parent(operation->row)==GTK_WIDGET(app->jobs))
+      gtk_box_remove(app->jobs,operation->row);
+    g_clear_object(&operation->setup_window);
+  }
+  app->active=app->backup=NULL;
+  dismiss_access_windows(app);
+  forget_clipboard(app);
+  if(app->folder_requests)g_cancellable_cancel(app->folder_requests);
+  g_clear_object(&app->folder_requests);
+  if(app->application&&!app->preview_instance)g_application_withdraw_notification(G_APPLICATION(app->application),"operation");
+  if(app->body){
+    GtkWidget *child;
+    while((child=gtk_widget_get_first_child(GTK_WIDGET(app->body))))gtk_box_remove(app->body,child);
+    gtk_toggle_button_set_active(app->navigation[0],TRUE);
+  }
+}
+static void display_access(App *app){
+  gboolean visible=dashboard_allowed(app);
+  if(!app->pages||visible==app->dashboard_visible)return;
+  app->dashboard_visible=visible;
+  if(!visible){forget_dashboard(app);return;}
+  gtk_stack_set_visible_child_name(app->pages,"dashboard");
+  render_page(app);refresh_all(app);
+}
 static void access_apply(App *app,JsonObject *state){
   if(app->access_state)json_object_unref(app->access_state);
-  app->access_state=copy_object(state);if(!access_authorized(app))clear_shared_unlock(app);if(access_authorized(app))g_clear_pointer(&app->access_notice,g_free);access_update_header(app);
+  app->access_state=copy_object(state);if(!access_authorized(app))clear_shared_unlock(app);if(access_authorized(app))g_clear_pointer(&app->access_notice,g_free);display_access(app);access_update_header(app);
+}
+static void access_revoked(App *app){
+  app->access_generation++;
+  app->access_startup_pending=FALSE;app->access_startup_attempted=TRUE;
+  app->access_busy=FALSE;app->access_status_pending=FALSE;
+  g_clear_pointer(&app->access_notice,g_free);
+  JsonObject *state=json_object_new();
+  json_object_set_boolean_member(state,"available",TRUE);
+  json_object_set_boolean_member(state,"authorized",FALSE);
+  if(!app->dashboard_visible){dismiss_access_windows(app);forget_clipboard(app);}
+  access_apply(app,state);json_object_unref(state);
 }
 static gboolean invalidate_operation_access(Operation *operation){
   App *app=operation->app;
@@ -495,9 +634,9 @@ static gboolean invalidate_operation_access(Operation *operation){
 static void access_request_unlock(App *app,const char *scope){
   if(app->access_busy||access_system(app)||(!strcmp(scope,"personal")&&access_authorized(app)))return;
   if(!foreground_available(app,"access.unlock")){error_window(app,"Operation in progress","Finish the current operation before authorizing.");return;}
-  app->access_busy=TRUE;app->access_startup_attempted=TRUE;app->access_generation++;access_update_header(app);
+  app->access_status_pending=FALSE;app->access_busy=TRUE;app->access_startup_attempted=TRUE;app->access_generation++;access_update_header(app);
   JsonObject *params=json_object_new();json_object_set_string_member(params,"scope",scope);
-  start_operation(app,"access.unlock",params,!strcmp(scope,"system")?"Authorize management":"Start personal access",-1,FALSE);json_object_unref(params);
+  start_operation(app,"access.unlock",params,!strcmp(scope,"app")?"Unlock OctoVault":!strcmp(scope,"system")?"Authorize management":"Start personal access",-1,FALSE);json_object_unref(params);
 }
 static void access_authorize_clicked(GtkButton *button,gpointer data){
   (void)button;Form *form=data;App *app=form->app;
@@ -506,9 +645,13 @@ static void access_authorize_clicked(GtkButton *button,gpointer data){
 }
 static void access_header_clicked(GtkButton *button,gpointer data){
   (void)button;App *app=data;
-  if(!access_authorized(app)){access_request_unlock(app,access_prompt_scope(app,FALSE));return;}
-  if(app->access_busy||!foreground_available(app,"access.lock"))return;
-  app->access_busy=TRUE;app->access_generation++;access_update_header(app);JsonObject *params=json_object_new();
+  if(!access_authorized(app)){
+    app->access_background_launch=FALSE;
+    if(app->access_state&&boolean(app->access_state,"available"))access_request_unlock(app,"app");
+    else{app->access_startup_attempted=FALSE;access_request_status(app,TRUE);}
+    return;
+  }
+  access_revoked(app);app->access_busy=TRUE;access_update_header(app);JsonObject *params=json_object_new();
   start_operation(app,"access.lock",params,"End authorization",-1,FALSE);json_object_unref(params);
 }
 static void access_gate_authorize(GtkButton *button,gpointer data){
@@ -519,26 +662,33 @@ static void access_gate_authorize(GtkButton *button,gpointer data){
 }
 static gboolean access_require(App *app,const char *operation){
   if(access_can(app,operation))return TRUE;
+  if(!dashboard_allowed(app))return FALSE;
   access_update_header(app);
   GtkWindow *window=dialog_window(app,"Authorization required",560,280);
   GtkBox *box=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,16));margin(GTK_WIDGET(box),24);
   append_text(box,access_expired(app)?"Authorization expired":"Authorization required","title-2");
-  append_text(box,access_authorized(app)?"This action needs management authorization. Personal access covers only your own supported vault and backup operations.":"Authorize this desktop session before making changes. Cancelling keeps OctoVault read-only.",NULL);
+  append_text(box,access_authorized(app)?"This action needs management authorization. Personal access covers only your own supported vault and backup operations.":"Administrator authorization is required for this action.",NULL);
   GtkBox *buttons=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,10));gtk_widget_set_halign(GTK_WIDGET(buttons),GTK_ALIGN_END);
-  GtkWidget *close=gtk_button_new_with_label(access_authorized(app)?"Keep personal access":"Stay read-only");g_signal_connect(close,"clicked",G_CALLBACK(close_window),window);gtk_box_append(buttons,close);
+  GtkWidget *close=gtk_button_new_with_label("Cancel");g_signal_connect(close,"clicked",G_CALLBACK(close_window),window);gtk_box_append(buttons,close);
   GtkWidget *authorize=gtk_button_new_with_label("Authorize");
   g_object_set_data(G_OBJECT(authorize),"needs-system",GINT_TO_POINTER(access_authorized(app)||!strcmp(operation,"access.grant")));
   gtk_widget_add_css_class(authorize,"suggested-action");g_signal_connect(authorize,"clicked",G_CALLBACK(access_gate_authorize),app);gtk_box_append(buttons,authorize);gtk_box_append(box,GTK_WIDGET(buttons));
   gtk_window_set_child(window,GTK_WIDGET(box));gtk_window_present(window);return FALSE;
 }
 static void access_request_status(App *app,gboolean startup){
-  if(app->smoke)return;
+  if(app->smoke||app->preview_instance)return;
   if(startup)app->access_startup_pending=TRUE;
   if(app->access_status_pending||app->access_busy)return;
   app->access_status_pending=TRUE;JsonObject *params=json_object_new();
   start_operation(app,"access.status",params,"Check authorization",-2,FALSE);json_object_unref(params);
 }
-static gboolean access_poll(gpointer data){App *app=data;access_update_header(app);if(++app->access_poll_ticks>=30){app->access_poll_ticks=0;access_request_status(app,FALSE);}return G_SOURCE_CONTINUE;}
+static gboolean access_poll(gpointer data){
+  App *app=data;
+  if(app->dashboard_visible&&access_expired(app))access_revoked(app);
+  access_update_header(app);
+  if(++app->access_poll_ticks>=30){app->access_poll_ticks=0;access_request_status(app,FALSE);}
+  return G_SOURCE_CONTINUE;
+}
 static void access_load_users(App *app){
   JsonObject *params=json_object_new();start_operation(app,"access.users",params,"Manage personal access",-1,FALSE);json_object_unref(params);
 }
@@ -592,8 +742,8 @@ static void access_users_window(App *app,JsonObject *payload){
 static gboolean access_handle_result(Operation *operation,JsonNode *payload,JsonObject *failure,GError *error){
   if(!g_str_has_prefix(operation->op,"access."))return FALSE;
   App *app=operation->app;gboolean status=!strcmp(operation->op,"access.status");
+  if(operation->access_generation!=app->access_generation)return TRUE;
   if(status)app->access_status_pending=FALSE;else app->access_busy=FALSE;
-  if(status&&operation->access_generation!=app->access_generation)return TRUE;
   if(error){
     char *remote=g_dbus_error_get_remote_error(error);const char *code=*str(failure,"code")?str(failure,"code"):remote?remote:"";
     const char *message=access_error_message(code);if(!message)message=error->message;
@@ -602,21 +752,33 @@ static gboolean access_handle_result(Operation *operation,JsonNode *payload,Json
       JsonObject *state=copy_object(app->access_state);json_object_set_boolean_member(state,"authorized",FALSE);json_object_set_string_member(state,"scope","none");json_object_set_boolean_member(state,"available",!status);access_apply(app,state);json_object_unref(state);
     }
     app->access_startup_pending=FALSE;app->access_open_users=FALSE;
-    if(!status){g_queue_clear_full(app->pending_unlocks,g_free);clear_shared_unlock(app);add_activity(app,message);error_window(app,"Authorization needs attention",message);}
+    if(!status){
+      if(app->pending_unlocks)g_queue_clear_full(app->pending_unlocks,g_free);
+      clear_shared_unlock(app);add_activity(app,message);
+      if(dashboard_allowed(app))error_window(app,"Authorization needs attention",message);
+    }
     g_free(remote);if(!status)access_request_status(app,FALSE);
   }else if(payload&&JSON_NODE_HOLDS_OBJECT(payload)){
     JsonObject *data=json_node_get_object(payload);
-    if(status||!strcmp(operation->op,"access.unlock")||!strcmp(operation->op,"access.lock")){
+    if(!strcmp(operation->op,"access.configure-finish")){
+      access_revoked(app);
+      app->access_notice=g_strdup("Application access settings saved. Unlock OctoVault to continue.");
+      access_update_header(app);access_request_status(app,FALSE);return TRUE;
+    }
+    if(!strcmp(operation->op,"access.configure")){security_configure_result(app,data);return TRUE;}
+    if(!strcmp(operation->op,"access.unlock")&&!boolean(data,"authorized")&&*str(data,"factor_required")){
+      access_update_header(app);security_prompt_open(app,data);return TRUE;
+    }
+    if(status||!strcmp(operation->op,"access.unlock")||!strcmp(operation->op,"access.verify")||!strcmp(operation->op,"access.lock")){
       access_apply(app,data);
-      if(!strcmp(operation->op,"access.lock")){g_free(app->access_notice);app->access_notice=g_strdup("Authorization ended. Vaults retain their actual locked or unlocked state; use Lock vault to close one.");add_activity(app,app->access_notice);}
-      if(!status)refresh_all(app);
+
       if(app->access_open_users&&access_system(app)){app->access_open_users=FALSE;access_load_users(app);}
     }else if(!strcmp(operation->op,"access.users"))access_users_window(app,data);
     else if(!strcmp(operation->op,"access.grant")||!strcmp(operation->op,"access.revoke")){
       const char *message=*str(data,"message")?str(data,"message"):"Personal access changed. Authorize again to continue administration.";
       add_activity(app,message);app->access_generation++;
       JsonObject *state=copy_object(app->access_state);json_object_set_boolean_member(state,"authorized",FALSE);json_object_set_string_member(state,"scope","none");access_apply(app,state);json_object_unref(state);
-      g_free(app->access_notice);app->access_notice=g_strdup(message);access_load_users(app);access_request_status(app,FALSE);
+      g_free(app->access_notice);app->access_notice=g_strdup(message);access_request_status(app,FALSE);
     }
   }
   access_update_header(app);
@@ -649,7 +811,8 @@ static char *operation_error_details(Operation *operation,JsonObject *error){
   return g_string_free(details,FALSE);
 }
 static void copy_error_details(GtkButton *button,gpointer data){
-  gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(button)),data);
+  App *app=g_object_get_data(G_OBJECT(button),"octovault-owner");
+  if(app&&dashboard_allowed(app))copy_private_text(app,data);
 }
 static void operation_error_window(Operation *operation,const char *message,JsonObject *error){
   GtkWindow *window=dialog_window(operation->app,operation->title,620,360);
@@ -672,6 +835,7 @@ static void operation_error_window(Operation *operation,const char *message,Json
     GtkWidget *copy=gtk_button_new_with_label("Copy diagnostic report");gtk_widget_set_halign(copy,GTK_ALIGN_START);
     char *report=g_strdup_printf("%s\n%s\n\n%s",operation->title,message,details);
     g_object_set_data_full(G_OBJECT(copy),"diagnostic-report",report,g_free);
+    g_object_set_data(G_OBJECT(copy),"octovault-owner",operation->app);
     g_signal_connect(copy,"clicked",G_CALLBACK(copy_error_details),report);gtk_box_append(box,copy);
   }
   g_free(details);
@@ -796,7 +960,7 @@ static void vault_directory_changed(GFileMonitor *monitor,GFile *file,GFile *oth
                                    GFileMonitorEvent event,gpointer data) {
   (void)other;
   App *app=data;
-  if(event==G_FILE_MONITOR_EVENT_PRE_UNMOUNT)return;
+  if(!dashboard_allowed(app)||event==G_FILE_MONITOR_EVENT_PRE_UNMOUNT)return;
   if(event==G_FILE_MONITOR_EVENT_CHANGED||event==G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT||
      event==G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED){
     char *name=g_file_get_basename(file);
@@ -885,6 +1049,10 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
       g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_FAILED,*message?message:"The operation could not be completed.");
     }else if(json_object_has_member(root,"data"))payload=json_object_get_member(root,"data");
   }else if(response)g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_INVALID_DATA,"The service returned an invalid operation response.");
+  gboolean auth_operation=g_str_has_prefix(o->op,"access.");
+  if(auth_operation ? o->access_generation!=app->access_generation :
+      (!dashboard_allowed(app)||o->content_generation!=app->content_generation))
+    goto discard;
   if(o->collection>=0)collection_refresh_complete(app,o->collection,payload,&error);
   if(error&&o->setup_window&&!strcmp(str(failure,"code"),"swap_policy_required")){
     Form *form=g_object_get_data(G_OBJECT(o->setup_window),"form");
@@ -913,8 +1081,9 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
     }
     g_free(remote);
   }
+  if(!auth_operation&&(!dashboard_allowed(app)||o->content_generation!=app->content_generation))goto discard;
   if(!o->background){
-    if(app->backup==o)app->backup=NULL;else app->active=NULL;
+    if(app->backup==o)app->backup=NULL;else if(app->active==o)app->active=NULL;
     gtk_box_remove(app->jobs,o->row);
   }
   if(error&&o->setup_window&&changes_system_swap(o->op)&&!strcmp(str(failure,"code"),"swap_plan_changed")){
@@ -969,13 +1138,17 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
     refresh_collection(app,collection);
   }
   if(app->priority_lock&&!app->active&&!app->backup){JsonObject*params=g_steal_pointer(&app->priority_lock);start_operation(app,"vault.close",params,"Lock vault",-1,FALSE);json_object_unref(params);}
-  g_idle_add(drain_unlocks,app);
+  g_idle_add(drain_unlocks,app);return;
+discard:
+  if(response)json_node_free(response);
+  g_clear_error(&error);
+  operation_free(o);
 }
 static void cancel_job(GtkButton *button,gpointer data) {
   Operation *o=data;g_atomic_int_set(&o->cancelled,1);gtk_widget_set_sensitive(GTK_WIDGET(button),FALSE);gtk_progress_bar_set_text(o->progress,"Cancelling…");
 }
 static void show_job(Operation *o){
-  o->row=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);margin(o->row,16);
+  o->row=g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_VERTICAL,8));margin(o->row,16);
   GtkBox *header=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,12));
   GtkWidget *title=label(o->title,"heading");gtk_widget_set_hexpand(title,TRUE);gtk_box_append(header,title);
   GtkWidget *cancel=gtk_button_new_with_label("Cancel operation");gtk_box_append(header,cancel);
@@ -985,7 +1158,9 @@ static void show_job(Operation *o){
   gtk_box_append(o->app->jobs,o->row);
 }
 static Operation *start_operation(App *app,const char *op,JsonObject *params,const char *title,gint collection,gboolean acknowledge) {
-  gboolean background=collection>=0||!strcmp(op,"access.status");
+  gboolean auth_operation=g_str_has_prefix(op,"access.");
+  if(!auth_operation&&!dashboard_allowed(app))return NULL;
+  gboolean background=collection>=0||auth_operation;
   if(collection>=0&&!collection_refresh_begin(app,collection))return NULL;
   if(!background&&access_record_requires_system(app,op,params)){access_require(app,"access.grant");return NULL;}
   if(!background&&!g_str_has_prefix(op,"access.")&&!access_require(app,op))return NULL;
@@ -996,8 +1171,10 @@ static Operation *start_operation(App *app,const char *op,JsonObject *params,con
     app->priority_lock=copy_object(params);g_atomic_int_set(&app->backup->cancelled,1);
     gtk_progress_bar_set_text(app->backup->progress,"Stopping the backup before locking the vault…");return NULL;
   }
+  /* Preview jobs can exercise local priority/cancellation logic, but never contact the daemon. */
+  if(app->preview_instance)return NULL;
   Operation *o=g_new0(Operation,1);o->app=app;o->op=g_strdup(op);o->title=g_strdup(title);o->collection=collection;
-  o->access_generation=app->access_generation;
+  o->access_generation=app->access_generation;o->content_generation=app->content_generation;
   o->background=background;o->record_id=g_strdup(str(params,"id"));o->snapshot=g_strdup(*str(params,"snapshot")?str(params,"snapshot"):"latest");o->request=serialize_request(op,params);o->acknowledge=acknowledge;
   o->reveal=!strcmp(op,"repository.recovery");g_mutex_init(&o->mutex);
   if(!o->background){
@@ -1016,7 +1193,7 @@ static void refresh_collection(App *app,gint collection) {
   json_object_unref(params);g_free(op);
 }
 static void refresh_all(App *app) {
-  if(app->smoke)return;
+  if(app->smoke||app->preview_instance||!access_authorized(app))return;
   for(gint i=0;i<4;i++)refresh_collection(app,i);
 }
 static void refresh_clicked(GtkButton *b,gpointer data){(void)b;refresh_all(data);access_request_status(data,FALSE);}
@@ -1056,19 +1233,12 @@ static gboolean expire_recovery(gpointer data){
   recovery_notify(r,FALSE);
   return G_SOURCE_REMOVE;
 }
-typedef struct { GdkClipboard *clipboard; GdkContentProvider *content; } ClipboardTimeout;
-static gboolean clear_clipboard(gpointer data){
-  ClipboardTimeout *saved=data;
-  /* Never discard something the user copied after the recovery record. */
-  if(gdk_clipboard_get_content(saved->clipboard)==saved->content)gdk_clipboard_set_text(saved->clipboard,"");
-  g_clear_object(&saved->content);g_object_unref(saved->clipboard);g_free(saved);return G_SOURCE_REMOVE;
-}
 static void copy_recovery(GtkButton *b,gpointer data){
-  Recovery *r=data;if(!r->text)return;GdkClipboard *cb=gtk_widget_get_clipboard(GTK_WIDGET(r->window));gdk_clipboard_set_text(cb,r->text);
+  Recovery *r=data;
+  if(!r->text)return;
+  copy_private_text(r->app,r->text);
   r->copied=TRUE;gtk_button_set_label(b,"Copied — save it outside this computer");
   if(r->ack)gtk_widget_set_sensitive(r->ack,TRUE);
-  ClipboardTimeout *saved=g_new0(ClipboardTimeout,1);saved->clipboard=g_object_ref(cb);saved->content=gdk_clipboard_get_content(cb);if(saved->content)g_object_ref(saved->content);
-  g_timeout_add_seconds(60,clear_clipboard,saved);
 }
 static void recovery_flatten(GString *s,const char *key,JsonNode *n){
   if(JSON_NODE_HOLDS_OBJECT(n)){JsonObject *o=json_node_get_object(n);GList *keys=json_object_get_members(o);for(GList*l=keys;l;l=l->next)recovery_flatten(s,l->data,json_object_get_member(o,l->data));g_list_free(keys);}
@@ -1122,7 +1292,7 @@ static void diagnostics_window(App *app,JsonNode *node){
     append_text(reports,heading,"heading");append_text(reports,str(error,"message"),NULL);
     char *details=operation_error_details(&operation,error);GtkWidget *text=label(details,"monospace");gtk_label_set_selectable(GTK_LABEL(text),TRUE);gtk_label_set_wrap_mode(GTK_LABEL(text),PANGO_WRAP_WORD_CHAR);gtk_box_append(reports,text);
     GtkWidget *copy=gtk_button_new_with_label("Copy diagnostic report");gtk_widget_set_halign(copy,GTK_ALIGN_START);
-    char *report=g_strdup_printf("%s\n%s\n\n%s",heading,str(error,"message"),details);g_object_set_data_full(G_OBJECT(copy),"diagnostic-report",report,g_free);g_signal_connect(copy,"clicked",G_CALLBACK(copy_error_details),report);gtk_box_append(reports,copy);
+    char *report=g_strdup_printf("%s\n%s\n\n%s",heading,str(error,"message"),details);g_object_set_data(G_OBJECT(copy),"octovault-owner",app);g_object_set_data_full(G_OBJECT(copy),"diagnostic-report",report,g_free);g_signal_connect(copy,"clicked",G_CALLBACK(copy_error_details),report);gtk_box_append(reports,copy);
     g_free(heading);g_free(details);
     if(i+1<json_array_get_length(items))gtk_box_append(reports,gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
   }
@@ -1874,6 +2044,7 @@ static void review_vault_swap(GtkButton *button,gpointer data){
   start_operation(form->app,"system.secure-swap-status",params,"Review system swap",-1,FALSE);json_object_unref(params);
 }
 static void open_form(App*app,const char*operation,const char*title,JsonObject*record){
+  if(!dashboard_allowed(app))return;
   const char *permission=!strcmp(operation,"ui.fido-enroll")?"vault.update":operation;
   /* These forms let the user review the action while authorization is pending. */
   gboolean swap_change=changes_system_swap(operation);
@@ -1990,7 +2161,7 @@ static void action_free(gpointer data,GClosure*closure){(void)closure;Action*a=d
 #include "backup-setup.c"
 static void vault_folder_opened(GObject*source,GAsyncResult*result,gpointer data){
   (void)source;App*app=data;GError*error=NULL;
-  if(!g_task_propagate_boolean(G_TASK(result),&error)&&error&&!g_error_matches(error,G_IO_ERROR,G_IO_ERROR_CANCELLED))error_window(app,"Could not open the vault folder",error->message);
+  if(!g_task_propagate_boolean(G_TASK(result),&error)&&error&&dashboard_allowed(app)&&!g_error_matches(error,G_IO_ERROR,G_IO_ERROR_CANCELLED))error_window(app,"Could not open the vault folder",error->message);
   g_clear_error(&error);
 }
 static JsonArray *vault_protected_locations(JsonObject*record){
@@ -2030,12 +2201,14 @@ static const char *vault_browse_label(JsonObject*record){
   return "Browse files";
 }
 static void browse_vault(App*app,JsonObject*record){
+  if(!dashboard_allowed(app))return;
   char*path=vault_browse_path(record);
   if(strcmp(str(record,"status"),"open")||!g_path_is_absolute(path)||!g_file_test(path,G_FILE_TEST_IS_DIR)){error_window(app,"Vault folder is unavailable","Unlock the vault and refresh its status, then open its folder again.");g_free(path);return;}
-  octovault_open_folder_async(path,NULL,vault_folder_opened,app);g_free(path);
+  if(!app->folder_requests)app->folder_requests=g_cancellable_new();
+  octovault_open_folder_async(path,app->folder_requests,vault_folder_opened,app);g_free(path);
 }
 static void action_clicked(GtkButton*button,gpointer data){
-  Action*a=data;GtkWidget*ancestor=gtk_widget_get_ancestor(GTK_WIDGET(button),GTK_TYPE_POPOVER);if(ancestor)gtk_popover_popdown(GTK_POPOVER(ancestor));
+  Action*a=data;if(!dashboard_allowed(a->app))return;GtkWidget*ancestor=gtk_widget_get_ancestor(GTK_WIDGET(button),GTK_TYPE_POPOVER);if(ancestor)gtk_popover_popdown(GTK_POPOVER(ancestor));
   if(!strcmp(a->operation,"ui.backup-setup")){if(access_require(a->app,"backup.save"))open_backup_setup(a->app);return;}
   if(!strcmp(a->operation,"ui.browse-vault")){browse_vault(a->app,a->record);return;}
   if(!strcmp(a->operation,"vault.open")&&a->app->pending_unlocks&&!g_queue_is_empty(a->app->pending_unlocks)){
@@ -2338,8 +2511,12 @@ static void about_clicked(GtkButton*button,gpointer data){
 }
 #undef OV_ABOUT_API
 #undef OV_ABOUT
+#include "application-security.c"
+static void security_clicked(GtkButton *button,gpointer data){
+  (void)button;App *app=data;if(dashboard_allowed(app))security_settings_open(app);
+}
 static void render_page(App*app){
-  if(!app->body)return;
+  if(!app->body||!dashboard_allowed(app))return;
   GtkWidget*child;while((child=gtk_widget_get_first_child(GTK_WIDGET(app->body))))gtk_box_remove(app->body,child);
   gtk_label_set_text(app->title,app->page);
   GtkBox*toolbar=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8));gtk_box_append(app->body,GTK_WIDGET(toolbar));
@@ -2365,7 +2542,9 @@ static void render_page(App*app){
     append_text(app->body,"Each backup plan also provides its persistent Backup history in its actions menu.","dim-label");
   }else{
     append_text(app->body,"Access","title-2");
-    append_text(app->body,"Management authorization applies to this desktop session. Ending authorization does not lock a vault. Vault PINs, passphrases and sensitive recovery prompts are separate.",NULL);
+    GtkWidget *security=gtk_button_new_with_label("Application security…");gtk_widget_set_halign(security,GTK_ALIGN_START);
+    g_signal_connect(security,"clicked",G_CALLBACK(security_clicked),app);gtk_box_append(app->body,security);
+    append_text(app->body,"Change the authentication required to open OctoVault. Vault credentials and automatic unlock rules are managed separately.",NULL);
     GtkWidget *manage=gtk_button_new_with_label("Manage personal access…");gtk_widget_set_halign(manage,GTK_ALIGN_START);g_signal_connect(manage,"clicked",G_CALLBACK(access_manage_clicked),app);gtk_box_append(app->body,manage);
     append_text(app->body,"System swap","title-2");
     append_text(app->body,"Check whether active swap is secure, set it up for this computer, or restore the previous configuration.",NULL);
@@ -2382,7 +2561,7 @@ static void navigation_changed(GtkToggleButton*button,gpointer data){App*app=dat
 static void activate(GApplication*application,gpointer data){
   App*app=data;
   if(app->window){gtk_window_present(app->window);return;}
-  if(!app->smoke&&g_file_test("/usr/bin/octovault-session",G_FILE_TEST_IS_REGULAR)&&g_file_test("/usr/bin/octovault-session",G_FILE_TEST_IS_EXECUTABLE)){
+  if(!app->smoke&&!app->preview_instance&&g_file_test("/usr/bin/octovault-session",G_FILE_TEST_IS_REGULAR)&&g_file_test("/usr/bin/octovault-session",G_FILE_TEST_IS_EXECUTABLE)){
     char*arguments[]={"/usr/bin/octovault-session",NULL};
     /* The observer owns a unique session-bus name, so an existing autostart
      * process causes this launch to exit without creating a duplicate. */
@@ -2390,9 +2569,23 @@ static void activate(GApplication*application,gpointer data){
   }
   adw_style_manager_set_color_scheme(adw_style_manager_get_default(),app->preferred_theme==1?ADW_COLOR_SCHEME_FORCE_LIGHT:app->preferred_theme==2?ADW_COLOR_SCHEME_FORCE_DARK:ADW_COLOR_SCHEME_DEFAULT);
   app->window=GTK_WINDOW(adw_application_window_new(GTK_APPLICATION(application)));gtk_window_set_title(app->window,"OctoVault");gtk_window_set_default_size(app->window,1100,780);
-  GtkBox*root=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,0));adw_application_window_set_content(ADW_APPLICATION_WINDOW(app->window),GTK_WIDGET(root));
+  app->pages=GTK_STACK(gtk_stack_new());
+  gtk_stack_set_transition_type(app->pages,GTK_STACK_TRANSITION_TYPE_NONE);
+  adw_application_window_set_content(ADW_APPLICATION_WINDOW(app->window),GTK_WIDGET(app->pages));
+  GtkBox *locked=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,0));gtk_stack_add_named(app->pages,GTK_WIDGET(locked),"locked");
+  gtk_box_append(locked,adw_header_bar_new());
+  GtkBox *gate=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,16));margin(GTK_WIDGET(gate),24);
+  gtk_widget_set_vexpand(GTK_WIDGET(gate),TRUE);gtk_widget_set_valign(GTK_WIDGET(gate),GTK_ALIGN_CENTER);
+  gtk_widget_set_halign(GTK_WIDGET(gate),GTK_ALIGN_CENTER);gtk_box_append(locked,GTK_WIDGET(gate));
+  GtkWidget *lock_icon=gtk_image_new_from_icon_name("changes-prevent-symbolic");gtk_image_set_pixel_size(GTK_IMAGE(lock_icon),52);gtk_box_append(gate,lock_icon);
+  GtkWidget *lock_title=gtk_label_new("OctoVault is locked");gtk_widget_add_css_class(lock_title,"title-1");gtk_box_append(gate,lock_title);
+  app->lock_message=GTK_LABEL(gtk_label_new(""));gtk_label_set_wrap(app->lock_message,TRUE);gtk_box_append(gate,GTK_WIDGET(app->lock_message));
+  app->unlock_button=gtk_button_new_with_mnemonic("_Unlock OctoVault");gtk_widget_add_css_class(app->unlock_button,"suggested-action");
+  gtk_widget_set_halign(app->unlock_button,GTK_ALIGN_CENTER);gtk_box_append(gate,app->unlock_button);
+  g_signal_connect(app->unlock_button,"clicked",G_CALLBACK(access_header_clicked),app);
+  GtkBox*root=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,0));gtk_stack_add_named(app->pages,GTK_WIDGET(root),"dashboard");
   GtkWidget*header=adw_header_bar_new();GtkWidget*window_title=adw_window_title_new("OctoVault","OctoLeo Suite");adw_header_bar_set_title_widget(ADW_HEADER_BAR(header),window_title);gtk_box_append(root,header);
-  GtkBox *access_box=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8));app->access_label=GTK_LABEL(label("Read-only","dim-label"));
+  GtkBox *access_box=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8));app->access_label=GTK_LABEL(label("Locked","dim-label"));
   gtk_label_set_wrap(app->access_label,FALSE);gtk_label_set_single_line_mode(app->access_label,TRUE);gtk_label_set_ellipsize(app->access_label,PANGO_ELLIPSIZE_END);gtk_label_set_width_chars(app->access_label,9);gtk_label_set_max_width_chars(app->access_label,24);
   gtk_box_append(access_box,GTK_WIDGET(app->access_label));app->access_button=gtk_button_new_with_label("Authorize management");g_signal_connect(app->access_button,"clicked",G_CALLBACK(access_header_clicked),app);gtk_box_append(access_box,app->access_button);adw_header_bar_pack_start(ADW_HEADER_BAR(header),GTK_WIDGET(access_box));
   app->refresh=gtk_button_new_from_icon_name("view-refresh-symbolic");gtk_widget_set_tooltip_text(app->refresh,"Refresh vaults and backups");g_signal_connect(app->refresh,"clicked",G_CALLBACK(refresh_clicked),app);adw_header_bar_pack_end(ADW_HEADER_BAR(header),app->refresh);
@@ -2409,7 +2602,8 @@ static void activate(GApplication*application,gpointer data){
   GtkWidget*scroll=gtk_scrolled_window_new();gtk_widget_set_vexpand(scroll,TRUE);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);gtk_box_append(main,scroll);
   app->body=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,18));gtk_widget_set_margin_end(GTK_WIDGET(app->body),8);gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),GTK_WIDGET(app->body));
   app->jobs=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,0));gtk_box_append(root,GTK_WIDGET(app->jobs));
-  gtk_toggle_button_set_active(app->navigation[0],TRUE);gtk_window_present(app->window);access_update_header(app);refresh_all(app);
+  gtk_toggle_button_set_active(app->navigation[0],TRUE);
+  display_access(app);access_update_header(app);gtk_window_present(app->window);
 }
 static void smoke_shared_and_fido_forms(App *app){
   Operation backup={.app=app,.op="backup.run",.title="Run backup"};
@@ -2433,13 +2627,13 @@ static void smoke_shared_and_fido_forms(App *app){
   GtkWidget *cancel=gtk_widget_get_last_child(gtk_widget_get_first_child(unlock.row));
   g_signal_emit_by_name(cancel,"clicked");
   g_assert_cmpint(unlock.cancelled,==,1);g_assert_cmpint(backup.cancelled,==,0);
-  gtk_box_remove(app->jobs,unlock.row);app->active=NULL;
+  gtk_box_remove(app->jobs,unlock.row);g_clear_object(&unlock.row);app->active=NULL;
   open_form(app,"vault.close","Lock vault",selected);
   window=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);
   form=g_object_get_data(G_OBJECT(window),"form");g_assert_nonnull(form);submit_form(NULL,form);
   g_assert_cmpstr(str(app->priority_lock,"id"),==,"selected");g_assert_cmpint(backup.cancelled,==,1);
   g_clear_pointer(&app->priority_lock,json_object_unref);g_object_unref(window);
-  gtk_box_remove(app->jobs,backup.row);app->backup=NULL;
+  gtk_box_remove(app->jobs,backup.row);g_clear_object(&backup.row);app->backup=NULL;
   json_node_free(app->collections[0]);app->collections[0]=saved;g_queue_free_full(app->pending_unlocks,g_free);app->pending_unlocks=saved_queue;
 }
 static void smoke_submit_count(GtkButton *button,gpointer data){(void)button;App *app=data;app->keyboard_activations++;}
@@ -2648,30 +2842,59 @@ static void smoke_advanced_defaults(App*app){
   }
 }
 static void smoke_access_lifecycle(App *app){
-  JsonObject *saved=app->access_state?json_object_ref(app->access_state):NULL;
-  JsonObject *state=json_object_new();json_object_set_boolean_member(state,"available",TRUE);json_object_set_boolean_member(state,"authorized",FALSE);json_object_set_boolean_member(state,"can_request_system",TRUE);json_object_set_string_member(state,"scope","none");
-  access_apply(app,state);g_assert_cmpstr(gtk_label_get_text(app->access_label),==,"Read-only");
-  g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(app->access_button)),==,"Authorize management");
-  JsonArray *capabilities=json_array_new();json_array_add_string_element(capabilities,"vault.create");json_array_add_string_element(capabilities,"vault.open");json_array_add_string_element(capabilities,"access.grant");json_object_set_array_member(state,"capabilities",capabilities);
-  json_object_set_boolean_member(state,"authorized",TRUE);json_object_set_string_member(state,"scope","system");json_object_set_int_member(state,"expires_at",g_get_real_time()/G_USEC_PER_SEC+600);
-  access_apply(app,state);g_assert_cmpstr(gtk_label_get_text(app->access_label),==,"Management authorized");g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(app->access_button)),==,"End authorization");
-  open_form(app,"vault.create","Authorization lifecycle test",NULL);GListModel *windows=gtk_window_get_toplevels();GtkWindow *window=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);Form *form=g_object_get_data(G_OBJECT(window),"form");
-  gtk_editable_set_text(GTK_EDITABLE(find_field(form,"name")->widget),"Preserved after authorization expiry");
-  json_object_set_int_member(state,"expires_at",g_get_real_time()/G_USEC_PER_SEC-1);app->smoke=FALSE;access_apply(app,state);submit_form(NULL,form);
-  g_assert_false(form->submitted);g_assert_true(form->access_blocked);g_assert_true(gtk_widget_get_visible(form->authorize));
-  g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(find_field(form,"name")->widget)),==,"Preserved after authorization expiry");
-  g_assert_cmpstr(gtk_label_get_text(app->access_label),==,"Read-only");
-  json_object_set_int_member(state,"expires_at",g_get_real_time()/G_USEC_PER_SEC+600);access_apply(app,state);g_assert_false(form->access_blocked);g_assert_false(gtk_widget_get_visible(form->authorize));
-  json_object_set_string_member(state,"scope","personal");JsonArray *personal=json_array_new();json_array_add_string_element(personal,"vault.create");json_object_set_array_member(state,"capabilities",personal);access_apply(app,state);
-  g_assert_cmpstr(gtk_label_get_text(app->access_label),==,"Personal access");g_assert_true(access_can(app,"vault.create"));g_assert_false(access_can(app,"access.grant"));
-  app->smoke=TRUE;gtk_window_destroy(window);g_object_unref(window);
-  JsonNode *vaults=app->collections[0];json_object_set_boolean_member(state,"authorized",FALSE);json_object_set_string_member(state,"scope","none");
-  JsonNode *payload=json_node_new(JSON_NODE_OBJECT);json_node_set_object(payload,state);Operation ended={.app=app,.op="access.lock"};g_assert_true(access_handle_result(&ended,payload,NULL,NULL));
-  g_assert_true(app->collections[0]==vaults);g_assert_nonnull(strstr(gtk_label_get_text(app->access_hint),"Vaults retain their actual"));json_node_free(payload);
-  access_apply(app,saved);g_clear_pointer(&app->access_notice,g_free);access_update_header(app);if(saved)json_object_unref(saved);json_object_unref(state);
+  JsonObject *state=json_object_new();
+  json_object_set_boolean_member(state,"available",TRUE);
+  json_object_set_boolean_member(state,"authorized",FALSE);
+  app->smoke=FALSE;access_apply(app,state);
+  g_assert_cmpstr(gtk_stack_get_visible_child_name(app->pages),==,"locked");
+  g_assert_false(access_can(app,"vault.list"));
+  for(guint i=0;i<G_N_ELEMENTS(app->collections);i++)g_assert_false(app->collection_pending[i]);
+
+  JsonArray *capabilities=json_array_new();
+  json_array_add_string_element(capabilities,"vault.create");json_array_add_string_element(capabilities,"vault.list");
+  json_object_set_array_member(state,"capabilities",capabilities);
+  json_object_set_boolean_member(state,"authorized",TRUE);
+  json_object_set_string_member(state,"scope","system");
+  json_object_set_int_member(state,"expires_at",g_get_real_time()/G_USEC_PER_SEC+600);
+  access_apply(app,state);
+  g_assert_cmpstr(gtk_stack_get_visible_child_name(app->pages),==,"dashboard");
+  g_assert_true(access_can(app,"vault.list"));
+  app->collections[0]=parse_json("[{\"id\":\"private-test-vault\"}]",NULL);
+  add_activity(app,"private-test-activity");
+  open_form(app,"vault.create","Authorization lifecycle test",NULL);
+  GListModel *windows=gtk_window_get_toplevels();
+  GtkWindow *window=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);
+  g_assert_nonnull(g_object_get_data(G_OBJECT(window),"form"));
+  guint generation=app->content_generation;
+  json_object_set_int_member(state,"expires_at",g_get_real_time()/G_USEC_PER_SEC-1);
+  access_apply(app,state);
+  g_assert_cmpstr(gtk_stack_get_visible_child_name(app->pages),==,"locked");
+  g_assert_false(gtk_widget_get_visible(GTK_WIDGET(window)));
+  g_assert_false(access_can(app,"vault.list"));
+  g_assert_null(app->collections[0]);g_assert_cmpuint(app->activity->len,==,0);
+  g_assert_cmpuint(app->content_generation,>,generation);
+  g_assert_null(gtk_widget_get_first_child(GTK_WIDGET(app->body)));
+  g_object_unref(window);
+  app->smoke=TRUE;access_apply(app,NULL);json_object_unref(state);
+}
+static gboolean preview_option(const char *arg){
+  return !strcmp(arg,"--smoke-test")||!strcmp(arg,"--screenshot")||
+      g_str_has_prefix(arg,"--screenshot=")||g_str_has_prefix(arg,"--screenshot-");
 }
 static int command_line(GApplication*application,GApplicationCommandLine*command,gpointer data){
   App*app=data;GVariantDict*options=g_application_command_line_get_options_dict(command);
+  /* Test and screenshot clients have an isolated instance and no service access. */
+  if(!app->preview_instance){
+    int argc=0;char **argv=g_application_command_line_get_arguments(command,&argc);
+    gboolean preview=FALSE;for(int i=1;i<argc;i++)if(preview_option(argv[i]))preview=TRUE;
+    g_strfreev(argv);
+    const char *fixture_options[]={"smoke-test","screenshot","screenshot-create","screenshot-backup",
+      "screenshot-backup-files","screenshot-destination","screenshot-protect","screenshot-menu","screenshot-unlock",
+      "screenshot-lock","screenshot-vault","screenshot-advanced",NULL};
+    for(guint i=0;fixture_options[i];i++)if(g_variant_dict_contains(options,fixture_options[i]))preview=TRUE;
+    if(preview)return 2;
+  }
+  if(g_variant_dict_contains(options,"unlock"))return 2;
   if(g_variant_dict_contains(options,"smoke-test"))app->smoke=TRUE;
   const char*screenshot=NULL;if(g_variant_dict_lookup(options,"screenshot","&s",&screenshot)){app->screenshot=g_strdup(screenshot);app->smoke=TRUE;}
   if(g_variant_dict_lookup(options,"screenshot-create","&s",&screenshot)){g_free(app->screenshot);app->screenshot=g_strdup(screenshot);app->smoke=TRUE;app->screenshot_create=TRUE;}
@@ -2684,24 +2907,19 @@ static int command_line(GApplication*application,GApplicationCommandLine*command
   if(g_variant_dict_lookup(options,"screenshot-lock","&s",&screenshot)){app->screenshot=g_strdup(screenshot);app->smoke=TRUE;app->screenshot_lock=TRUE;}
   if(g_variant_dict_lookup(options,"screenshot-vault","&s",&screenshot)){g_free(app->screenshot);app->screenshot=g_strdup(screenshot);app->smoke=TRUE;app->screenshot_vault=TRUE;}
   app->screenshot_advanced=g_variant_dict_contains(options,"screenshot-advanced");
-  gboolean background_launch=g_variant_dict_contains(options,"background")||g_variant_dict_contains(options,"unlock");
+  gboolean background_launch=g_variant_dict_contains(options,"background");
   if(!app->access_started||!background_launch)app->access_background_launch=background_launch;
   g_application_activate(application);
-  const char *unlock=NULL;gboolean requested=g_variant_dict_lookup(options,"unlock","&s",&unlock);
-  if(requested&&g_strcmp0(app->current_unlock,unlock)&&!(app->active&&!strcmp(app->active->op,"vault.open")&&!g_strcmp0(app->active->record_id,unlock))&&!g_queue_find_custom(app->pending_unlocks,unlock,(GCompareFunc)g_strcmp0)){
-    if(g_queue_is_empty(app->pending_unlocks)&&!app->automatic_prompt){app->access_startup_attempted=FALSE;app->unlock_requested_scope=NULL;}
-    g_queue_push_tail(app->pending_unlocks,g_strdup(unlock));
-  }
   if(!app->smoke){
-    if(!app->access_started||requested||(!background_launch&&!app->access_startup_attempted))access_request_status(app,TRUE);
+    if(!app->access_started||(!background_launch&&!app->access_startup_attempted))access_request_status(app,TRUE);
     app->access_started=TRUE;if(!app->access_timer)app->access_timer=g_timeout_add_seconds(1,access_poll,app);
   }
-  if(requested)g_idle_add(drain_unlocks,app);
   if(app->smoke){
+    smoke_access_lifecycle(app);
     for(guint i=0;i<6;i++)gtk_toggle_button_set_active(app->navigation[i],TRUE);
     const char *ops[]={"vault.create","vault.import","vault.update","vault.open","vault.close","vault.resize","vault.passwd","vault.setkey","vault.key-export","vault.search","migration.add","destination.save","repository.create","repository.import","repository.check","repository.files","repository.find","repository.diff","repository.restore","repository.forget","repository.password","repository.copy","backup.save"};
     for(guint i=0;i<G_N_ELEMENTS(ops);i++){open_form(app,ops[i],ops[i],NULL);GListModel*windows=gtk_window_get_toplevels();guint count=g_list_model_get_n_items(windows);if(count>1){GtkWindow*w=g_list_model_get_item(windows,count-1);if(w!=app->window){if(!strcmp(ops[i],"vault.create"))smoke_vault_creation(g_object_get_data(G_OBJECT(w),"form"));gtk_window_destroy(w);}g_object_unref(w);}}
-    smoke_shared_and_fido_forms(app);smoke_compact_forms(app);smoke_advanced_defaults(app);smoke_vault_rename(app);smoke_protection_form(app);smoke_recovery_form(app);smoke_action_menu(app);backup_setup_smoke(app);smoke_access_lifecycle(app);smoke_unknown_vault_card(app);
+    smoke_shared_and_fido_forms(app);smoke_compact_forms(app);smoke_advanced_defaults(app);smoke_vault_rename(app);smoke_protection_form(app);smoke_recovery_form(app);smoke_action_menu(app);backup_setup_smoke(app);smoke_unknown_vault_card(app);
     gtk_toggle_button_set_active(app->navigation[0],TRUE);
     if(app->screenshot_vault)smoke_unlinked_vault_card(app);
     if(app->screenshot_unlock||app->screenshot_lock){
@@ -2733,7 +2951,19 @@ int main(int argc,char**argv){
   const struct rlimit core_limit={0,0};(void)setrlimit(RLIMIT_CORE,&core_limit);(void)prctl(PR_SET_DUMPABLE,0,0,0,0);
   App*app=g_new0(App,1);app->page=g_strdup("Dashboard");app->activity=g_ptr_array_new_with_free_func(g_free);app->pending_unlocks=g_queue_new();app->show_notifications=TRUE;
   load_preferences(app);
-  app->application=adw_application_new("io.vdm.OctoVault",G_APPLICATION_HANDLES_COMMAND_LINE);
+  for(int i=1;i<argc;i++){
+    const char *id=NULL;
+    if(!strcmp(argv[i],"--unlock")){if(++i>=argc)return 2;id=argv[i];}
+    else if(g_str_has_prefix(argv[i],"--unlock="))id=argv[i]+strlen("--unlock=");
+    if(id){
+      if(!*id)return 2;
+      execl("/usr/libexec/octovault/unlock-prompt","unlock-prompt","--unlock",id,(char *)NULL);
+      g_printerr("Could not start the vault unlock prompt: %s\n",g_strerror(errno));return 1;
+    }
+    if(preview_option(argv[i]))app->preview_instance=TRUE;
+  }
+  GApplicationFlags flags=G_APPLICATION_HANDLES_COMMAND_LINE|(app->preview_instance?G_APPLICATION_NON_UNIQUE:0);
+  app->application=adw_application_new(app->preview_instance?"io.vdm.OctoVault.Preview":"io.vdm.OctoVault",flags);
   g_application_add_main_option(G_APPLICATION(app->application),"smoke-test",0,G_OPTION_FLAG_NONE,G_OPTION_ARG_NONE,"Construct all pages and dialogs, then exit",NULL);
   g_application_add_main_option(G_APPLICATION(app->application),"background",0,G_OPTION_FLAG_NONE,G_OPTION_ARG_NONE,"Start without requesting administrator authorization",NULL);
   g_application_add_main_option(G_APPLICATION(app->application),"unlock",0,G_OPTION_FLAG_NONE,G_OPTION_ARG_STRING,"Offer to unlock a registered vault","ID");
@@ -2753,7 +2983,7 @@ int main(int argc,char**argv){
   GListModel *windows=gtk_window_get_toplevels();for(guint i=0;i<g_list_model_get_n_items(windows);i++){GtkWindow *window=g_list_model_get_item(windows,i);Form *form=g_object_get_data(G_OBJECT(window),"form");if(form){form->dismissed=TRUE;clear_form_secrets(form);if(form->fido_process)g_subprocess_force_exit(form->fido_process);}g_object_unref(window);}
   if(app->vault_monitor_refresh)g_source_remove(app->vault_monitor_refresh);
   g_clear_pointer(&app->vault_monitors,g_hash_table_unref);
-  g_object_unref(app->application);
+  forget_clipboard(app);g_object_unref(app->application);
   /* Process exit also terminates background polling threads; the service owns jobs. */
   return status;
 }

@@ -42,15 +42,11 @@ fi
 if [[ -n $prior ]]; then
     sudo apt-get install -y "octovault=$prior"
 else
-    # First publication migrates a GitHub installation. Keep its per-suite
-    # digests as independent fixtures; the current 1.3.4 PR requires 1.3.3.
-    prior=1.3.4
-    if [[ $version == 1.3.4 ]]; then prior=1.3.3; fi
-    case "$prior/$VERSION_ID" in
-        1.3.4/24.04) hash=1082f34d85f49bf51e8afbca93bdd50a1158c446939cf335e740aca0faeb6f87 ;;
-        1.3.4/26.04) hash=5939c72f132d9f38fdc0ecde061e63597369a2e0c6ddeb31a06dbb3f34a5d585 ;;
-        1.3.3/24.04) hash=5941fa64974997e84f4581d9d41f4ffee436f56a881bea7f75f3c7f2b049170d ;;
-        1.3.3/26.04) hash=bdeb7546d0e90829282f622e3961ac64017cb4ae4ddf6fd3e8b99a20769e31fe ;;
+    # Exercise the transition from the last release with anonymous inventory.
+    prior=1.4.0
+    case "$VERSION_ID" in
+        24.04) hash=4f70cebd35e108f7fffb69c21d9f5f048c5af6b0c4f03bb9df7f228565db6359 ;;
+        26.04) hash=8e4c7035679a354d30b584f008f922fc27cb05ce372649274860d78549b7dbd0 ;;
     esac
     asset="octovault_${prior}_ubuntu${VERSION_ID}_amd64.deb"
     curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
@@ -93,6 +89,7 @@ fi
 test "$(octovault --version)" = "OctoVault $version"
 systemctl is-active --quiet octovault.service
 test -f /usr/share/applications/io.vdm.OctoVault.desktop
+request backup.run "$plan" | jq -e '.status == "success"'
 mountpoint=$(request vault.open "$open" | jq -er .mountpoint)
 cmp "$work/before-upgrade" "$mountpoint/record"
 request vault.close "$close" >/dev/null

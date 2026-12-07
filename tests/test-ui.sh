@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Most contracts can also run without a display. Xvfb exercises the native
-# login flow, including the management grant and the two vault password forms.
+# dashboard lock, status transitions, and protection against late callbacks.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)

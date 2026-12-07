@@ -50,8 +50,8 @@ esac
 printf '{"ok":true,"data":[]}\n'
 BACKEND
 chmod 0755 "$work/backend"
-read -r -a cflags <<<"$(pkg-config --cflags gio-2.0 gio-unix-2.0 json-glib-1.0)"
-read -r -a libs <<<"$(pkg-config --libs gio-2.0 gio-unix-2.0 json-glib-1.0)"
+read -r -a cflags <<<"$(pkg-config --cflags gio-2.0 gio-unix-2.0 json-glib-1.0 libfido2 openssl)"
+read -r -a libs <<<"$(pkg-config --libs gio-2.0 gio-unix-2.0 json-glib-1.0 libfido2 openssl)"
 daemon_source=${OCTOVAULT_TEST_DAEMON_SOURCE:-$PWD/src/service/daemon.c}
 cc -std=c11 -Wall -Wextra -Werror -DOCTOVAULT_TEST -Isrc/service \
     "-DOV_BACKEND_PATH=\"$work/backend\"" "-DOV_TEST_WORK=\"$work\"" \

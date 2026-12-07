@@ -38,7 +38,7 @@ typedef struct {
     GString *output, *errors;
     JsonNode *result;
     gboolean stdin_done, stdout_done, stderr_done, process_done, success, cancelled, overflow, priority;
-    gboolean requires_session, one_shot, auth_invalidated, inventory, can_share_backup;
+    gboolean requires_session, one_shot, auth_invalidated, inventory, can_share_backup, task_execution;
     guint kill_timer;
     GPid pid;
 } Job;
@@ -56,7 +56,7 @@ typedef struct {
     JsonNode *immediate_result;
     gboolean session_active, session_remote, session_user_class, auth_completed, requires_session, one_shot, can_request_system;
     gboolean session_manager_class, resolving_display, watching_sessions, session_changed;
-    gboolean counted;
+    gboolean counted, task_execution;
 } Pending;
 
 static GHashTable *jobs;
@@ -70,11 +70,13 @@ static void access_unwatch_request(Pending *p);
 static gboolean access_job_valid(Job *j);
 static gboolean access_result_visible(Job *j, Pending *p);
 static void access_protect_result(Job *j);
+static void task_event_result(Job *j);
 static const gchar introspection[] =
     "<node><interface name='io.vdm.OctoVault1'>"
     "<method name='Submit'><arg type='s' direction='in'/><arg type='s' direction='out'/></method>"
     "<method name='GetJob'><arg type='s' direction='in'/><arg type='s' direction='out'/></method>"
     "<method name='Cancel'><arg type='s' direction='in'/><arg type='b' direction='out'/></method>"
+    "<signal name='AccessRevoked'/>"
     "</interface></node>";
 
 static void wipe(gchar *data)
@@ -159,6 +161,7 @@ static void complete(Job *j)
             j->result = failure("BACKEND_FAILURE", "The operation exited unsuccessfully.");
         }
     }
+    task_event_result(j);
     access_protect_result(j);
     gboolean ok = json_object_get_boolean_member(json_node_get_object(j->result), "ok");
     g_free(j->state); j->state = g_strdup(j->cancelled ? "cancelled" : ok ? "succeeded" : "failed");
@@ -281,7 +284,8 @@ static void start_job(Job *j)
     g_subprocess_launcher_set_cwd(launcher, "/");
     g_subprocess_launcher_set_child_setup(launcher, child_setup, NULL, NULL);
     j->process = g_subprocess_launcher_spawn(launcher, NULL,
-        j->priority ? OV_PRIORITY_BACKEND_PATH : OV_BACKEND_PATH, uid, j->scope, NULL);
+        j->priority ? OV_PRIORITY_BACKEND_PATH : OV_BACKEND_PATH, uid,
+        g_str_equal(j->scope, "view") ? "personal" : j->scope, NULL);
     g_object_unref(launcher);
     if (!j->process) {
         j->stdin_done = j->process_done = j->stdout_done = j->stderr_done = TRUE;
@@ -431,6 +435,7 @@ static void submit_authorized(Pending *p)
     j->session_path = g_strdup(p->session_path); j->requires_session = p->requires_session;
     j->display_user_path = g_strdup(p->display_user_path); j->display_revision = p->display_revision;
     j->one_shot = p->one_shot;
+    j->task_execution = p->task_execution;
     j->policy_revision = p->policy_revision; j->sender_revision = p->sender_revision; j->session_revision = p->session_revision;
     j->request = g_steal_pointer(&p->request); j->state = g_strdup("queued"); j->inventory = inventory;
     classify_vault_job(j);
@@ -469,15 +474,6 @@ static void submit_authorized(Pending *p)
     pending_free(p);
 }
 
-static gboolean config_read(const gchar *op)
-{
-    const gchar *allowed[] = { "vault.list", "vault.get", "destination.list", "destination.get",
-        "repository.list", "repository.get", "backup.list", "backup.get", "backup.history", "migration.list", "system.info", "system.secure-swap-status",
-        "diagnostic.list", "diagnostic.get", "vault.auth-check", NULL };
-    for (guint i = 0; allowed[i]; i++) if (g_str_equal(op, allowed[i])) return TRUE;
-    return FALSE;
-}
-
 #include "access.c"
 
 static void authorize(Pending *p)
@@ -492,6 +488,16 @@ static void authorize(Pending *p)
 
 static gchar *serialize_job(Job *j, gboolean reveal_result)
 {
+    if (!reveal_result) {
+        JsonObject *reply = json_object_new();
+        json_object_set_string_member(reply, "state", "failed");
+        json_object_set_member(reply, "result", failure("AUTH_REVOKED", "Authorization ended before this result could be viewed."));
+        JsonNode *node = json_node_new(JSON_NODE_OBJECT);
+        json_node_take_object(node, reply);
+        gchar *json = ov_json_encode(node, FALSE);
+        json_node_unref(node);
+        return json;
+    }
     JsonBuilder *b = json_builder_new();
     json_builder_begin_object(b);
 #define STRING_FIELD(key, val) json_builder_set_member_name(b, key); json_builder_add_string_value(b, val)
@@ -499,13 +505,14 @@ static gchar *serialize_job(Job *j, gboolean reveal_result)
     json_builder_set_member_name(b, "created_at"); json_builder_add_int_value(b, j->created_at);
     if (j->finished) { json_builder_set_member_name(b, "finished_at"); json_builder_add_int_value(b, j->finished); }
     json_builder_set_member_name(b, "progress"); json_builder_begin_object(b);
-    STRING_FIELD("stage", j->stage); STRING_FIELD("message", j->message);
+    gboolean restricted = j->task_execution || g_str_equal(j->op, "event.session");
+    STRING_FIELD("stage", restricted ? j->state : j->stage);
+    STRING_FIELD("message", restricted ? "Processing configured operation" : j->message);
     json_builder_set_member_name(b, "percent"); json_builder_add_int_value(b, j->percent);
     json_builder_end_object(b);
-    if (j->result || (terminal(j) && !reveal_result)) {
+    if (j->result) {
         json_builder_set_member_name(b, "result");
-        json_builder_add_value(b, reveal_result ? json_node_copy(j->result) :
-            failure("AUTH_REVOKED", "Authorization ended. Unlock OctoVault to view this result; request sensitive recovery information again."));
+        json_builder_add_value(b, json_node_copy(j->result));
     }
     json_builder_end_object(b);
 #undef STRING_FIELD
@@ -524,10 +531,14 @@ static void uid_done(GObject *bus, GAsyncResult *result, gpointer data)
     if (j && terminal(j) && g_get_monotonic_time() >= j->expires) {
         g_hash_table_remove(jobs, p->id); j = NULL;
     }
-    if (!j || j->uid != p->uid) { dbus_error(p, "NotFound", "This job is not available or has expired."); return; }
-    if (g_str_equal(p->method, "GetJob")) {
+    gboolean poll = g_str_equal(p->method, "GetJob");
+    gboolean visible = j && j->uid == p->uid && access_result_visible(j, p);
+    if (!visible && (!j || j->uid != p->uid || !poll || g_strcmp0(j->sender, p->sender))) {
+        dbus_error(p, "NotFound", "This job is not available or has expired."); return;
+    }
+    if (poll) {
         access_protect_result(j);
-        gchar *json = serialize_job(j, access_result_visible(j, p));
+        gchar *json = serialize_job(j, visible);
         g_dbus_method_invocation_return_value(p->invocation, g_variant_new("(s)", json));
         wipe(json); g_free(json);
     } else {

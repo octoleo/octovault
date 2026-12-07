@@ -1,5 +1,10 @@
 # Recovery and portability
 
+
+## Application PIN or security key
+
+If the application PIN is forgotten or the enrolled security key is unavailable, choose **Recover application access…** at the extra-credential prompt. Approve the change with an administrator account and enter the application recovery code saved during enrollment. After recovery, unlock OctoVault with administrator authentication and configure a new PIN or key in **Settings → Application security…**. Save the newly issued code separately from the computer. Application recovery changes how the dashboard opens. Each vault and backup repository retains its own decryption credentials.
+
 ## Before a failure
 
 Save each repository's recovery information outside this computer. Preserve the repository address, endpoint and bucket or server path, region when applicable, remote credentials, SSH private key and its passphrase when applicable, trusted server fingerprint, and repository encryption password. A backup password and its remote access key have different purposes; both may be needed.

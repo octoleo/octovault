@@ -957,6 +957,11 @@ ov_vault_open_record() {
     OV_VAULT_ENGINE_MOUNT=$engine
     install -d -m 0700 /run/octovault/mounts "/run/octovault/mounts/$OV_UID" "$engine"
     policy=$(ov_vault_field "$record" swap_policy)
+    if [[ ${OV_STANDALONE_OPEN:-0} == 1 && ${policy:-ask} == ask ]]; then
+        # A prompt can satisfy the recommended secure-swap check for this
+        # unlock. Only management may save a new policy or choose a bypass.
+        policy=secure
+    fi
     ov_vault_swap_options "${policy:-ask}" swap_args
     ov_vault_hook_context "$record"
     ov_progress unlock "Unlocking the vault" 20

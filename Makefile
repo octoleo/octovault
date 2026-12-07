@@ -12,23 +12,26 @@ CORE_PKGS := gio-2.0 gio-unix-2.0 json-glib-1.0
 GUI_PKGS := $(CORE_PKGS) gtk4 libadwaita-1
 CORE_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(CORE_PKGS))
 CORE_LIBS := $(shell $(PKG_CONFIG) --libs $(CORE_PKGS))
+AUTH_PKGS := libfido2 openssl
+AUTH_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(AUTH_PKGS))
+AUTH_LIBS := $(shell $(PKG_CONFIG) --libs $(AUTH_PKGS))
 GUI_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GUI_PKGS))
 GUI_LIBS := $(shell $(PKG_CONFIG) --libs $(GUI_PKGS))
 
 .PHONY: all gui check test lint install clean package
-all: build/octovault build/octovaultd build/octovault-session build/pinentry-octovault build/steghide build/fido2 build/text-carrier build/tomb-mount gui
-gui: build/octovault-gtk
+all: build/octovault build/octovaultd build/octovault-session build/pinentry-octovault build/steghide build/fido2 build/app-key build/text-carrier build/tomb-mount gui
+gui: build/octovault-gtk build/unlock-prompt
 
 build:
 	mkdir -p $@
 
-build/octovaultd: src/service/daemon.c src/service/access.c src/service/access-store.c src/service/access-recovery.c src/service/client.c src/service/client.h | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(CORE_CFLAGS) src/service/daemon.c src/service/client.c -o $@ $(LDFLAGS) $(CORE_LIBS)
+build/octovaultd: src/service/daemon.c src/service/access.c src/service/access-store.c src/service/access-recovery.c src/service/app-factors.c src/service/app-key.h src/service/standalone.c src/service/client.c src/service/client.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(CORE_CFLAGS) $(AUTH_CFLAGS) src/service/daemon.c src/service/client.c -o $@ $(LDFLAGS) $(CORE_LIBS) $(AUTH_LIBS)
 
 build/octovault: VERSION src/service/cli.c src/service/client.c src/service/client.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(CORE_CFLAGS) src/service/cli.c src/service/client.c -o $@ $(LDFLAGS) $(CORE_LIBS)
 
-build/octovault-gtk: VERSION src/ui/main.c src/ui/file-picker.c src/ui/folder-launcher.c src/ui/backup-setup.c src/ui/unlock-flow.c src/service/client.c src/service/client.h | build
+build/octovault-gtk: VERSION src/ui/main.c src/ui/file-picker.c src/ui/folder-launcher.c src/ui/backup-setup.c src/ui/unlock-flow.c src/ui/application-security.c src/service/client.c src/service/client.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(GUI_CFLAGS) src/ui/main.c src/service/client.c -o $@ $(LDFLAGS) $(GUI_LIBS)
 
 build/octovault-session: src/session/main.c src/service/client.c src/service/client.h | build
@@ -39,6 +42,12 @@ build/pinentry-octovault: src/service/pinentry.c | build
 
 build/fido2: src/service/fido2.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(CORE_CFLAGS) $(shell $(PKG_CONFIG) --cflags libfido2 openssl) $< -o $@ $(LDFLAGS) $(CORE_LIBS) $(shell $(PKG_CONFIG) --libs libfido2 openssl)
+
+build/app-key: src/service/app-key.c src/service/app-key.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(CORE_CFLAGS) $(AUTH_CFLAGS) $< -o $@ $(LDFLAGS) $(CORE_LIBS) $(AUTH_LIBS)
+
+build/unlock-prompt: src/ui/standalone-unlock.c src/service/client.c src/service/client.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(GUI_CFLAGS) src/ui/standalone-unlock.c src/service/client.c -o $@ $(LDFLAGS) $(GUI_LIBS)
 
 build/steghide: src/service/steghide.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS) -lutil
@@ -69,7 +78,7 @@ install: all
 	install -m 0755 build/octovaultd $(DESTDIR)$(PREFIX)/libexec/octovault/daemon
 	install -m 0755 build/steghide $(DESTDIR)$(PREFIX)/libexec/octovault/steghide
 	install -m 0755 build/fido2 $(DESTDIR)$(PREFIX)/libexec/octovault/fido2
-	install -m 0755 build/text-carrier build/tomb-mount $(DESTDIR)$(PREFIX)/libexec/octovault/
+	install -m 0755 build/app-key build/unlock-prompt build/text-carrier build/tomb-mount $(DESTDIR)$(PREFIX)/libexec/octovault/
 	install -m 0755 lib/octovault/backend $(DESTDIR)$(PREFIX)/libexec/octovault/backend
 	install -m 0755 lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend $(DESTDIR)$(PREFIX)/libexec/octovault/
 	install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh $(DESTDIR)$(PREFIX)/lib/octovault/

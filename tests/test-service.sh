@@ -62,13 +62,15 @@ exec "$work/backend" "$@"
 PRIORITY
 chmod 755 "$work/priority-backend"
 # Test-only binary: private bus and compile-time authorization bypass. Never installed.
-read -r -a cflags <<<"$(pkg-config --cflags gio-2.0 gio-unix-2.0 json-glib-1.0)"
-read -r -a libs <<<"$(pkg-config --libs gio-2.0 gio-unix-2.0 json-glib-1.0)"
+read -r -a cflags <<<"$(pkg-config --cflags gio-2.0 gio-unix-2.0 json-glib-1.0 libfido2 openssl)"
+read -r -a libs <<<"$(pkg-config --libs gio-2.0 gio-unix-2.0 json-glib-1.0 libfido2 openssl)"
 cc -std=c11 -Wall -Wextra -Werror -DOCTOVAULT_TEST "-DOV_BACKEND_PATH=\"$work/backend\"" \
     "-DOV_PRIORITY_BACKEND_PATH=\"$work/priority-backend\"" \
     -Isrc/service "${cflags[@]}" src/service/daemon.c src/service/client.c -o "$work/daemon" "${libs[@]}"
 cc -std=c11 -Wall -Wextra -Werror -DOCTOVAULT_TEST -Isrc/service "${cflags[@]}" \
     src/service/cli.c src/service/client.c -o "$work/cli" "${libs[@]}"
+cc -std=c11 -Wall -Wextra -Werror -DOCTOVAULT_TEST -Isrc/service "${cflags[@]}" \
+    tests/service/job_client.c src/service/client.c -o "$work/job-client" "${libs[@]}"
 cat > "$work/exercise" <<'EXERCISE'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -103,13 +105,32 @@ stage='handling invalid backend output without disclosing raw diagnostics'
 if "$work/cli" --json vault search --id x --query x >"$work/invalid"; then exit 1; fi
 jq -e '.error.code == "BACKEND_FAILURE"' "$work/invalid" >/dev/null
 if grep -q 'private diagnostic' "$work/invalid"; then printf 'Raw backend diagnostics appeared in client output.\n' >&2; exit 1; fi
-stage='cancelling an asynchronous job'
-reply=$(gdbus call --session --dest io.vdm.OctoVault1 --object-path /io/vdm/OctoVault1 --method io.vdm.OctoVault1.Submit '{"op":"backup.run","params":{}}')
-id=$(sed -n "s/^('\([^']*\)',)$/\1/p" <<<"$reply")
+stage='binding jobs to the requesting connection'
+mkfifo "$work/input" "$work/output"
+"$work/job-client" <"$work/input" >"$work/output" & owner=$!
+exec {writer}>"$work/input"
+exec {reader}<"$work/output"
+trap 'kill "$owner" "$daemon" 2>/dev/null || true; wait "$owner" "$daemon" 2>/dev/null || true' EXIT
+job() {
+    local result payload
+    printf '%s\t%s\n' "$1" "$2" >&"$writer"
+    IFS=$'\t' read -r -t 10 result payload <&"$reader" || return 1
+    if [[ $result == ok ]]; then printf '%s\n' "$payload"; return; fi
+    printf '%s\n' "$payload" >&2
+    return 1
+}
+submit() { job submit "$1"; }
+id=$(submit '{"op":"backup.run","params":{}}')
 [[ -n $id ]]
-"$work/cli" --json job cancel "$id" | jq -e '.cancelled' >/dev/null
+# These processes have the same UID and a different D-Bus connection.
+for operation in get cancel; do
+    if "$work/cli" --json job "$operation" "$id" >"$work/other-client"; then exit 1; fi
+    jq -e '.ok == false and (has("progress")|not) and (has("result")|not)' "$work/other-client" >/dev/null
+done
+stage='cancelling an asynchronous job'
+job cancel "$id" | jq -e '.cancelled' >/dev/null
 for _ in {1..40}; do
-    result=$("$work/cli" --json job get "$id")
+    result=$(job get "$id")
     [[ $(jq -r .state <<<"$result") == cancelled ]] && break
     sleep .1
 done
@@ -117,20 +138,13 @@ jq -e '.state == "cancelled" and .result.error.code == "CANCELLED"' <<<"$result"
 [[ ! -e $work/priority-called ]]
 # A security close takes priority and stops a running upload before it waits for the owner lock.
 stage='prioritizing vault locking over a running backup'
-reply=$(gdbus call --session --dest io.vdm.OctoVault1 --object-path /io/vdm/OctoVault1 --method io.vdm.OctoVault1.Submit '{"op":"backup.run","params":{}}')
-id=$(sed -n "s/^('\([^']*\)',)$/\1/p" <<<"$reply")
+id=$(submit '{"op":"backup.run","params":{}}')
 timeout 10 "$work/cli" --json vault close --id x | jq -e '.ok and .data.request.op == "vault.close"' >/dev/null
 [[ $(cat "$work/priority-called") == "$(id -u)" ]]
-"$work/cli" --json job get "$id" | jq -e '.state == "cancelled"' >/dev/null
+job get "$id" | jq -e '.state == "cancelled"' >/dev/null
 # A long backup and a full operation queue must not hide saved inventory.
 # Hold all four inventory workers to exercise their independent capacity bound.
 stage='reading inventory while the ordinary operation queue is full'
-submit() {
-    local reply
-    reply=$(gdbus call --session --dest io.vdm.OctoVault1 --object-path /io/vdm/OctoVault1 \
-        --method io.vdm.OctoVault1.Submit "$1") || return
-    sed -n "s/^('\([^']*\)',)$/\1/p" <<<"$reply"
-}
 backup=$(submit '{"op":"backup.run","params":{"hold":true}}')
 [[ -n $backup ]]
 for _ in {1..40}; do [[ ! -e $work/backup-started ]] || break; sleep .05; done
@@ -155,12 +169,12 @@ done
 [[ -f $work/inventory-started && $(wc -l <"$work/inventory-started") == 4 ]]
 if submit '{"op":"vault.list","params":{}}' >"$work/read-full" 2>"$work/read-error"; then exit 1; fi
 grep -q 'io.vdm.OctoVault1.Busy' "$work/read-error"
-"$work/cli" --json job get "$backup" | jq -e '.state == "running"' >/dev/null
-for id in "${ordinary[@]}"; do "$work/cli" --json job get "$id" | jq -e '.state == "queued"' >/dev/null; done
+job get "$backup" | jq -e '.state == "running"' >/dev/null
+for id in "${ordinary[@]}"; do job get "$id" | jq -e '.state == "queued"' >/dev/null; done
 : > "$work/release-inventory"
 for id in "${inventory[@]}"; do
     for _ in {1..40}; do
-        result=$("$work/cli" --json job get "$id")
+        result=$(job get "$id")
         [[ $(jq -r .state <<<"$result") == succeeded ]] && break
         sleep .05
     done
@@ -169,13 +183,13 @@ done
 for collection in vault destination repository backup; do
     timeout 5 "$work/cli" --json "$collection" list | jq -e .ok >/dev/null
 done
-"$work/cli" --json job get "$backup" | jq -e '.state == "running"' >/dev/null
+job get "$backup" | jq -e '.state == "running"' >/dev/null
 [[ ! -e $work/write-during-backup && ! -e $work/ordinary-read-during-backup && ! -e $work/writes-started ]]
 stage='preserving mutation serialization after concurrent inventory reads'
 : > "$work/release-backup"
 for id in "$backup" "${ordinary[@]}"; do
     for _ in {1..80}; do
-        result=$("$work/cli" --json job get "$id")
+        result=$(job get "$id")
         [[ $(jq -r .state <<<"$result") == succeeded ]] && break
         sleep .05
     done
@@ -198,12 +212,12 @@ grep -q 'io.vdm.OctoVault1.Busy' "$work/close-gate-error"
 : > "$work/release-reader-shutdown"
 for _ in {1..40}; do [[ ! -e $work/close-started ]] || break; sleep .05; done
 [[ -e $work/close-started && ! -e $work/close-before-reader-exit ]]
-"$work/cli" --json job get "$reader" | jq -e '.state == "cancelled"' >/dev/null
+job get "$reader" | jq -e '.state == "cancelled"' >/dev/null
 if submit '{"op":"vault.list","params":{}}' >"$work/close-gate" 2>"$work/close-gate-error"; then exit 1; fi
 grep -q 'io.vdm.OctoVault1.Busy' "$work/close-gate-error"
 : > "$work/release-close"
 for _ in {1..40}; do
-    result=$("$work/cli" --json job get "$close")
+    result=$(job get "$close")
     [[ $(jq -r .state <<<"$result") == succeeded ]] && break
     sleep .05
 done

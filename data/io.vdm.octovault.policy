@@ -9,6 +9,11 @@
     <message>Administrator authentication is required to unlock OctoVault for this application session.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
+  <action id="io.vdm.octovault.configure">
+    <description>Change OctoVault application authentication</description>
+    <message>Administrator authentication is required to change how this account opens OctoVault.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+  </action>
   <action id="io.vdm.octovault.delegate">
     <description>Manage personal OctoVault access</description>
     <message>Administrator authentication is required to grant or revoke personal OctoVault access.</message>
