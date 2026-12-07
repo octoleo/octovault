@@ -25,8 +25,11 @@ typedef struct {
     JsonObject *context;
     GtkBox *root;
     GtkWidget *alternate, *original, *entry, *folder_row, *overwrite, *preview, *start;
-    GtkWidget *patterns;
-    gboolean running;
+    GtkWidget *patterns, *preview_button, *previous, *next;
+    gboolean running, preview_ready, preview_pending;
+    JsonArray *output_paths;
+    GArray *pages;
+    gint64 offset, next_offset;
     GtkLabel *message;
     GPtrArray *modes;
     Field folder;
@@ -88,6 +91,7 @@ static void restore_review_free(gpointer data)
     RestoreReview *r = data;
     json_object_unref(r->context);
     g_ptr_array_unref(r->modes);
+    g_array_unref(r->pages);json_array_unref(r->output_paths);
     g_free(r);
 }
 
@@ -115,9 +119,27 @@ static void recovery_load(RecoveryBrowser *v, gint64 offset)
     if (recovery_job(v->app,v->window,v->search ? "repository.find" : "repository.files",params,
                      v->search ? "Search snapshots" : "Read snapshot folder")) {
         v->loading = TRUE;
-        gtk_widget_set_sensitive(GTK_WIDGET(v->root), FALSE);
+        gtk_widget_set_sensitive(GTK_WIDGET(v->list), FALSE);
+        gtk_widget_set_sensitive(v->next,FALSE);gtk_widget_set_sensitive(v->prev,FALSE);
+        if(v->up)gtk_widget_set_sensitive(v->up,FALSE);
+        if(v->selected_button)gtk_widget_set_sensitive(v->selected_button,FALSE);
         gtk_label_set_text(v->info, "Loading…");
     }
+}
+
+static gboolean recovery_close_requested(GtkWindow *window, gpointer data)
+{
+    RecoveryBrowser *v=data;
+    Operation *job=v->app->active;
+    if(job && job->recovery_window==window)g_atomic_int_set(&job->cancelled,1);
+    return FALSE;
+}
+
+static void recovery_close(GtkButton *button, gpointer data)
+{
+    (void)button;
+    RecoveryBrowser *v=data;
+    gtk_window_close(v->window);
 }
 
 static void recovery_back(GtkButton *button, gpointer data)
@@ -201,7 +223,7 @@ static void recovery_selection(GtkButton *button, gpointer data)
 {
     (void)button;
     RecoveryBrowser *v = data;
-    if (!g_hash_table_size(v->selection)) return;
+    if (v->loading || !g_hash_table_size(v->selection)) return;
     g_autoptr(JsonObject) context = recovery_scope(v->context,"selection");
     GList *keys = g_list_sort(g_hash_table_get_keys(v->selection),(GCompareFunc)g_strcmp0);
     JsonArray *paths = json_array_new();
@@ -228,6 +250,7 @@ static void recovery_patterns(GtkButton *button, gpointer data)
 {
     (void)button;
     RecoveryBrowser *v = data;
+    if(v->loading)return;
     g_autoptr(JsonObject) context = recovery_scope(v->context,"patterns");
     restore_review_open(v->app,context);
 }
@@ -304,6 +327,7 @@ static RecoveryBrowser *recovery_browser_open(App *app, JsonObject *context, gbo
     v->pages=g_array_new(FALSE,FALSE,sizeof(gint64));v->next_offset=-1;
     v->window=dialog_window(app,search?"Find a file in backups":"Browse snapshot",740,580);
     g_object_set_data_full(G_OBJECT(v->window),"recovery-browser",v,recovery_browser_free);
+    g_signal_connect(v->window,"close-request",G_CALLBACK(recovery_close_requested),v);
     v->root=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,10));margin(GTK_WIDGET(v->root),16);
     if (*str(context,"snapshot")) {
         g_autofree char *date=format_backup_run_time(str(context,"time"));
@@ -329,7 +353,7 @@ static RecoveryBrowser *recovery_browser_open(App *app, JsonObject *context, gbo
     v->next=recovery_button(pages,"Next",G_CALLBACK(recovery_next),v);gtk_widget_set_sensitive(v->next,FALSE);
     GtkBox *actions=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8));
     gtk_widget_set_halign(GTK_WIDGET(actions),GTK_ALIGN_END);gtk_box_append(v->root,GTK_WIDGET(actions));
-    recovery_button(actions,"_Close",G_CALLBACK(close_window),v->window);
+    recovery_button(actions,"_Close",G_CALLBACK(recovery_close),v);
     if (!search) {
         recovery_button(actions,"Advanced patterns…",G_CALLBACK(recovery_patterns),v);
         v->selected_button=recovery_button(actions,"Restore selected items…",G_CALLBACK(recovery_selection),v);
@@ -414,19 +438,28 @@ static JsonObject *restore_parameters(RestoreReview *r, const char **problem)
         json_object_set_array_member(p,"include",patterns);
         if (!json_array_get_length(patterns)) {*problem="Enter at least one Restic include pattern.";return NULL;}
     } else if (strcmp(scope,"entire")) {*problem="Choose what to restore.";return NULL;}
+    if(strcmp(scope,"selection") && (!r->preview_ready||r->preview_pending)){
+        *problem=r->preview_pending?"Reading paths from the selected snapshot…":
+            !strcmp(scope,"patterns")?"Preview your include patterns before starting.":"Read the snapshot’s archived paths before starting.";
+        return NULL;
+    }
+    if(strcmp(scope,"selection") && !json_array_get_length(r->output_paths)){
+        *problem=!strcmp(scope,"patterns")?"No matching archive paths.":"This snapshot contains no archived paths.";
+        return NULL;
+    }
     return g_steal_pointer(&p);
 }
 
 static void restore_preview(RestoreReview *r)
 {
-    if (!r->overwrite) return;
+    if (r->running || !r->overwrite) return;
     gboolean original=gtk_check_button_get_active(GTK_CHECK_BUTTON(r->original));
     gtk_widget_set_visible(r->folder_row,!original);
     g_autofree char *target=restore_target(r);
     const char *scope=str(r->context,"restore_scope");
     g_autoptr(GString) description=g_string_new(NULL);
     if (original || recovery_path(target)) {
-        JsonArray *items=recovery_array(r->context,!strcmp(scope,"selection")?"literal_paths":"paths");
+        JsonArray *items=!strcmp(scope,"selection")?recovery_array(r->context,"literal_paths"):r->output_paths;
         if (items && json_array_get_length(items)) {
             for (guint i=0;i<json_array_get_length(items);i++) {
                 const char *path=json_array_get_string_element(items,i);
@@ -435,15 +468,98 @@ static void restore_preview(RestoreReview *r)
                 if (description->len)g_string_append_c(description,'\n');
                 g_string_append(description,out);
             }
-        } else g_string_append(description,target);
-        if(strcmp(scope,"selection") && boolean(r->context,"paths_truncated"))
-            g_string_append(description,"\nAdditional backed-up paths are included.");
+        }
+        if(strcmp(scope,"selection") && (r->offset||r->next_offset>r->offset))
+            g_string_append_printf(description,"\nShowing archive entries %"G_GINT64_FORMAT"–%"G_GINT64_FORMAT". Use the page controls to see more.",r->offset+1,r->offset+json_array_get_length(items));
     }
     gtk_label_set_text(GTK_LABEL(r->preview),description->str);
     const char *problem;
     g_autoptr(JsonObject) params=restore_parameters(r,&problem);
     gtk_widget_set_sensitive(r->start,params!=NULL);
     gtk_label_set_text(r->message,problem?problem:"");
+}
+
+static void restore_page_controls(RestoreReview *r)
+{
+    if(!r->preview_button)return;
+    gtk_widget_set_sensitive(r->preview_button,!r->preview_pending);
+    gtk_widget_set_sensitive(r->previous,!r->preview_pending && r->pages->len>0);
+    gtk_widget_set_sensitive(r->next,!r->preview_pending && r->next_offset>r->offset);
+    if(r->patterns)gtk_widget_set_sensitive(r->patterns,!r->preview_pending);
+}
+
+static void restore_load_page(RestoreReview *r,gint64 offset)
+{
+    if(r->preview_pending)return;
+    g_autoptr(JsonObject) params=json_object_new();
+    json_object_set_string_member(params,"id",str(r->context,"id"));
+    json_object_set_string_member(params,"snapshot",str(r->context,"snapshot"));
+    json_object_set_int_member(params,"page_size",RESTORE_PAGE_SIZE);
+    json_object_set_int_member(params,"offset",offset);
+    if(r->patterns){
+        JsonArray *patterns=restore_patterns(GTK_TEXT_VIEW(r->patterns));
+        json_object_set_array_member(params,"patterns",patterns);
+        if(!json_array_get_length(patterns)){gtk_label_set_text(r->message,"Enter an include pattern first.");return;}
+    }else json_object_set_string_member(params,"path","/");
+    if(recovery_job(r->app,r->window,r->patterns?"repository.find":"repository.files",params,"Preview archived paths") || r->app->preview_instance){
+        r->preview_pending=TRUE;restore_page_controls(r);restore_preview(r);
+    }
+}
+
+static void restore_first_page(GtkButton *button,gpointer data)
+{
+    (void)button;RestoreReview *r=data;
+    g_array_set_size(r->pages,0);restore_load_page(r,0);
+}
+
+static void restore_next_page(GtkButton *button,gpointer data)
+{
+    (void)button;RestoreReview *r=data;
+    if(r->next_offset<=r->offset || r->preview_pending)return;
+    g_array_append_val(r->pages,r->offset);restore_load_page(r,r->next_offset);
+}
+
+static void restore_previous_page(GtkButton *button,gpointer data)
+{
+    (void)button;RestoreReview *r=data;
+    if(!r->pages->len || r->preview_pending)return;
+    gint64 offset=g_array_index(r->pages,gint64,r->pages->len-1);
+    g_array_set_size(r->pages,r->pages->len-1);restore_load_page(r,offset);
+}
+
+static void restore_archive_page(RestoreReview *r,JsonObject *page,const GError *error)
+{
+    r->preview_pending=FALSE;r->preview_ready=FALSE;
+    json_array_unref(r->output_paths);r->output_paths=json_array_new();
+    r->next_offset=-1;r->offset=0;
+    JsonArray *items=recovery_array(page,"items");
+    gboolean valid=items && (r->patterns || !strcmp(str(page,"snapshot"),str(r->context,"snapshot")));
+    if(!error && valid){
+        r->offset=json_object_get_int_member_with_default(page,"offset",0);
+        JsonNode *next=json_object_get_member(page,"next_offset");
+        if(next&&JSON_NODE_HOLDS_VALUE(next)&&json_node_get_value_type(next)==G_TYPE_INT64)r->next_offset=json_node_get_int(next);
+        for(guint i=0;i<json_array_get_length(items);i++){
+            JsonNode *entry=json_array_get_element(items,i);
+            JsonObject *item=JSON_NODE_HOLDS_OBJECT(entry)?json_node_get_object(entry):NULL;
+            if(!recovery_path(str(item,"path")) || (r->patterns&&strcmp(str(item,"snapshot"),str(r->context,"snapshot")))){
+                valid=FALSE;break;
+            }
+            json_array_add_string_element(r->output_paths,str(item,"path"));
+        }
+        if(!valid){json_array_unref(r->output_paths);r->output_paths=json_array_new();}
+        r->preview_ready=valid;
+    }
+    restore_page_controls(r);restore_preview(r);
+    if(error||!valid)gtk_label_set_text(r->message,error?error->message:"Cannot confirm the archived paths for this snapshot. Retry the preview.");
+}
+
+static void restore_patterns_changed(GtkTextBuffer *buffer,gpointer data)
+{
+    (void)buffer;RestoreReview *r=data;
+    if(r->running)return;
+    r->preview_ready=FALSE;r->offset=0;r->next_offset=-1;g_array_set_size(r->pages,0);
+    json_array_unref(r->output_paths);r->output_paths=json_array_new();
+    restore_page_controls(r);restore_preview(r);
 }
 
 static void restore_changed(GtkWidget *widget,gpointer data){(void)widget;restore_preview(data);}
@@ -483,7 +599,11 @@ static gboolean restore_close_requested(GtkWindow *window,gpointer data)
 {
     (void)window;
     RestoreReview *r=data;
-    if(!r->running)return FALSE;
+    if(!r->running){
+        Operation *job=r->app->active;
+        if(job&&job->recovery_window==window)g_atomic_int_set(&job->cancelled,1);
+        return FALSE;
+    }
     restore_cancel(GTK_BUTTON(r->start),r);
     return TRUE;
 }
@@ -544,8 +664,15 @@ static void restore_render_options(RestoreReview *r,JsonObject *options)
     static const Spec folder_spec={.kind="folder"};
     r->folder.spec=&folder_spec;r->folder.widget=r->entry;
     recovery_button(GTK_BOX(r->folder_row),"Choose folder…",G_CALLBACK(choose_file),&r->folder);
+    if(strcmp(scope,"selection")){
+        GtkBox *nav=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8));gtk_box_append(r->root,GTK_WIDGET(nav));
+        r->preview_button=recovery_button(nav,r->patterns?"Preview matching paths":"Read snapshot roots",G_CALLBACK(restore_first_page),r);
+        r->previous=recovery_button(nav,"Previous",G_CALLBACK(restore_previous_page),r);
+        r->next=recovery_button(nav,"Next",G_CALLBACK(restore_next_page),r);
+        restore_page_controls(r);
+    }
     append_text(r->root,!strcmp(scope,"selection")?"Output paths":!strcmp(scope,"entire")?
-        "Output paths (entire snapshot, including descendants)":"Output roots (matching paths beneath each root)","heading");
+        "Output roots (including all descendants)":"Matching output paths (matched folders include descendants)","heading");
     r->preview=label("","monospace");gtk_label_set_selectable(GTK_LABEL(r->preview),TRUE);
     GtkWidget *scroll=recovery_scroll(r->root,r->preview);gtk_widget_set_size_request(scroll,-1,80);
     r->overwrite=gtk_drop_down_new(G_LIST_MODEL(g_steal_pointer(&names)),NULL);
@@ -560,14 +687,16 @@ static void restore_render_options(RestoreReview *r,JsonObject *options)
     g_signal_connect(r->original,"toggled",G_CALLBACK(restore_changed),r);
     g_signal_connect(r->entry,"changed",G_CALLBACK(restore_changed),r);
     g_signal_connect(r->overwrite,"notify::selected",G_CALLBACK(restore_mode_changed),r);
-    if(r->patterns)g_signal_connect(gtk_text_view_get_buffer(GTK_TEXT_VIEW(r->patterns)),"changed",G_CALLBACK(restore_changed),r);
+    if(r->patterns)g_signal_connect(gtk_text_view_get_buffer(GTK_TEXT_VIEW(r->patterns)),"changed",G_CALLBACK(restore_patterns_changed),r);
     restore_preview(r);
+    if(!strcmp(scope,"entire"))restore_load_page(r,0);
 }
 
 static void restore_review_open(App *app,JsonObject *context)
 {
     if(!dashboard_allowed(app)||!recovery_snapshot(str(context,"snapshot")))return;
     RestoreReview *r=g_new0(RestoreReview,1);r->app=app;r->context=copy_object(context);
+    r->output_paths=json_array_new();r->pages=g_array_new(FALSE,FALSE,sizeof(gint64));r->next_offset=-1;
     r->modes=g_ptr_array_new_with_free_func(g_free);r->window=dialog_window(app,"Review restore",620,530);
     r->root=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,8));margin(GTK_WIDGET(r->root),16);
     g_object_set_data_full(G_OBJECT(r->window),"restore-review",r,restore_review_free);
@@ -602,12 +731,37 @@ static void restore_open_folder(GtkButton *button,gpointer data)
     octovault_open_folder_async(path,app->folder_requests,vault_folder_opened,app);
 }
 
-static void restore_outcome(Operation *o,JsonObject *report,const GError *error)
+static const char *restore_result_title(const char *status,const char *code,gboolean cancelled,gboolean verified,gboolean failed)
+{
+    if(failed){
+        if(!strcmp(status,"partial"))return "Restore partially completed";
+        if(cancelled||!g_ascii_strcasecmp(code,"cancelled"))return "Restore cancelled";
+        if(!strcmp(status,"destination_changed")||!strcmp(code,"destination_changed"))return "Restore destination changed";
+        if(!strcmp(status,"no_matches")||!strcmp(code,"no_matches"))return "No files matched";
+        if(!strcmp(code,"permission_denied"))return "Restore permission denied";
+        if(!strcmp(code,"repository_locked"))return "Backup repository locked";
+        return "Restore failed";
+    }
+    if(!strcmp(status,"skipped"))return "Existing files kept";
+    if(verified&&!strcmp(status,"restored"))return "Restore completed";
+    return "Restore result unavailable";
+}
+
+/* Only offer a folder when the worker can still identify the destination.
+ * The user's original path can refer to a different directory after a race. */
+static const char *restore_accessible_parent(JsonObject *report,const char *parent)
+{
+    const char *location=str(report,"location");
+    if(!*location)return NULL;
+    if(parent && g_file_test(parent,G_FILE_TEST_IS_DIR) && access(parent,R_OK|X_OK)==0)return parent;
+    return g_file_test(location,G_FILE_TEST_IS_DIR) && access(location,R_OK|X_OK)==0 ? location : NULL;
+}
+
+static void restore_outcome(Operation *o,JsonObject *report,const char *code,const GError *error)
 {
     const char *status=str(report,"status");
-    const char *title=error?(g_atomic_int_get(&o->cancelled)||g_error_matches(error,G_IO_ERROR,G_IO_ERROR_CANCELLED)?"Restore cancelled":
-        !strcmp(status,"partial")?"Restore partially completed":!strcmp(status,"destination_changed")?"Restore destination changed":!strcmp(status,"no_matches")?"No files matched":"Restore failed"):
-        !strcmp(status,"skipped")?"Existing files kept":!strcmp(status,"restored")&&boolean(report,"verified")?"Restore completed":"Restore result unavailable";
+    gboolean cancelled=g_atomic_int_get(&o->cancelled)||g_error_matches(error,G_IO_ERROR,G_IO_ERROR_CANCELLED);
+    const char *title=restore_result_title(status,code,cancelled,boolean(report,"verified"),error!=NULL);
     GtkWindow *w=dialog_window(o->app,title,520,1);
     GtkBox *box=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,12));margin(GTK_WIDGET(box),20);
     append_text(box,title,"title-2");
@@ -622,9 +776,8 @@ static void restore_outcome(Operation *o,JsonObject *report,const GError *error)
         append_text(box,line,NULL);
     }
     if (*str(report,"location")) {append_text(box,"Final location","heading");append_text(box,str(report,"location"),NULL);}
-    const char *parent=o->restore_parent;
-    if(!parent||!g_file_test(parent,G_FILE_TEST_IS_DIR)||access(parent,R_OK|X_OK)!=0)parent=str(report,"location");
-    if(*parent&&g_file_test(parent,G_FILE_TEST_IS_DIR)&&access(parent,R_OK|X_OK)==0){
+    const char *parent=restore_accessible_parent(report,o->restore_parent);
+    if(parent){
         GtkWidget *open=recovery_button(box,"Open containing folder",G_CALLBACK(restore_open_folder),o->app);
         g_object_set_data_full(G_OBJECT(open),"folder",g_strdup(parent),g_free);
     }
@@ -640,17 +793,24 @@ static gboolean recovery_result(Operation *o,JsonNode *payload,JsonObject *failu
         JsonNode *partial=failure?json_object_get_member(failure,"restore"):NULL;
         if(partial&&JSON_NODE_HOLDS_OBJECT(partial))result=json_node_get_object(partial);
         if(o->recovery_window)gtk_window_destroy(o->recovery_window);
-        restore_outcome(o,result,error);return TRUE;
+        restore_outcome(o,result,str(failure,"code"),error);return TRUE;
     }
     if(!o->recovery_window||!gtk_widget_get_visible(GTK_WIDGET(o->recovery_window)))return TRUE;
     RecoveryBrowser *v=g_object_get_data(G_OBJECT(o->recovery_window),"recovery-browser");
     if(v){
-        v->loading=FALSE;gtk_widget_set_sensitive(GTK_WIDGET(v->root),TRUE);
-        if(error)gtk_label_set_text(v->info,error->message);
-        else if(result)recovery_list(v,result);
+        v->loading=FALSE;gtk_widget_set_sensitive(GTK_WIDGET(v->list),TRUE);
+        if(error||!result){
+            GtkWidget *row;
+            while((row=gtk_widget_get_first_child(GTK_WIDGET(v->list))))gtk_list_box_remove(v->list,row);
+            gtk_label_set_text(v->info,error?error->message:"The service returned no listing.");
+            if(v->up)gtk_widget_set_sensitive(v->up,strcmp(v->path,"/")!=0);
+            gtk_widget_set_sensitive(v->prev,v->pages->len>0);
+            recovery_update_selection(v);
+        }else recovery_list(v,result);
     }else{
         RestoreReview *r=g_object_get_data(G_OBJECT(o->recovery_window),"restore-review");
-        if(r&&error)append_text(r->root,error->message,NULL);
+        if(r && (!strcmp(o->op,"repository.find")||!strcmp(o->op,"repository.files")))restore_archive_page(r,result,error);
+        else if(r&&error)append_text(r->root,error->message,NULL);
         else if(r&&result)restore_render_options(r,result);
     }
     return TRUE;

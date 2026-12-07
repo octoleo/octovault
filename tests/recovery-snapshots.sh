@@ -4,7 +4,7 @@
 test_fresh_recovery() (
     local base="$TEST_ROOT/portable-recovery" source_root repo selected deleted sibling
     local old latest destination rid args result options found original target path
-    local full params partial pack index bytes blob
+    local full params partial pack index bytes blob offset byte
     mkdir -p "$base/storage" "$base/source/A" "$base/source/B"
     source_root="$base/source"
     repo="$base/storage/incoming"
@@ -127,14 +127,19 @@ test_fresh_recovery() (
     # index and tree are intact, so the failure occurs while restoring bytes.
     blob=$(sha256sum "$base/first-selected" | cut -d' ' -f1)
     while IFS= read -r index; do
-        pack=$(restic cat index "$index" | jq -r --arg blob "$blob" 'first(.packs[]|select(any(.blobs[];.type=="data" and .id==$blob))|.id) // empty')
+        IFS=$'\t' read -r pack offset <<<"$(restic cat index "$index" | jq -r --arg blob "$blob" '
+            first(.packs[] as $p | $p.blobs[] | select(.type=="data" and .id==$blob) | [$p.id,.offset] | @tsv) // empty')"
         [[ -z $pack ]] || break
     done < <(restic list index)
     [[ ${pack:-} =~ ^[0-9a-f]{64}$ ]]
     bytes="$repo/data/${pack:0:2}/$pack"
     [[ -s $bytes ]]
     chmod u+w -- "$bytes"
-    truncate -s 0 "$bytes"
+    # Preserve the stored length so older Restic versions immediately report
+    # authentication failure instead of retrying a short read from storage.
+    byte=$(od -An -tu1 -j "$offset" -N 1 -- "$bytes")
+    printf -v byte '\\%03o' "$((byte ^ 255))"
+    printf '%b' "$byte" | dd of="$bytes" bs=1 seek="$offset" count=1 conv=notrunc status=none
     if result=$(request repository.restore "$(jq --arg t "$base/damaged" '.target=$t | .restore_scope="entire" | del(.literal_paths)' <<<"$params")"); then
         printf 'Restore reported success on deliberately damaged repository data.\n' >&2; return 1
     fi

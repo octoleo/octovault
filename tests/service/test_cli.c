@@ -65,6 +65,46 @@ static void invalid_secret_argument(void)
     }
 }
 
+static void private_request_on_stdin(void)
+{
+    const gchar *inputs[]={
+        "{\"op\":\"task.open\",\"params\":{\"ticket\":\"ticket\",\"fido2_pin\":\"private-input\"}}",
+        "{\"private-input\":private-input}", ""
+    };
+    for(guint i=0;i<G_N_ELEMENTS(inputs);i++){
+        int fds[2], old=dup(STDIN_FILENO);
+        g_assert_cmpint(old,>=,0);g_assert_cmpint(pipe(fds),==,0);
+        g_assert_cmpint(write(fds[1],inputs[i],strlen(inputs[i])),==,(ssize_t)strlen(inputs[i]));
+        close(fds[1]);g_assert_cmpint(dup2(fds[0],STDIN_FILENO),==,STDIN_FILENO);close(fds[0]);
+        if(i==2)interrupted=1;
+        g_autoptr(GError) error=NULL;
+        g_autofree gchar *encoded=read_request("-",&error);
+        interrupted=0;g_assert_cmpint(dup2(old,STDIN_FILENO),==,STDIN_FILENO);close(old);
+        if(i==0){g_assert_no_error(error);g_assert_cmpstr(encoded,==,inputs[i]);wipe(encoded);}
+        else {
+            g_assert_null(encoded);
+            if(i==1)g_assert_error(error,G_IO_ERROR,G_IO_ERROR_INVALID_ARGUMENT);
+            else g_assert_error(error,G_IO_ERROR,G_IO_ERROR_CANCELLED);
+            g_assert_null(strstr(error->message,"private-input"));
+        }
+    }
+}
+
+static void literal_restore_selection(void)
+{
+    gchar *args[]={"repository","restore","--restore-scope","selection","--literal-path","/a/[report]?.txt",
+        "--literal-path","/b/note\n.txt","--location","original","--overwrite","never"};
+    g_autoptr(GError) error=NULL;
+    g_autofree gchar *encoded=make_request(G_N_ELEMENTS(args),args,&error);g_assert_no_error(error);
+    g_autoptr(JsonParser) parser=json_parser_new();
+    g_assert_true(json_parser_load_from_data(parser,encoded,-1,&error));
+    JsonObject *params=json_object_get_object_member(json_node_get_object(json_parser_get_root(parser)),"params");
+    JsonArray *paths=json_object_get_array_member(params,"literal_paths");
+    g_assert_cmpuint(json_array_get_length(paths),==,2);
+    g_assert_cmpstr(json_array_get_string_element(paths,0),==,args[5]);
+    g_assert_cmpstr(json_array_get_string_element(paths,1),==,args[7]);
+}
+
 static void numeric_rejection(void)
 {
     gchar *args[] = { "vault", "create", "--size-gb", "NaN" };
@@ -286,6 +326,8 @@ static void saved_task_routing(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/cli/private-request-stdin",private_request_on_stdin);
+    g_test_add_func("/cli/literal-restore-selection",literal_restore_selection);
     g_test_add_func("/cli/saved-task-routing", saved_task_routing);
     g_test_add_func("/cli/typed-options", typed_options);
     g_test_add_func("/cli/secure-swap-confirmation", secure_swap_confirmation);

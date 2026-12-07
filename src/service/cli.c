@@ -46,7 +46,7 @@ static void usage(void)
          "Use access status to inspect permissions; access grant|revoke --user LOGIN changes personal access.\n"
          "Approved personal access is used automatically. Use --system for administrator-managed resources.\n"
          "Authorization belongs to this command's connection and ends when it exits.\n"
-         "Repeat --source, --exclude, --include or --close-on for array values.\n"
+         "Repeat --source, --exclude, --include, --literal-path or --close-on for array values.\n"
          "Boolean options accept true/false, a bare --flag, or --no-flag.\n"
          "Secrets (for example --password or --secret-key) take NO value: they prompt\n"
          "securely on the terminal. Structured requests may supply secrets on stdin.\n"
@@ -176,8 +176,8 @@ static gchar *make_request(int argc, char **argv, GError **error)
     if (!in_list(argv[0], groups)) { g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Unknown operation group."); return NULL; }
     JsonObject *params = json_object_new();
     const gchar *boolean_keys[] = { "confirmed", "force", "force_close", "read_data", "dry_run", "one_file_system", "on_battery", "metered", "use_existing_key", "require_token", NULL };
-    const gchar *number_keys[] = { "size_gb", "port", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "boot_delay_sec", "idle_sec", "idle_seconds", "upload_limit", "download_limit", "duration_seconds", NULL };
-    const gchar *array_keys[] = { "sources", "excludes", "include", "close_on", NULL };
+    const gchar *number_keys[] = { "size_gb", "port", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "boot_delay_sec", "idle_sec", "idle_seconds", "upload_limit", "download_limit", "duration_seconds", "page_size", "offset", NULL };
+    const gchar *array_keys[] = { "sources", "excludes", "include", "literal_paths", "close_on", NULL };
     for (int i = 2; i < argc; i++) {
         if (!g_str_has_prefix(argv[i], "--") || strchr(argv[i], '=')) {
             g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Options use --name VALUE; credentials take no value."); break;
@@ -185,6 +185,7 @@ static gchar *make_request(int argc, char **argv, GError **error)
         gchar *key = g_strdup(argv[i] + 2); for (gchar *c = key; *c; c++) if (*c == '-') *c = '_';
         gboolean negative = g_str_has_prefix(key, "no_") && in_list(key + 3, boolean_keys);
         if (negative) memmove(key, key + 3, strlen(key + 3) + 1);
+        if (g_str_equal(key, "literal_path")) { g_free(key); key = g_strdup("literal_paths"); }
         if (g_str_equal(key, "source")) { g_free(key); key = g_strdup("sources"); }
         if (g_str_equal(key, "exclude")) { g_free(key); key = g_strdup("excludes"); }
         if (is_secret(key)) {

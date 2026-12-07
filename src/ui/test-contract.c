@@ -63,6 +63,21 @@ static void test_restore_and_retention_contract(void)
 {
     g_assert_cmpstr(recovery_mode_label("never"), ==, "Keep existing files");
     g_assert_null(recovery_mode_label("unknown"));
+    g_autoptr(JsonNode) changed=parse_json("{\"status\":\"destination_changed\",\"location\":null}",NULL);
+    JsonObject *report=json_node_get_object(changed);
+    g_assert_null(restore_accessible_parent(report,g_get_tmp_dir()));
+    json_object_set_string_member(report,"location","");
+    g_assert_null(restore_accessible_parent(report,g_get_tmp_dir()));
+    json_object_set_string_member(report,"location",g_get_tmp_dir());
+    g_assert_cmpstr(restore_accessible_parent(report,g_get_tmp_dir()),==,g_get_tmp_dir());
+    g_assert_cmpstr(restore_result_title("", "", FALSE, FALSE, FALSE),==,"Restore result unavailable");
+    g_assert_cmpstr(restore_result_title("restored", "", FALSE, TRUE, FALSE),==,"Restore completed");
+    g_assert_cmpstr(restore_result_title("skipped", "", FALSE, FALSE, FALSE),==,"Existing files kept");
+    g_assert_cmpstr(restore_result_title("partial", "", TRUE, FALSE, TRUE),==,"Restore partially completed");
+    g_assert_cmpstr(restore_result_title("", "no_matches", FALSE, FALSE, TRUE),==,"No files matched");
+    g_assert_cmpstr(restore_result_title("", "repository_locked", FALSE, FALSE, TRUE),==,"Backup repository locked");
+    g_assert_cmpstr(restore_result_title("", "cancelled", FALSE, FALSE, TRUE),==,"Restore cancelled");
+    g_assert_cmpstr(restore_result_title("", "permission_denied", FALSE, FALSE, TRUE),==,"Restore permission denied");
     g_assert_true(recovery_path("/old home/quote[1]*?.txt\n"));
     g_assert_false(recovery_path("/home/../etc"));
     g_assert_false(recovery_snapshot("latest"));
@@ -443,6 +458,17 @@ static void test_access_resource_scope(void)
 {
     App app={0};app.access_state=json_object_new();json_object_set_boolean_member(app.access_state,"authorized",TRUE);
     json_object_set_string_member(app.access_state,"scope","personal");
+    g_autoptr(JsonObject) repository=json_object_new();
+    json_object_set_string_member(repository,"id","from-plan");
+    const char *recovery[]={"repository.snapshots","repository.files","repository.find","repository.restore-options","repository.restore"};
+    for(guint i=0;i<G_N_ELEMENTS(recovery);i++)
+        g_assert_false(access_record_requires_system(&app,recovery[i],repository));
+    app.collections[2]=parse_json("[{\"id\":\"from-plan\"}]",NULL);
+    for(guint i=0;i<G_N_ELEMENTS(recovery);i++)
+        g_assert_true(access_record_requires_system(&app,recovery[i],repository));
+    json_object_set_string_member(json_array_get_object_element(json_node_get_array(app.collections[2]),0),"execution_scope","personal");
+    g_assert_false(access_record_requires_system(&app,"repository.snapshots",repository));
+    g_clear_pointer(&app.collections[2],json_node_free);
     JsonObject *legacy=json_object_new();json_object_set_string_member(legacy,"id","legacy-vault");
     g_assert_true(access_record_requires_system(&app,"vault.open",legacy));
     g_assert_false(access_record_requires_system(&app,"vault.get",legacy));
@@ -935,18 +961,55 @@ static void test_native_snapshot_item_restore(void)
     gtk_window_destroy(r->window);
     gtk_window_destroy(v->window);
 
+    /* "restic backup ." records its original working directory as source
+     * metadata, but starts the archived file tree at that directory’s children. */
+    JsonArray *source_roots=json_array_new();
+    json_array_add_string_element(source_roots,"/home/lee/actual-backup-cwd");
+    json_object_set_array_member(context,"paths",source_roots);
     g_assert_true(recovery_action(&app,"ui.restore-entire",context));
     r=restore_test_review();
     g_autoptr(JsonNode) legacy=parse_json("{\"native_overwrite\":false,\"overwrite\":[\"never\",\"always\"]}",NULL);
     restore_render_options(r,json_node_get_object(legacy));
+    gtk_editable_set_text(GTK_EDITABLE(r->entry),target);
+    g_assert_false(gtk_widget_get_sensitive(r->start));
+    g_autoptr(JsonNode) archive=parse_json("{\"items\":[{\"path\":\"/docs\",\"type\":\"dir\"}],\"offset\":0,\"next_offset\":null}",NULL);
+    json_object_set_string_member(json_node_get_object(archive),"snapshot",id);
+    restore_archive_page(r,json_node_get_object(archive),NULL);
+    g_autofree char *docs=g_build_filename(target,"docs",NULL);
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(r->preview)),==,docs);
+    g_assert_null(strstr(gtk_label_get_text(GTK_LABEL(r->preview)),"actual-backup-cwd"));
     gtk_check_button_set_active(GTK_CHECK_BUTTON(r->original),TRUE);
     g_assert_false(gtk_widget_get_sensitive(r->start));
-    g_assert_null(restore_parameters(r,&problem));g_assert_nonnull(strstr(problem,"overwrite"));
+    g_assert_null(restore_parameters(r,&problem));g_assert_nonnull(problem);
+    g_assert_cmpstr(g_ptr_array_index(r->modes,gtk_drop_down_get_selected(GTK_DROP_DOWN(r->overwrite))),==,"never");
     gtk_drop_down_set_selected(GTK_DROP_DOWN(r->overwrite),1);
     g_autoptr(JsonObject) entire=restore_parameters(r,&problem);
     g_assert_cmpstr(str(entire,"restore_scope"),==,"entire");
     g_assert_cmpstr(str(entire,"overwrite"),==,"always");
     g_assert_false(json_object_has_member(entire,"literal_paths"));
+    gtk_window_destroy(r->window);
+
+    g_autoptr(JsonObject) patterns_context=recovery_scope(context,"patterns");
+    restore_review_open(&app,patterns_context);r=restore_test_review();
+    restore_render_options(r,json_node_get_object(native));
+    gtk_editable_set_text(GTK_EDITABLE(r->entry),target);
+    GtkTextBuffer *buffer=gtk_text_view_get_buffer(GTK_TEXT_VIEW(r->patterns));
+    gtk_text_buffer_set_text(buffer,"*.txt\n/data/*",-1);
+    g_assert_false(gtk_widget_get_sensitive(r->start));
+    g_signal_emit_by_name(r->preview_button,"clicked");
+    g_autoptr(JsonNode) matches=parse_json("{\"items\":[{\"path\":\"/docs/archive.txt\",\"type\":\"file\"}],\"offset\":0,\"next_offset\":1}",NULL);
+    JsonArray *matched=recovery_array(json_node_get_object(matches),"items");
+    json_object_set_string_member(json_array_get_object_element(matched,0),"snapshot",id);
+    restore_archive_page(r,json_node_get_object(matches),NULL);
+    g_assert_true(gtk_widget_get_sensitive(r->start));g_assert_true(gtk_widget_get_sensitive(r->next));
+    g_autofree char *expected=g_build_filename(target,"docs","archive.txt",NULL);
+    g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(r->preview)),expected));
+    g_autoptr(JsonObject) filters=restore_parameters(r,&problem);
+    g_assert_cmpstr(str(filters,"restore_scope"),==,"patterns");
+    g_assert_cmpuint(json_array_get_length(recovery_array(filters,"include")),==,2);
+    gtk_text_buffer_set_text(buffer,"*.jpg",-1);
+    g_assert_false(gtk_widget_get_sensitive(r->start));
+    g_assert_null(strstr(gtk_label_get_text(GTK_LABEL(r->preview)),"archive.txt"));
     gtk_window_destroy(r->window);
 
     json_object_remove_member(context,"snapshot");

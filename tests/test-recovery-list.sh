@@ -47,10 +47,10 @@ jq -e --arg id "$first" '.data|.items[0].id==$id and .next_offset==null' >/dev/n
 result=$(page files '{"page_size":10}')
 jq -e --arg id "$latest" --arg dir "$folder" '.data|.snapshot==$id and .path=="/" and (.paths|length)>0 and
     (.items|map(.name)|sort)==([$dir,"top"]|sort)' >/dev/null <<<"$result"
-args=$(jq -nc --arg dir "/$folder" --arg snap "$first" '{path:$dir,snapshot:$snap,page_size:1}')
-result=$(page files "$args")
+query_json=$(jq -nc --arg dir "/$folder" --arg snap "$first" '{path:$dir,snapshot:$snap,page_size:1}')
+result=$(page files "$query_json")
 jq -e --arg dir "/$folder" '.data|.path==$dir and .next_offset==1 and .items[0].name=="each"' >/dev/null <<<"$result"
-result=$(page files "$(jq '.offset=1' <<<"$args")")
+result=$(page files "$(jq '.offset=1' <<<"$query_json")")
 jq -e --arg path "/$folder/old[1]" '.data|.next_offset==null and .items[0].path==$path' >/dev/null <<<"$result"
 
 result=$(page find '{"pattern":"each","page_size":1}')
@@ -68,6 +68,29 @@ invalid invalid_parameter snapshots '{"page_size":101}'
 invalid invalid_parameter snapshots '{"offset":0.5}'
 invalid invalid_path files '{"page_size":10,"path":"/a/../b"}'
 invalid invalid_path files '{"page_size":10,"path":"/a\u0000b"}'
+
+# Two simultaneous snapshots may come from different hosts. Restic does not
+# supply a stable tie break in find output; page-by-page retrieval must.
+printf 'another revision' >"$folder/each"
+restic backup --time '2024-03-03 01:00:00' . >/dev/null
+restic snapshots --json | jq -c 'sort_by([.time,.id]) | group_by(.time) | reverse | flatten | map(.id)' >"$work/order"
+for index in 0 1 2; do
+    result=$(page find "$(jq -nc --argjson offset "$index" '{pattern:"each",page_size:1,offset:$offset}')")
+    jq -e --slurpfile order "$work/order" --argjson i "$index" '
+        .data.items[0].snapshot==$order[0][$i] and .data.next_offset==(if $i==2 then null else $i+1 end)' >/dev/null <<<"$result"
+done
+# Compare a page starting inside one snapshot and ending inside another with
+# the native per-snapshot search results in the required chronological order.
+while IFS= read -r snapshot_id; do
+    restic --json find --snapshot "$snapshot_id" -- '*' |
+        jq -c '.[]|.snapshot as $id|.matches[]|{snapshot:$id,path,type}'
+done < <(jq -r '.[]' "$work/order") >"$work/hits"
+result=$(page find '{"pattern":"*","page_size":4,"offset":2}')
+jq -e --slurpfile hits "$work/hits" '.data|(.items|map({snapshot,path,type}))==$hits[2:6] and .next_offset==6' >/dev/null <<<"$result"
+result=$(page find "$(jq -nc --arg id "$first" '{patterns:["old*","each"],snapshot:$id,page_size:10}')")
+jq -e --arg snap "$first" --arg dir "/$folder" '.data.items |
+    all(.[];.snapshot==$snap) and (map(.path)|sort)==([$dir+"/each",$dir+"/old[1]"]|sort)' >/dev/null <<<"$result"
+invalid invalid_parameter find '{"patterns":["one"],"pattern":"two","page_size":10}'
 
 # Simulate a private engine pipe with unusually large UTF-8 paths. The row
 # count alone is insufficient to stay under the service's job transport limit.

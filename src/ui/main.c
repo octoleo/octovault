@@ -229,14 +229,23 @@ static gboolean access_record_requires_system(App *app,const char *operation,Jso
     g_str_has_prefix(operation,"destination.")?1:g_str_has_prefix(operation,"repository.")?2:g_str_has_prefix(operation,"backup.")?3:-1;
   if(collection<0)return FALSE;
   const char *scope=str(record,"execution_scope");
-  if(!*scope&&app->collections[collection]&&JSON_NODE_HOLDS_ARRAY(app->collections[collection])){
+  if(*scope)return strcmp(scope,"personal")!=0;
+  if(app->collections[collection]&&JSON_NODE_HOLDS_ARRAY(app->collections[collection])){
     JsonArray *items=json_node_get_array(app->collections[collection]);
     for(guint i=0;i<json_array_get_length(items);i++){
       JsonNode *item=json_array_get_element(items,i);
-      if(JSON_NODE_HOLDS_OBJECT(item)){JsonObject *candidate=json_node_get_object(item);if(!strcmp(str(candidate,"id"),str(record,"id"))){scope=str(candidate,"execution_scope");break;}}
+      if(!JSON_NODE_HOLDS_OBJECT(item))continue;
+      JsonObject *candidate=json_node_get_object(item);
+      if(!strcmp(str(candidate,"id"),str(record,"id")))
+        return strcmp(str(candidate,"execution_scope"),"personal")!=0;
     }
   }
-  return strcmp(scope,"personal")!=0;
+  /* A plan or fresh import can deliver the repository ID before inventory.
+   * The worker reads the saved scope before every recovery operation. Let it
+   * decide unknown references; a cached legacy row above still means system. */
+  static const char *const recovery_operations[]={"repository.snapshots","repository.files",
+    "repository.find","repository.restore-options","repository.restore",NULL};
+  return !g_strv_contains(recovery_operations,operation);
 }
 static const char *access_prompt_scope(App *app,gboolean needs_system){
   return needs_system||!access_can(app,"vault.open")?"system":"personal";
@@ -465,7 +474,9 @@ static void operation_thread(GTask *task,gpointer source,gpointer data,GCancella
         g_free(o->stage);o->stage=g_strdup(str(po,"stage"));
         p->message=g_strdup(str(po,"message"));p->percent=-1;
         if(json_object_has_member(po,"percent")){JsonNode *v=json_object_get_member(po,"percent");if(JSON_NODE_HOLDS_VALUE(v)&&json_node_get_value_type(v)!=G_TYPE_STRING)p->percent=json_node_get_double(v);}
-        g_main_context_invoke(NULL,show_progress,p);
+        /* Always dispatch GTK updates on the UI loop. An idle source cannot
+         * invoke the callback inline on the polling thread. */
+        g_idle_add_full(G_PRIORITY_DEFAULT,show_progress,p,NULL);
       }
     }
     if(!strcmp(state,"succeeded")||!strcmp(state,"failed")||!strcmp(state,"cancelled")){
