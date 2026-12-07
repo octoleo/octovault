@@ -96,7 +96,7 @@ struct Form {
   gboolean acknowledge;
   gboolean automatic;
   gboolean submitted, guided_backup, access_blocked, needs_system;
-  GtkWidget *authorize, *submit, *content, *scroll;
+  GtkWidget *authorize, *submit, *content, *scroll, *swap_review;
   gboolean compact;
   GSubprocess *fido_process;
   gboolean dismissed;
@@ -656,7 +656,7 @@ static void operation_error_window(Operation *operation,const char *message,Json
   if(operation->setup_window)gtk_window_set_transient_for(window,operation->setup_window);
   GtkBox *box=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,18));margin(GTK_WIDGET(box),24);
   append_text(box,"The operation needs attention","title-2");append_text(box,message,NULL);
-  if(!strcmp(str(error,"code"),"secure_swap_required")){
+  if(!strcmp(str(error,"code"),"secure_swap_required")||!strcmp(str(error,"code"),"swap_plan_changed")){
     GtkWidget *review=action_button(operation->app,"Review system swap…","system.secure-swap-status",NULL,NULL);
     g_signal_connect_swapped(review,"clicked",G_CALLBACK(gtk_window_destroy),window);
     gtk_box_append(box,review);
@@ -679,32 +679,65 @@ static void operation_error_window(Operation *operation,const char *message,Json
   g_signal_connect(close,"clicked",G_CALLBACK(close_window),window);gtk_box_append(box,close);
   gtk_window_set_child(window,GTK_WIDGET(box));gtk_window_present(window);
 }
-static const char *swap_area_plan(JsonObject *area){
+static const char *swap_area_plan(JsonObject *area,gboolean restore,gboolean boot_only){
+  if(restore)return boot_only?"Restore startup configuration":"Restore previous configuration";
   const char *security=str(area,"security");
-  if(!strcmp(security,"protected"))return "Keep protected swap";
-  if(!strcmp(security,"plain-partition"))return "Use encrypted swap on this partition";
-  if(!strcmp(security,"unverified")&&!strcmp(str(area,"type"),"file"))return "Turn off this swap file";
+  if(!strcmp(security,"protected"))return boot_only?"Keep protected swap at boot":"Keep protected swap";
+  if(!strcmp(security,"plain-partition"))return boot_only?"Use encrypted swap on this partition at boot":"Use encrypted swap on this partition";
+  if(!strcmp(security,"unverified")&&!strcmp(str(area,"type"),"file"))
+    return boot_only?"Keep this swap file off at boot":"Turn off this swap file";
   return "Cannot set up secure swap with this device";
 }
+static gint64 swap_bytes(JsonObject *record,const char *field){
+  JsonNode *value=lookup(record,field);
+  return value&&JSON_NODE_HOLDS_VALUE(value)&&json_node_get_value_type(value)==G_TYPE_INT64?json_node_get_int(value):-1;
+}
 static void append_swap_plan(GtkBox *box,JsonObject *status,gboolean restore){
-  JsonNode *areas=lookup(status,restore?"original_areas":"areas");
-  if(areas&&JSON_NODE_HOLDS_ARRAY(areas)){
+  const char *groups[]={restore?"original_areas":"areas","inactive_areas"};
+  guint64 disabled_file_bytes=0;
+  for(guint group=0;group<(restore?1u:2u);group++){
+    JsonNode *areas=lookup(status,groups[group]);
+    if(!areas||!JSON_NODE_HOLDS_ARRAY(areas))continue;
     JsonArray *entries=json_node_get_array(areas);
-    if(!json_array_get_length(entries))append_text(box,restore?"No previous swap areas.":"No active swap areas.",NULL);
+    if(!json_array_get_length(entries)){
+      if(!group)append_text(box,restore?"No previous swap areas.":"No active swap areas.",NULL);
+      continue;
+    }
+    if(group)append_text(box,"Currently inactive swap configured at boot","heading");
     for(guint i=0;i<json_array_get_length(entries);i++){
       JsonNode *node=json_array_get_element(entries,i);
       if(!JSON_NODE_HOLDS_OBJECT(node))continue;
       JsonObject *area=json_node_get_object(node);
-      char *line=g_strdup_printf("%s — %s",str(area,"path"),restore?"Restore previous configuration":swap_area_plan(area));
-      append_text(box,line,NULL);g_free(line);
+      gint64 size=swap_bytes(area,"size");
+      gboolean boot_only=group||(restore&&json_object_has_member(area,"was_active")&&!boolean(area,"was_active"));
+      char *capacity=size>=0?g_format_size_full((guint64)size,G_FORMAT_SIZE_IEC_UNITS):g_strdup("size unavailable");
+      char *line=g_strdup_printf("%s (%s) — %s",str(area,"path"),capacity,swap_area_plan(area,restore,boot_only));
+      append_text(box,line,NULL);g_free(line);g_free(capacity);
+      if(!restore&&!boot_only&&size>0&&!strcmp(str(area,"type"),"file")&&!strcmp(str(area,"security"),"unverified"))
+        disabled_file_bytes+=(guint64)size;
     }
   }
   if(restore)return;
+  if(disabled_file_bytes){
+    char *capacity=g_format_size_full(disabled_file_bytes,G_FORMAT_SIZE_IEC_UNITS);
+    char *line=g_strdup_printf("OctoVault will turn off %s of active disk-backed swap.",capacity);
+    append_text(box,line,NULL);g_free(line);g_free(capacity);
+  }
+  gint64 zram=swap_bytes(status,"projected_zram_bytes");
+  if(zram>0){
+    char *capacity=g_format_size_full((guint64)zram,G_FORMAT_SIZE_IEC_UNITS);
+    char *line=g_strdup_printf("The new RAM-only swap can hold up to %s before compression. Its physical memory use depends on how well the data compresses.",capacity);
+    append_text(box,line,NULL);g_free(line);g_free(capacity);
+  }
   JsonNode *packages=lookup(status,"needed_packages");
   if(packages&&JSON_NODE_HOLDS_ARRAY(packages)&&json_array_get_length(json_node_get_array(packages))){
     char *list=node_text(packages);
     append_text(box,"Ubuntu packages to install","heading");append_text(box,list,NULL);g_free(list);
   }
+}
+static gboolean has_swap_plan_token(JsonObject *status){
+  const char *token=str(status,"plan_token");
+  return strlen(token)==64&&strspn(token,"0123456789abcdef")==64;
 }
 static void secure_swap_status_window(App *app,JsonNode *payload){
   if(!payload||!JSON_NODE_HOLDS_OBJECT(payload)){
@@ -724,6 +757,10 @@ static void secure_swap_status_window(App *app,JsonNode *payload){
   g_signal_connect(close,"clicked",G_CALLBACK(close_window),window);gtk_box_append(buttons,close);
   GtkWidget *action=action_button(app,managed?"Undo secure swap setup…":"Set up secure swap…",
       managed?"system.secure-swap-undo":"system.secure-swap-enable",status,NULL);
+  if(!has_swap_plan_token(status)){
+    gtk_widget_set_sensitive(action,FALSE);
+    append_text(box,"A verified change plan is unavailable. Reopen system swap to check again.",NULL);
+  }
   g_signal_connect_swapped(action,"clicked",G_CALLBACK(gtk_window_destroy),window);
   gtk_box_append(buttons,action);gtk_box_append(box,GTK_WIDGET(buttons));
   gtk_window_set_child(window,GTK_WIDGET(box));gtk_window_present(window);
@@ -880,7 +917,9 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
     if(app->backup==o)app->backup=NULL;else app->active=NULL;
     gtk_box_remove(app->jobs,o->row);
   }
-  finish_creation_form(o,error?error->message:NULL);
+  if(error&&o->setup_window&&changes_system_swap(o->op)&&!strcmp(str(failure,"code"),"swap_plan_changed")){
+    gtk_window_destroy(o->setup_window);g_clear_object(&o->setup_window);
+  }else finish_creation_form(o,error?error->message:NULL);
   gboolean access=access_handle_result(o,payload,failure,error);
   gboolean guided=!access&&!o->background&&!(error&&o->setup_window)&&backup_setup_handle_result(app,o->op,payload,error);
   if(access){g_clear_error(&error);}
@@ -1105,13 +1144,13 @@ static const Spec vault_create[]={
  S("image_source","_Choose an image","file",NULL,"Choose a JPEG or BMP. OctoVault hides a new encrypted key in a private copy; your original image stays unchanged.",TRUE),
  S("recipient","OpenPGP _encryption key","text",NULL,"Select the key that will protect this vault. OctoVault tests encryption and unlocking before creating any vault files.",TRUE),
  S("cipher_file","Text cipher _file (optional)","file",NULL,"Only needed if your existing text carrier uses a custom word list. Otherwise leave this blank.",FALSE),
+ VAULT_SWAP_SETTING,
  S("password","_Passphrase","password",NULL,"Remember this passphrase for recovery. An optional FIDO2 setup can protect an encrypted copy with your security key.",TRUE),
  S("_confirm_password","_Confirm passphrase","password",NULL,NULL,TRUE),
  S("open_on","_Offer to unlock","choice","login|manual|drive|token",NULL,FALSE),S("drive_uuid","Key drive _UUID","text",NULL,"Used for drive-triggered unlocking.",FALSE),
  S("prompt_after_unlock","Also offer after _screen unlock","boolean",NULL,"Show the unlock prompt when you return to your locked desktop.",FALSE),
  S("prompt_after_resume","Also offer after _waking from sleep","boolean",NULL,"Show the unlock prompt after the computer wakes, once the desktop is unlocked.",FALSE),
  S("close_on","_Lock automatically","flags","screen-lock|logout|sleep|shutdown",NULL,FALSE),
- VAULT_SWAP_SETTING,
  S("force_close","Allow force close of _busy applications","boolean",NULL,"Force closing can discard unsaved application work.",FALSE),END};
 static const Spec vault_import[]={
  S("name","_Display name","text",NULL,"A label shown in OctoVault. This does not rename the existing container or its files.",TRUE),S("file","_Existing encrypted vault","file",NULL,"Choose the existing encrypted vault file to register.",TRUE),
@@ -1416,6 +1455,13 @@ static void update_form_visibility(GObject *object,GParamSpec *pspec,gpointer da
       if(f->choose_key)gtk_widget_set_visible(f->choose_key,strcmp(auth,"token")!=0);
       gtk_label_set_text_with_mnemonic(f->name,!strcmp(auth,"token")?"Security key _encryption fingerprint":"OpenPGP _encryption key");
     }
+  }
+  if(form->swap_review){
+    const char *policy=selected_value(form,"swap_policy");
+    gboolean show=!strcmp(form->operation,"vault.create")?(!strcmp(policy,"ask")||!strcmp(policy,"secure")):
+      boolean(form->original,"swap_active")&&(!strcmp(str(form->original,"swap_policy"),"secure")||
+      (vault_needs_swap_choice(form->original)&&!strcmp(policy,"secure")));
+    gtk_widget_set_visible(form->swap_review,show);
   }
   if(form->guidance)gtk_label_set_text(form->guidance,vault_create_guidance(auth,existing));
   if(form->compact&&form->content&&form->scroll){int minimum=0,natural=0;gtk_widget_measure(form->content,GTK_ORIENTATION_VERTICAL,480,&minimum,&natural,NULL,NULL);gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(form->scroll),MIN(MAX(minimum,natural),500));}
@@ -1818,10 +1864,23 @@ static void submit_form(GtkButton*button,gpointer data){
   if(json_object_has_member(params,"password"))wipe((char *)str(params,"password"));
   json_object_unref(params);
 }
+static void review_vault_swap(GtkButton *button,gpointer data){
+  (void)button;Form *form=data;
+  if(!foreground_available(form->app,"system.secure-swap-status")){
+    error_window(form->app,"Operation in progress","Finish the current operation before reviewing system swap.");return;
+  }
+  clear_form_secrets(form);clear_shared_unlock(form->app);
+  JsonObject *params=json_object_new();
+  start_operation(form->app,"system.secure-swap-status",params,"Review system swap",-1,FALSE);json_object_unref(params);
+}
 static void open_form(App*app,const char*operation,const char*title,JsonObject*record){
   const char *permission=!strcmp(operation,"ui.fido-enroll")?"vault.update":operation;
   /* These forms let the user review the action while authorization is pending. */
   gboolean swap_change=changes_system_swap(operation);
+  if(swap_change&&!has_swap_plan_token(record)){
+    error_window(app,title,"Review the current system swap plan before making changes.");
+    return;
+  }
   if(strcmp(operation,"vault.open")&&!swap_change){
     if(access_record_requires_system(app,permission,record)){access_require(app,"access.grant");return;}
     if(!access_require(app,permission))return;
@@ -1830,6 +1889,7 @@ static void open_form(App*app,const char*operation,const char*title,JsonObject*r
   if(!authorizing_unlock&&!foreground_available(app,permission)){error_window(app,"Operation in progress","Finish or cancel the current operation first.");return;}
   Form*f=g_new0(Form,1);f->app=app;f->operation=g_strdup(operation);f->base=json_object_new();f->original=copy_object(record);f->fields=g_ptr_array_new_with_free_func(field_free);f->acknowledge=!strcmp(operation,"repository.create");f->automatic=app->automatic_prompt&&!strcmp(operation,"vault.open");
   f->needs_system=swap_change;
+  if(swap_change)json_object_set_string_member(f->base,"plan_token",str(record,"plan_token"));
   if(record&&*str(record,"id")){
     json_object_set_string_member(f->base,"id",str(record,"id"));
     if(!strcmp(operation,"vault.open")&&!app->current_unlock)app->current_unlock=g_strdup(str(record,"id"));
@@ -1848,6 +1908,14 @@ static void open_form(App*app,const char*operation,const char*title,JsonObject*r
   for(guint i=0;spec[i].key;i++)if(advanced_field(operation,spec[i].key))has_advanced=TRUE;
   if(has_advanced){f->advanced=GTK_CHECK_BUTTON(gtk_check_button_new_with_mnemonic("_Advanced options"));gtk_widget_set_tooltip_text(GTK_WIDGET(f->advanced),"Show optional technical settings. Basic mode uses defaults for new items and keeps saved settings when editing.");gtk_box_append(root,GTK_WIDGET(f->advanced));g_signal_connect(f->advanced,"notify::active",G_CALLBACK(update_form_visibility),f);}
   GtkWidget*scroll=gtk_scrolled_window_new();gtk_widget_set_vexpand(scroll,!compact);gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll),TRUE);gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),compact?500:560);GtkBox*content=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,18));margin(GTK_WIDGET(content),6);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),GTK_WIDGET(content));gtk_box_append(root,scroll);f->content=GTK_WIDGET(content);f->scroll=scroll;f->compact=compact;
+  if(creating||!strcmp(operation,"vault.open")){
+    f->swap_review=gtk_box_new(GTK_ORIENTATION_VERTICAL,6);
+    GtkBox *review=GTK_BOX(f->swap_review);
+    append_text(review,"Review system swap before entering a vault passphrase or PIN. You can set it up here or in Settings → Manage system swap, then return here to enter your credentials.",NULL);
+    GtkWidget *button=gtk_button_new_with_label("Review system swap…");gtk_widget_set_halign(button,GTK_ALIGN_START);
+    g_signal_connect(button,"clicked",G_CALLBACK(review_vault_swap),f);gtk_box_append(review,button);
+    gtk_box_append(content,f->swap_review);
+  }
   if(strstr(operation,".remove"))append_text(content,"This removes the registration and its managed automation. Your encrypted container or remote backup data will remain intact.",NULL);
   else if(!strcmp(operation,"system.secure-swap-enable")){
     append_text(content,"OctoVault will prefer compressed RAM and use fresh encryption keys for eligible swap partitions. If your only disk swap is a file that must be turned off, compressed RAM will be the only swap available.",NULL);
@@ -1911,6 +1979,9 @@ static void open_form(App*app,const char*operation,const char*title,JsonObject*r
   if(swap_change||!strcmp(operation,"vault.open")){
     access_update_header(app);
     if(gtk_widget_get_visible(f->authorize)){gtk_widget_grab_focus(f->authorize);return;}
+  }
+  if(f->swap_review&&gtk_widget_get_visible(f->swap_review)&&(creating||vault_needs_swap_choice(record))){
+    gtk_widget_grab_focus(gtk_widget_get_last_child(f->swap_review));return;
   }
   for(guint i=0;i<f->fields->len;i++){Field *field=g_ptr_array_index(f->fields,i);if(gtk_widget_get_visible(field->row)&&!strcmp(field->spec->kind,"password")){gtk_widget_grab_focus(field->widget);break;}}
 }

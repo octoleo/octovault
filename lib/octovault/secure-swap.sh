@@ -57,7 +57,7 @@ ov_managed_swap_vaults_closed() {
 
 ov_managed_swap_unit() { systemd-escape --path --suffix=swap "$1"; }
 
-# Record activation aliases before masking anything. systemd may generate a
+# Record activation aliases before suppressing anything. systemd may generate a
 # different swap unit for an fstab UUID than for the kernel's /dev/sdXN path.
 ov_managed_swap_source_plan() {
     local entry=$1 fstab=$2 path unit row spec resolved persistent=false units='[]' fragment enabled configured
@@ -95,7 +95,7 @@ ov_managed_swap_source_plan() {
     done < <(jq -c '.filesystems[]? | select(.fstype=="swap")' <<<"$fstab")
     for path in "${paths[@]}"; do
         unit=$(ov_managed_swap_unit "$path") || return 1
-        # Only mask aliases for which a real unit exists. A transient /dev/sdXN
+        # Only suppress aliases for which a real unit exists. A transient /dev/sdXN
         # name must not accidentally mask a different disk after renumbering.
         fragment=$(systemctl show -p FragmentPath --value "$unit") || {
             [[ $(systemctl show -p LoadState --value "$unit" 2>/dev/null) == not-found ]] || return 1
@@ -114,17 +114,66 @@ ov_managed_swap_source_plan() {
                     grep -qw 'swap.target'; then persistent=true; fi ;;
         esac
     done
+    if [[ $persistent == true ]] && jq -e '.identity | startswith("boot:")' <<<"$entry" >/dev/null; then return 1; fi
     jq -c --argjson units "$units" --argjson persistent "$persistent" '. + {$units,$persistent}' <<<"$entry"
 }
 
-ov_managed_swap_plan() {
-    local inventory=$1 boot=$2 entries='[]' entry planned fstab tag
+ov_managed_swap_fstab() {
+    local fstab
     if ! fstab=$(findmnt --fstab --list --json -o SOURCE,FSTYPE,OPTIONS); then
-        # An empty fstab is legitimate; distinguish that case from a parser failure.
         [[ -r /etc/fstab ]] && ! grep -Eq '^[[:space:]]*[^#[:space:]]' /etc/fstab || return 1
         fstab='{"filesystems":[]}'
     fi
-    jq -e '(.filesystems | type) == "array"' <<<"$fstab" >/dev/null || return 1
+    jq -ce 'select(.filesystems | type=="array")' <<<"$fstab"
+}
+
+ov_managed_swap_zram_bytes() {
+    awk '/^MemTotal:/{k=int($2/2); if(k>4194304)k=4194304; printf "%.0f\n",k*1024; seen=1} END {exit !seen}' /proc/meminfo
+}
+
+# A user may have chosen "Disable swap" earlier in this boot. Account for
+# automatic fstab devices *before* enrollment so the next boot stays secure.
+ov_managed_swap_inactive() {
+    local inventory=$1 fstab=$2 result='[]' row spec options path kind size id security mapper priority known seen entry
+    while IFS= read -r row; do
+        spec=$(jq -er .source <<<"$row") || return 1
+        options=$(jq -r '.options // ""' <<<"$row") || return 1
+        case ",$options," in *,noauto,*) continue ;; esac
+        case "$spec" in
+            UUID=*|PARTUUID=*|LABEL=*|PARTLABEL=*) path=$(findfs "$spec" 2>/dev/null) || path=$spec ;;
+            /*) path=$spec ;;
+            *) path=$spec ;;
+        esac
+        seen=false
+        while IFS= read -r known; do
+            if [[ $path == "$known" || $path -ef $known ]]; then seen=true; break; fi
+        done < <(jq -r '.[].path' <<<"$inventory"; jq -r '.[].path' <<<"$result")
+        [[ $seen == false ]] || continue
+        priority=-1
+        if [[ ",$options," =~ ,pri=([0-9]+), ]]; then priority=$((10#${BASH_REMATCH[1]})); fi
+        kind=unknown; size=0; id=''; security=unverified; mapper=''
+        if [[ -f $path ]]; then kind='file'; size=$(stat -Lc '%s' -- "$path") || return 1
+        elif [[ -b $path ]]; then kind='partition'; size=$(blockdev --getsize64 "$path") || return 1
+        fi
+        if [[ $kind != unknown ]]; then
+            id=$(ov_swap_identity "$path" "$kind") || id=''
+            security=$(ov_swap_classify "$path" "$kind" "$id") || return 1
+            if [[ $security == plain-partition ]]; then
+                mapper="octovault-swap-${id##*:}-$(cat /proc/sys/kernel/random/uuid)" || return 1
+            fi
+        fi
+        entry=$(jq -cn --arg path "$path" --arg type "$kind" --arg identity "$id" --arg security "$security" --arg mapper "$mapper" \
+            --argjson priority "$priority" --argjson size "$size" \
+            '{$path,$type,$identity,$security,$mapper,$priority,$size,used:0,was_active:false}') || return 1
+        result=$(jq -c --argjson entry "$entry" '. + [$entry]' <<<"$result") || return 1
+    done < <(jq -c '.filesystems[] | select(.fstype=="swap")' <<<"$fstab")
+    printf '%s\n' "$result"
+}
+
+ov_managed_swap_plan() {
+    local inventory=$1 boot=$2 entries='[]' entry planned fstab tag inactive
+    fstab=$(ov_managed_swap_fstab) && inactive=$(ov_managed_swap_inactive "$inventory" "$fstab") || return 1
+    inventory=$(jq -c --argjson inactive "$inactive" 'map(.was_active=true) + $inactive' <<<"$inventory") || return 1
     while IFS= read -r entry; do
         if ! jq -e '.security=="plain-partition" or .type=="file"' <<<"$entry" >/dev/null; then
             ov_managed_swap_error 'An active swap device has an unsupported backing layout. Its configuration was left intact.'
@@ -230,29 +279,102 @@ ov_managed_swap_on() {
     if ((priority < 0)); then swapon -- "$path"; else swapon --priority "$priority" -- "$path"; fi
 }
 
+# Count other disk swap only when all underlying block devices are disk-backed.
+# RAM-only zram and layered devices with unknown backing consume memory from
+# MemAvailable; counting their logical free space again could trigger OOM.
+ov_managed_swap_disk_node() {
+    local devno=$1 seen=${2:-} node slave children=0
+    [[ $seen != *"|$devno|"* ]] || return 1
+    node=$(ov_swap_sysnode "$devno") || return 1
+    if [[ -r $node/partition ]]; then
+        ov_managed_swap_disk_node "$(<"$node/../dev")" "${seen}|$devno|"
+        return
+    fi
+    if [[ $node != */virtual/* && -e $node/device ]]; then return 0; fi
+    [[ -d $node/dm || -d $node/md ]] || return 1
+    for slave in "$node"/slaves/*; do
+        [[ -r $slave/dev ]] && ov_managed_swap_disk_node "$(<"$slave/dev")" "${seen}|$devno|" || return 1
+        ((++children))
+    done
+    ((children > 0))
+}
+
+ov_managed_swap_disk_area() {
+    local path=$1 kind=$2 devno mount
+    if [[ $kind == partition ]]; then
+        devno=$(ov_swap_devno "$path") || return 1
+    elif [[ $kind == file ]]; then
+        mount=$(ov_swap_file_mount "$path") &&
+            devno=$(jq -er 'select(.fstype|IN("ext2","ext3","ext4")) | ."maj:min"' <<<"$mount") || return 1
+    else return 1
+    fi
+    ov_managed_swap_disk_node "$devno"
+}
+
+ov_managed_swap_available_ram_kib() {
+    awk '$1=="MemAvailable:" && $2~/^[0-9]+$/ {print $2; seen=1} END {exit !seen}' /proc/meminfo
+}
+
+ov_managed_swap_can_drain() {
+    local path=$1 raw encoded kind size used priority other source_used=0 available disk_free=0
+    raw=$(ov_swap_rows) || return 1
+    while read -r encoded kind size used priority; do
+        [[ $encoded == /* ]] || continue
+        printf -v other '%b' "$encoded"
+        if [[ $other -ef $path ]]; then
+            [[ $used =~ ^[0-9]+$ ]] || return 1
+            source_used=$used
+            break
+        fi
+    done <<<"$raw"
+    ((source_used > 0)) || return 0
+    available=$(ov_managed_swap_available_ram_kib) || available=0
+    # Leave 64 MiB of the kernel's available RAM estimate for the desktop
+    # and worker while swapoff faults pages back in. This is a preflight;
+    # kernel failure after a concurrent allocation is still handled normally.
+    if ((available > 65536)); then available=$((available - 65536)); else available=0; fi
+    ((available < source_used)) || return 0
+    while read -r encoded kind size used priority; do
+        [[ $encoded == /* && $size =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]] || continue
+        printf -v other '%b' "$encoded"
+        if [[ ! $other -ef $path ]] && ((size > used)) && ov_managed_swap_disk_area "$other" "$kind"; then
+            disk_free=$((disk_free + size - used))
+        fi
+    done <<<"$raw"
+    if ((source_used > available + disk_free)); then
+        ov_managed_swap_error "Draining this swap needs $(((source_used + 1023)/1024)) MiB. Only $(((available + disk_free)/1024)) MiB of usable RAM and other verified disk swap is available after reserving 64 MiB. Free memory and retry."
+        return 1
+    fi
+}
+
 ov_managed_swap_off() {
     local path=$1 rc=0
     ov_managed_swap_active "$path" || rc=$?
-    case $rc in 0) swapoff -- "$path" ;; 1) return 0 ;; *) return 1 ;; esac
+    case $rc in 0) ov_managed_swap_can_drain "$path" && swapoff -- "$path" ;; 1) return 0 ;; *) return 1 ;; esac
 }
 
 # hot_add reserves a new device; it never repurposes an existing /dev/zramN.
 # Record its per-boot kernel sequence first, before setting size or formatting.
 ov_managed_swap_zram() {
-    local action=$1 boot=$2 entry path id seq uuid current size diskseq backing
+    local action=$1 boot=$2 entry path id seq uuid current size diskseq node
     entry=$(jq -c '.zram' "$OV_SWAP_STATE_DIR/state.json") || return 1
     if [[ $entry == null || $(jq -r .boot <<<"$entry") != "$boot" ]]; then
         [[ $action == add ]] || return 0
         modprobe zram || return 1
+        uuid=$(cat /proc/sys/kernel/random/uuid) || return 1
         IFS= read -r id </sys/class/zram-control/hot_add || return 1
         [[ $id =~ ^[0-9]+$ ]] || return 1
         path=/dev/zram$id
-        udevadm settle --timeout=10 || return 1
-        [[ -b $path ]] || return 1
         seq=$(cat "/sys/class/block/zram$id/diskseq") || return 1
-        uuid=$(cat /proc/sys/kernel/random/uuid) || return 1
-        ov_managed_swap_update --arg boot "$boot" --arg path "$path" --arg seq "$seq" --arg uuid "$uuid" \
-            '.zram={$boot,$path,$seq,$uuid}' || return 1
+        # Journal before waiting for udev so a timeout leaves a recoverable ID.
+        if ! ov_managed_swap_update --arg boot "$boot" --arg path "$path" --arg seq "$seq" --arg uuid "$uuid" \
+            '.zram={$boot,$path,$seq,$uuid}'; then
+            if [[ $(cat "/sys/class/block/zram$id/diskseq") == "$seq" && $(cat "/sys/class/block/zram$id/disksize") == 0 ]]; then
+                printf '%s\n' "$id" >/sys/class/zram-control/hot_remove || :
+            fi
+            return 1
+        fi
+        udevadm settle --timeout=10 && [[ -b $path ]] || return 1
     else
         path=$(jq -er .path <<<"$entry") || return 1
         seq=$(jq -er .seq <<<"$entry") || return 1
@@ -263,10 +385,13 @@ ov_managed_swap_zram() {
     if [[ ! -e /sys/class/block/zram$id ]]; then [[ $action == remove ]]; return; fi
     diskseq=$(cat "/sys/class/block/zram$id/diskseq") || return 1
     [[ $seq == "$diskseq" ]] || return 1
-    backing="/sys/class/block/zram$id/backing_dev"
-    # Some kernels omit backing_dev when writeback is compiled out. While the
-    # verifier cannot prove that case, this release only accepts explicit none.
-    if [[ $action == add ]]; then [[ -r $backing && $(cat "$backing") == none ]] || return 1; fi
+    node="/sys/class/block/zram$id"
+    if ! ov_swap_zram_memory_only "$node"; then
+        # hot_add can succeed before verification fails. Reclaim only a new,
+        # still uninitialised instance without any signs of a backing device.
+        [[ $action == remove && -r $node/disksize && $(<"$node/disksize") == 0 &&
+            ! -e $node/backing_dev && ! -L $node/backing_dev ]] || return 1
+    fi
     current=$(blkid -p -s UUID -o value "$path" 2>/dev/null) || current=''
     [[ -z $current || $current == "$uuid" ]] || return 1
     if [[ $action == remove ]]; then
@@ -278,7 +403,7 @@ ov_managed_swap_zram() {
     if [[ -z $current ]]; then
         size=$(cat "/sys/class/block/zram$id/disksize") || return 1
         if ((size == 0)); then
-            size=$(awk '/^MemTotal:/{s=int($2/2); if(s>4194304)s=4194304; print s "K"}' /proc/meminfo) || return 1
+            size=$(ov_managed_swap_zram_bytes) || return 1
             zramctl --size "$size" "$path" || return 1
         fi
         mkswap --uuid "$uuid" "$path" >/dev/null || return 1
@@ -295,13 +420,15 @@ ov_managed_swap_apply() {
         return 1
     }
     while IFS= read -r entry; do
-        if [[ $origin != "$boot" ]] && ! jq -e .persistent <<<"$entry" >/dev/null; then continue; fi
+        if [[ $origin == "$boot" ]]; then
+            if jq -e '.was_active == false' <<<"$entry" >/dev/null; then continue; fi
+        elif ! jq -e .persistent <<<"$entry" >/dev/null; then continue; fi
         path=$(ov_swap_entry_path "$entry") || {
             ov_managed_swap_error 'The original swap source identity changed or its device is unavailable.'
             return 1
         }
         ov_managed_swap_off "$path" || {
-            ov_managed_swap_error 'There was insufficient capacity to deactivate a swap source, or the kernel refused the change.'
+            ov_managed_swap_error "${OV_SWAP_ERROR:-There was insufficient capacity to deactivate a swap source, or the kernel refused the change.}"
             return 1
         }
         if jq -e '.security=="plain-partition"' <<<"$entry" >/dev/null; then
@@ -326,7 +453,9 @@ ov_managed_swap_restore() {
     ov_managed_swap_update '.phase="undoing"' || return 1
     # Restore files before draining the encrypted partition or our RAM device.
     while IFS= read -r entry; do
-        if [[ $origin != "$boot" ]] && ! jq -e .persistent <<<"$entry" >/dev/null; then continue; fi
+        if [[ $origin == "$boot" ]]; then
+            if jq -e '.was_active == false' <<<"$entry" >/dev/null; then continue; fi
+        elif ! jq -e .persistent <<<"$entry" >/dev/null; then continue; fi
         path=$(ov_swap_entry_path "$entry") || {
             ov_managed_swap_error 'The original swap source is missing or has been replaced. Its identity must match before restoration.'
             return 1
@@ -352,28 +481,56 @@ ov_managed_swap_authorize() {
     jq -e '.confirmed == true' <<<"$OV_PARAMS" >/dev/null || ov_fail confirmation_required 'Confirm the machine-wide swap and hibernation changes.'
     ov_secure_swap_lock exclusive || ov_fail busy 'Another vault or secure swap operation is in progress.'
     ov_managed_swap_vaults_closed || ov_fail vault_open 'Close all Tomb vaults on this computer before changing managed swap.'
+    if jq -e 'has("plan_token")' <<<"$OV_PARAMS" >/dev/null; then
+        local snapshot token
+        snapshot=$(ov_managed_swap_snapshot) || ov_fail swap_status_failed 'Could not verify the proposed secure swap plan.'
+        token=$(jq -er .plan_token <<<"$snapshot") || ov_fail swap_status_failed 'Could not verify the secure swap plan token.'
+        jq -e --arg token "$token" '.plan_token==$token' <<<"$OV_PARAMS" >/dev/null ||
+            ov_fail swap_plan_changed 'The swap setup has changed since it was reviewed. Review the current plan before confirming.'
+    fi
+}
+
+ov_managed_swap_snapshot() {
+    local inventory packages managed=false phase=unmanaged originals='[]' inactive='[]' fstab projected tag='' token boot
+    fstab=$(ov_managed_swap_fstab) && boot=$(ov_managed_swap_boot_id) || return 1
+    inventory=$(ov_swap_inventory) || return 1
+    if [[ -f $OV_SWAP_STATE_DIR/state.json ]]; then
+        managed=true
+        originals=$(jq -ce .entries "$OV_SWAP_STATE_DIR/state.json") &&
+            phase=$(jq -er .phase "$OV_SWAP_STATE_DIR/state.json") &&
+            tag=$(jq -er .tag "$OV_SWAP_STATE_DIR/state.json") || return 1
+    else
+        inactive=$(ov_managed_swap_inactive "$inventory" "$fstab") || return 1
+    fi
+    projected=$(ov_managed_swap_zram_bytes) && packages=$(ov_secure_swap_needed_packages) || return 1
+    # Used bytes naturally vary under load. Proposed random mapper names are
+    # assigned on each probe. Neither changes the actions the user approved.
+    token=$(jq -cnS --arg boot "$boot" --arg phase "$phase" --arg tag "$tag" --argjson fstab "$fstab" \
+        --argjson inventory "$inventory" --argjson inactive "$inactive" --argjson originals "$originals" \
+        --argjson projected "$projected" --argjson packages "$packages" \
+        'def sources: map({path,type,size,priority,security,identity}) | sort_by(.path);
+         [$boot,$phase,$tag,($inventory|sources),($inactive|sources),($originals|sort_by(.path)),
+          $projected,($packages|sort),($fstab.filesystems|map(select(.fstype=="swap"))|sort_by(.source))]' |
+        sha256sum) || return 1
+    token=${token%% *}
+    jq -cn --argjson inventory "$inventory" --argjson managed "$managed" --arg phase "$phase" --argjson needed_packages "$packages" \
+        --argjson originals "$originals" --argjson inactive "$inactive" --argjson projected_zram_bytes "$projected" --arg plan_token "$token" \
+        'def area: {path,type,size,used,priority,security};
+         {inactive_areas:[$inactive[] | area],$projected_zram_bytes,secure:($inventory|all(.[];.security=="protected")),
+          $managed,$phase,$needed_packages,original_areas:[$originals[]|{path,type,size,priority,security,was_active}],
+          $plan_token,areas:[$inventory[]|area]}'
 }
 
 ov_secure_swap_status() {
-    local inventory packages managed=false phase=unmanaged originals='[]'
+    local snapshot
     ov_secure_swap_lock shared || ov_fail busy 'A secure swap change is in progress.'
-    inventory=$(ov_swap_inventory) || ov_fail swap_status_failed 'Could not read the active swap configuration.'
-    if [[ -f $OV_SWAP_STATE_DIR/state.json ]]; then
-        managed=true
-        originals=$(jq -ce '[.entries[]|{path,type,size,priority,security}]' "$OV_SWAP_STATE_DIR/state.json") ||
-            ov_fail swap_status_failed 'Could not read the original swap configuration.'
-        phase=$(jq -er .phase "$OV_SWAP_STATE_DIR/state.json") || ov_fail swap_status_failed 'Could not read the secure swap transaction.'
-    fi
-    packages=$(ov_secure_swap_needed_packages) || ov_fail swap_status_failed 'Could not determine required system packages.'
-    ov_ok "$(jq -cn --argjson inventory "$inventory" --argjson managed "$managed" --arg phase "$phase" --argjson needed_packages "$packages" --argjson original_areas "$originals" \
-        '{secure:($inventory|all(.[];.security=="protected")), $managed,$phase,$needed_packages,$original_areas,
-          areas:[$inventory[] | {path,type,size,used,priority,security}]}')"
+    snapshot=$(ov_managed_swap_snapshot) || ov_fail swap_status_failed 'Could not verify the active or configured swap sources.'
+    ov_ok "$snapshot"
 }
 
 ov_secure_swap_enable() {
     local boot inventory plan error created=false
     ov_managed_swap_authorize
-    ov_secure_swap_ensure_dependencies || ov_fail missing_dependency 'Could not install the required secure swap dependencies.'
     boot=$(ov_managed_swap_boot_id) || ov_fail swap_status_failed 'Could not identify the running kernel boot.'
     if [[ -f $OV_SWAP_STATE_DIR/state.json ]]; then
         if jq -e '.phase=="undoing"' "$OV_SWAP_STATE_DIR/state.json" >/dev/null; then
@@ -382,9 +539,12 @@ ov_secure_swap_enable() {
     else
         inventory=$(ov_swap_inventory) || ov_fail swap_status_failed 'Could not identify the active swap sources.'
         plan=$(ov_managed_swap_plan "$inventory" "$boot") || ov_fail swap_setup_failed 'Cannot safely manage this swap layout or identify its boot configuration.'
+        created=true
+    fi
+    ov_secure_swap_ensure_dependencies || ov_fail missing_dependency 'Could not install the required secure swap dependencies.'
+    if [[ $created == true ]]; then
         install -d -o root -g root -m 0700 "$OV_SWAP_STATE_DIR" &&
             ov_managed_swap_store "$plan" || ov_fail swap_setup_failed 'Could not save the original swap configuration.'
-        created=true
     fi
     if ! ov_managed_swap_apply "$boot"; then
         error=${OV_SWAP_ERROR:-'The kernel or systemd refused part of the secure swap setup.'}

@@ -56,12 +56,44 @@ ov_swap_crypt_status() {
     awk '$1=="cipher:" && $2!="" && tolower($2) !~ /null/ {found=1} END {exit !found}' <<< "$status"
 }
 
+ov_swap_kernel_config() {
+    local release config metadata owner mode
+    # Prefer the kernel's own embedded config when the distribution exposes it.
+    if [[ -e /proc/config.gz ]]; then
+        gzip -dc -- /proc/config.gz
+        return
+    fi
+    release=$(uname -r) || return 1
+    [[ $release =~ ^[[:alnum:]][[:alnum:].+_-]*$ ]] || return 1
+    config="/boot/config-$release"
+    ov_swap_trusted_dirs /boot && [[ -f $config && -r $config && ! -L $config ]] || return 1
+    metadata=$(stat -Lc '%u %a' -- "$config") || return 1
+    read -r owner mode <<< "$metadata"
+    [[ $owner == 0 ]] && (( (8#$mode & 022) == 0 )) || return 1
+    cat -- "$config"
+}
+
+ov_swap_zram_memory_only() {
+    local node=$1 backing=$1/backing_dev
+    [[ ${node##*/} =~ ^zram[0-9]+$ && -d $node && -r $node && -x $node && -r $node/comp_algorithm ]] || return 1
+    if [[ -e $backing || -L $backing ]]; then
+        [[ -f $backing && -r $backing && ! -L $backing && $(<"$backing") == none ]]
+        return
+    fi
+    # zram omits this sysfs attribute when disk writeback is compiled out.
+    # Read through EOF so a partial/unreadable kernel config cannot pass.
+    (set -o pipefail; ov_swap_kernel_config | awk '
+        /^# CONFIG_ZRAM_WRITEBACK is not set$/ { disabled++ }
+        /^CONFIG_ZRAM_WRITEBACK=/ { enabled++ }
+        END { exit !(disabled == 1 && !enabled) }')
+}
+
 ov_swap_node_protected() {
     local devno=$1 visited=${2-} node name child parent count=0 table
     [[ $visited != *"|$devno|"* ]] || return 1
     node=$(ov_swap_sysnode "$devno") || return 1
-    if [[ ${node##*/} =~ ^zram[0-9]+$ && -r $node/comp_algorithm ]]; then
-        [[ -r $node/backing_dev && $(<"$node/backing_dev") == none ]]
+    if [[ ${node##*/} =~ ^zram[0-9]+$ ]]; then
+        ov_swap_zram_memory_only "$node"
         return
     fi
     if [[ -d $node/dm ]]; then
@@ -181,11 +213,15 @@ ov_swap_rows() {
     cat /proc/swaps
 }
 
+ov_swap_valid_rows() {
+    local header=${1%%$'\n'*}
+    [[ $header =~ ^Filename[[:space:]]+Type[[:space:]]+Size[[:space:]]+Used[[:space:]]+Priority[[:space:]]*$ ]]
+}
+
 ov_swap_inventory() {
-    local raw header encoded kind size used priority extra path identity security mapper token result='[]'
+    local raw encoded kind size used priority extra path identity security mapper token result='[]'
     raw=$(ov_swap_rows) || return 1
-    header=${raw%%$'\n'*}
-    [[ $header =~ ^Filename[[:space:]]+Type[[:space:]]+Size[[:space:]]+Used[[:space:]]+Priority[[:space:]]*$ ]] || return 1
+    ov_swap_valid_rows "$raw" || return 1
     while read -r encoded kind size used priority extra; do
         [[ -n $encoded ]] || continue
         [[ $encoded == /* && ( $kind == file || $kind == partition ) && -z $extra &&
@@ -238,13 +274,15 @@ ov_swap_mapper_name() {
 # Match the kernel mapping against the private journal, including its
 # random name, original disk, encryption and exact offset before formatting.
 ov_swap_mapper_owned() {
-    local path=$1 mapper=$2 devno node source status
+    local path=$1 mapper=$2 devno node source status table
     local -a slaves
     devno=$(ov_swap_devno "/dev/mapper/$mapper") && node=$(ov_swap_sysnode "$devno") &&
         source=$(ov_swap_devno "$path") || return 1
     [[ -r $node/dm/uuid && $(<"$node/dm/uuid") == "CRYPT-PLAIN-$mapper" ]] || return 1
     slaves=("$node"/slaves/*)
     [[ ${#slaves[@]} == 1 && -r ${slaves[0]}/dev && $(<"${slaves[0]}/dev") == "$source" ]] || return 1
+    table=$(LC_ALL=C dmsetup status --noflush -j "${devno%:*}" -m "${devno#*:}") || return 1
+    awk 'NR!=1 || NF<3 || $1!=0 || $2<=0 || $3!="crypt" {bad=1} END {exit (NR!=1 || bad)}' <<< "$table" || return 1
     status=$(LC_ALL=C cryptsetup status -- "$mapper") || return 1
     awk '$1=="type:" && $2=="PLAIN" {p=1}
          $1=="cipher:" && $2=="aes-xts-plain64" {c=1}
@@ -259,7 +297,7 @@ ov_swap_partition_owned() {
 }
 
 ov_swap_partition_open() {
-    local entry=$1 path mapper node devno active encoded kind other other_devno holders
+    local entry=$1 path mapper node devno active encoded kind other other_devno holders signature rc
     local -a fields
     path=$(ov_swap_entry_path "$entry") && mapper=$(ov_swap_mapper_name "$entry") || return 1
     devno=$(ov_swap_devno "$path") && node=$(ov_swap_sysnode "$devno") || return 1
@@ -268,7 +306,7 @@ ov_swap_partition_open() {
         [[ $(blockdev --getro "$path") == 0 && -z $holders ]] || return 1
         # Ensure the original has been taken offline and isn't mounted.
         awk -v id="$devno" '$3==id {found=1} END {exit found}' /proc/self/mountinfo || return 1
-        active=$(ov_swap_rows) || return 1
+        active=$(ov_swap_rows) && ov_swap_valid_rows "$active" || return 1
         while read -ra fields; do
             encoded=${fields[0]-}; kind=${fields[1]-}
             [[ $kind == partition ]] || continue
@@ -279,10 +317,18 @@ ov_swap_partition_open() {
         cryptsetup open --batch-mode --type plain --cipher aes-xts-plain64 --key-size 512 \
             --key-file /dev/urandom --keyfile-size 64 --offset 2048 -- "$path" "$mapper" || return 1
     fi
-    ov_swap_mapper_owned "$path" "$mapper" || return 1
-    if ov_swap_signature "/dev/mapper/$mapper" >/dev/null; then return 0; fi
-    # No earlier filesystem or unencrypted device is ever passed to mkswap.
-    # A crash between open and formatting only leaves our own unformatted map.
+    # The kernel now holds the backing disk. Reprobe its original header and
+    # partition identity before the first write through the new mapping.
+    [[ $(ov_swap_entry_path "$entry") == "$path" ]] && ov_swap_mapper_owned "$path" "$mapper" || return 1
+    if signature=$(blkid -p -s TYPE -o value -- "/dev/mapper/$mapper"); then
+        [[ $signature == swap ]] && ov_swap_signature "/dev/mapper/$mapper" >/dev/null
+        return
+    else
+        rc=$?
+        (( rc == 2 )) || return 1
+    fi
+    # A crash between open and formatting leaves our own unformatted map.
+    # An ambiguous signature or an unexpected filesystem never reaches mkswap.
     mkswap -- "/dev/mapper/$mapper" >/dev/null
 }
 

@@ -33,11 +33,15 @@ systemctl() {
 }
 findmnt() {
     [[ $1 == --fstab ]] || return 1
-    jq -cn --arg source "$work/normal" '{filesystems:[{$source,fstype:"swap",options:"sw,pri=9"}]}'
+    jq -cn --arg w "$work" '{filesystems:[
+        {source:($w+"/normal"),fstype:"swap",options:"sw,pri=9"},
+        {source:($w+"/inactive"),fstype:"swap",options:"sw,pri=5"}]}'
 }
 ov_secure_swap_lock() { [[ $1 == shared || $1 == exclusive ]]; }
 ov_managed_swap_vaults_closed() { [[ ! -f $work/open ]]; }
 ov_managed_swap_boot_id() { cat "$work/boot"; }
+ov_swap_identity() { [[ $1 == "$work/"* && -f $1 ]] && cat -- "$1"; }
+ov_swap_classify() { [[ $1 == "$work/inactive" ]] && echo unverified; }
 ov_swap_entry_path() {
     local entry=$1 p
     p=$(jq -er .path <<<"$entry") || return 1
@@ -106,15 +110,24 @@ assert_active() {
         '(.[$w+"/normal"]==$n and .[$w+"/manual"]==$m and .[$w+"/zram"]==$z and .[$w+"/protected"]==7)' \
         "$work/active" >/dev/null
 }
-for name in normal manual protected zram; do printf 'identity-%s\n' "$name" > "$work/$name"; done
-jq -cn --arg w "$work" '[("normal","manual","protected","zram") as $n |
+for name in normal manual inactive protected zram; do printf 'identity-%s\n' "$name" > "$work/$name"; done
+jq -cn --arg w "$work" '[("normal","manual","inactive","protected","zram") as $n |
     {path:($w+"/"+$n),identity:("identity-"+$n),type:"file",mapper:"",size:4096,used:0,
     security:(if ($n=="protected" or $n=="zram") then "protected" else "unverified" end)}]' > "$work/catalog"
 jq -cn --arg w "$work" '{($w+"/normal"):9,($w+"/manual"):3,($w+"/protected"):7}' > "$work/active"
 echo initial-boot > "$work/boot"
 ln -s /dev/null "$OV_SWAP_UNIT_DIR/hybrid-sleep.target"
 admin_mask=$(stat -c '%d:%i' "$OV_SWAP_UNIT_DIR/hybrid-sleep.target")
-op status | jq -e '.ok and (.data.managed|not) and (.data.secure|not)' >/dev/null
+op status | jq -e --arg p "$work/inactive" '.ok and (.data.managed|not) and
+    (.data.secure|not) and (.data.inactive_areas | any(.path==$p))' >/dev/null
+token=$(op status | jq -er '.data.plan_token | select(test("^[0-9a-f]{64}$"))')
+jq -c 'map(.used=1 | .mapper="new-probe-name")' "$work/catalog" > "$work/new-catalog"
+mv "$work/new-catalog" "$work/catalog"
+[[ $(op status | jq -er .data.plan_token) == "$token" ]]
+# A real priority change after consent invalidates the preview before any package install.
+swapon --priority 21 -- "$work/normal"
+OV_PARAMS=$(jq -cn --arg token "$token" '{confirmed:true,plan_token:$token}') reject swap_plan_changed op enable
+swapon --priority 9 -- "$work/normal"
 OV_PARAMS='{}' reject confirmation_required op enable
 OV_EXECUTION_SCOPE=personal reject admin_required op enable
 touch "$work/open"
@@ -135,7 +148,8 @@ assert_active 9 3 null
 FAIL_OFF=$work/normal reject swap_setup_failed op enable
 assert_active 9 3 null
 [[ ! -e $OV_SWAP_STATE_DIR/state.json ]]
-op enable | jq -e '.ok and .data.managed and .data.secure' >/dev/null
+op enable | jq -e --arg p "$work/inactive" '.ok and .data.managed and .data.secure and
+    (.data.original_areas | any(.path==$p and .was_active==false))' >/dev/null
 op enable | jq -e '.ok and .data.phase=="active"' >/dev/null
 assert_active null null 32767
 [[ $(readlink "$OV_SWAP_UNIT_DIR/hibernate.target") == /dev/null ]]
@@ -150,6 +164,7 @@ reject swap_undo_pending op enable
 op undo | jq -e '.ok and (.data.managed|not)' >/dev/null
 op undo | jq -e '.ok and (.data.managed|not)' >/dev/null
 assert_active 9 3 null
+jq -e --arg p "$work/inactive" 'has($p)|not' "$work/active" >/dev/null
 [[ $(stat -c '%d:%i' "$OV_SWAP_UNIT_DIR/hybrid-sleep.target") == "$admin_mask" ]]
 # Boot activation never revives a transient swapfile from the previous boot.
 op enable >/dev/null
@@ -164,5 +179,6 @@ assert_active null null 32767
 echo identity-normal > "$work/normal"
 op undo >/dev/null
 assert_active 9 null null
+jq -e --arg p "$work/inactive" '.[$p]==5' "$work/active" >/dev/null
 [[ ! -L $OV_SWAP_UNIT_DIR/hibernate.target && ! -e $OV_SWAP_STATE_DIR/state.json ]]
 printf 'ok - secure swap confirmation, dependencies, rollback, retry, boot, masks, identity and source priorities\n'

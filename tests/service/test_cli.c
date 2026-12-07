@@ -25,6 +25,22 @@ static void typed_options(void)
     g_object_unref(parser); g_free(encoded);
 }
 
+static void secure_swap_confirmation(void)
+{
+    gchar *args[] = { "system", "secure-swap-enable", "--confirmed" };
+    GError *error = NULL;
+    gchar *encoded = make_request(G_N_ELEMENTS(args), args, &error);
+    g_assert_no_error(error);
+    JsonParser *parser = json_parser_new();
+    g_assert_true(json_parser_load_from_data(parser, encoded, -1, &error));
+    JsonObject *root = json_node_get_object(json_parser_get_root(parser));
+    g_assert_cmpstr(json_object_get_string_member(root, "op"), ==, "system.secure-swap-enable");
+    JsonObject *params = json_object_get_object_member(root, "params");
+    g_assert_true(json_object_get_boolean_member(params, "confirmed"));
+    g_object_unref(parser);
+    g_free(encoded);
+}
+
 static void restore_policy(void)
 {
     gchar *args[] = { "repository", "restore", "--overwrite", "if-newer" };
@@ -250,6 +266,7 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/cli/typed-options", typed_options);
+    g_test_add_func("/cli/secure-swap-confirmation", secure_swap_confirmation);
     g_test_add_func("/cli/restore-policy", restore_policy);
     g_test_add_func("/cli/secret-argv-rejection", invalid_secret_argument);
     g_test_add_func("/cli/numeric-validation", numeric_rejection);

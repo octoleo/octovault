@@ -44,12 +44,51 @@ mock_table='0 4096 crypt'
 ln -sfn "$nodes/sda" "$nodes/md0/slaves/b"
 if ov_swap_node_protected 9:0; then exit 1; fi
 if ov_swap_node_protected 8:1; then exit 1; fi
+ov_swap_kernel_config() { printf '%s\n' "$mock_config"; return "$mock_config_read_status"; }
+mock_config='' mock_config_read_status=0
 if ov_swap_node_protected 250:0; then exit 1; fi
+mock_config='CONFIG_ZRAM_WRITEBACK=y'
+if ov_swap_node_protected 250:0; then exit 1; fi
+mock_config=$'# CONFIG_ZRAM_WRITEBACK is not set\nCONFIG_ZRAM_WRITEBACK=y'
+if ov_swap_node_protected 250:0; then exit 1; fi
+mock_config='# CONFIG_ZRAM_WRITEBACK is not set'
+ov_swap_node_protected 250:0
+mock_config_read_status=1
+if ov_swap_node_protected 250:0; then exit 1; fi
+mock_config_read_status=0
+ln -s missing "$nodes/zram0/backing_dev"
+if ov_swap_node_protected 250:0; then exit 1; fi
+rm "$nodes/zram0/backing_dev"
 printf 'none\n' > "$nodes/zram0/backing_dev"
 ov_swap_node_protected 250:0
 printf '/dev/sda1\n' > "$nodes/zram0/backing_dev"
 if ov_swap_node_protected 250:0; then exit 1; fi
 
+(
+    mapper_name="octovault-swap-00000000-0000-0000-0000-000000000001-00000000-0000-0000-0000-000000000002"
+    entry=$(jq -cn --arg mapper "$mapper_name" '{identity:"part:a:00000000-0000-0000-0000-000000000001",$mapper}')
+    [[ $(ov_swap_mapper_name "$entry") == "$mapper_name" ]]
+    entry=$(jq '.mapper="unrelated"' <<< "$entry")
+    if ov_swap_mapper_name "$entry"; then exit 1; fi
+    mkdir -p "$nodes/dm-0/slaves"
+    printf '8:1\n' > "$nodes/sda/sda1/dev"
+    ln -s "$nodes/sda/sda1" "$nodes/dm-0/slaves/raw"
+    printf 'CRYPT-PLAIN-%s\n' "$mapper_name" > "$nodes/dm-0/dm/uuid"
+    ov_swap_devno() {
+        case $1 in "/dev/mapper/$mapper_name") echo 254:0 ;; /dev/sda1) echo 8:1 ;; *) return 1 ;; esac
+    }
+    mock_offset=2048
+    cryptsetup() {
+        [[ $1 == status && $2 == -- && $3 == "$mapper_name" ]]
+        printf '  type: PLAIN\n  cipher: aes-xts-plain64\n  offset: %s sectors\n' "$mock_offset"
+    }
+    ov_swap_mapper_owned /dev/sda1 "$mapper_name"
+    mock_offset=0
+    if ov_swap_mapper_owned /dev/sda1 "$mapper_name"; then exit 1; fi
+    mock_offset=2048
+    printf 'CRYPT-PLAIN-another\n' > "$nodes/dm-0/dm/uuid"
+    if ov_swap_mapper_owned /dev/sda1 "$mapper_name"; then exit 1; fi
+)
 truncate -s 32M "$work/swap"
 chmod 0600 "$work/swap"
 mkswap "$work/swap" >/dev/null 2>&1

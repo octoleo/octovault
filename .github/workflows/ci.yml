@@ -144,20 +144,26 @@ jobs:
           SUITE: ${{ matrix.suite }}
         run: |
           sudo apt-get update
-          sudo apt-get install --yes autopkgtest qemu-system-x86 qemu-utils cloud-image-utils fdisk
+          sudo apt-get install --yes autopkgtest qemu-system-x86 qemu-utils cloud-image-utils genisoimage fdisk
           work=$(mktemp -d)
           # Only this new regular file is partitioned on the runner. The guest
-          # formats its partition after checking the virtual disk serial and label.
+          # formats its partitions after checking the per-run UUIDs and labels.
           truncate -s 256M "$work/swap-disk"
-          printf 'label: gpt\nsize=96MiB, name="octovault-ci", type=swap\nname="octovault-ci-safe", type=linux\n' | sfdisk "$work/swap-disk"
-          sudo autopkgtest-buildvm-ubuntu-cloud --release "$SUITE" --arch amd64 \
+          swap_id=$(cat /proc/sys/kernel/random/uuid)
+          safe_id=$(cat /proc/sys/kernel/random/uuid)
+          printf 'label: gpt\nsize=96MiB, name="octovault-ci", uuid=%s, type=swap\nname="octovault-ci-safe", uuid=%s, type=linux\n' \
+            "$swap_id" "$safe_id" | sfdisk "$work/swap-disk"
+          sudo env PYTHONUNBUFFERED=1 autopkgtest-buildvm-ubuntu-cloud --release "$SUITE" --arch amd64 \
             --cloud-image-url=https://cloud-images.ubuntu.com --no-apt-upgrade \
-            --cpus=2 --ram-size=2048 --output-dir "$work"
+            --cpus=2 --ram-size=2048 --disk-size=5G --output-dir "$work"
+          deps='@'
+          if [[ $SUITE == resolute ]]; then deps+=', systemd-cryptsetup'; fi
           printf '%s\n' 'Test-Command: bash scripts/test-secure-swap-guest.sh' \
-            'Depends: @, systemd-cryptsetup' 'Restrictions: needs-root, isolation-machine, needs-reboot, allow-stderr' > "$work/control"
+            "Depends: $deps" 'Restrictions: needs-root, isolation-machine, needs-reboot, allow-stderr' > "$work/control"
           sudo autopkgtest --override-control="$work/control" --no-built-binaries \
-            "$RUNNER_TEMP"/packages/*.deb . -- qemu --cpus=2 --ram-size=2048 --timeout-reboot=240 \
-            --qemu-options="-drive file=$work/swap-disk,if=none,id=fixture,format=raw -device virtio-blk-pci,drive=fixture,serial=octovault-ci-swap" \
+            --env="OV_TEST_SWAP_PARTUUID=$swap_id" --env="OV_TEST_SAFE_PARTUUID=$safe_id" \
+            "$RUNNER_TEMP"/packages/*.deb . -- qemu --show-boot --cpus=2 --ram-size=2048 --timeout-reboot=240 \
+            --qemu-options="-drive file=$work/swap-disk,format=raw,if=virtio,index=1" \
             "$work/autopkgtest-${SUITE}-amd64.img"
 
   authorization-integration:

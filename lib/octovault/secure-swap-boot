@@ -11,14 +11,16 @@ ov_secure_swap_lock exclusive
 [[ -f $OV_SWAP_STATE_DIR/state.json ]] || exit 0
 boot=$(ov_managed_swap_boot_id)
 case "${1:-}" in
-    --undo-for-removal)
-        ov_managed_swap_vaults_closed || { echo 'Close all Tomb vaults before removing OctoVault.' >&2; exit 1; }
-        ov_managed_swap_restore "$boot" ;;
-    '')
-        if jq -e '.phase=="undoing"' "$OV_SWAP_STATE_DIR/state.json" >/dev/null; then
-            ov_managed_swap_vaults_closed && ov_managed_swap_restore "$boot"
-        else
-            ov_managed_swap_apply "$boot"
-        fi ;;
+    --undo-for-removal) action=restore ;;
+    '') if jq -e '.phase=="undoing"' "$OV_SWAP_STATE_DIR/state.json" >/dev/null; then action=restore; else action=apply; fi ;;
     *) exit 2 ;;
 esac
+
+if [[ $action == restore ]]; then
+    ov_managed_swap_vaults_closed || { echo 'Close all Tomb vaults before restoring the original swap.' >&2; exit 1; }
+    if ov_managed_swap_restore "$boot"; then exit 0; fi
+elif ov_managed_swap_apply "$boot"; then
+    exit 0
+fi
+printf '%s\n' "${OV_SWAP_ERROR:-The secure swap operation did not complete. Its recovery journal is retained.}" >&2
+exit 1

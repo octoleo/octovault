@@ -65,15 +65,16 @@ In **Advanced options**, choose how the vault handles active system swap. **Requ
 
 Open **Settings → Manage system swap…**. Review the active devices, capacity, and any required Ubuntu kernel package. **Set up secure swap** needs management authorization and confirmation because it changes memory management for every user. Close open Tomb vaults before setup or undo.
 
-OctoVault adds compressed RAM swap and keeps verified encrypted areas active. On a supported dedicated Linux swap partition it preserves the original header and activates an encrypted mapping with a fresh random key each boot. Plaintext swapfiles are taken offline. If your only disk swap is a plaintext file, the replacement capacity comes from compressed RAM. Hibernation, hybrid sleep, and suspend-then-hibernate are unavailable while this setup is active. Ordinary suspend remains available.
+OctoVault adds compressed RAM swap and keeps verified encrypted areas active. On a supported dedicated Linux swap partition it preserves the original header and activates an encrypted mapping with a fresh random key each boot. Plaintext swapfiles are taken offline. If your only disk swap is a plaintext file, you lose that disk capacity while enrolled. The new zram device can hold the smaller of half your RAM or 4 GiB of uncompressed pages. The confirmation shows both sizes. Hibernation, hybrid sleep, and suspend-then-hibernate are unavailable while this setup is active. Ordinary suspend remains available.
 
-The same operations are available from a terminal:
+Inspect the proposed setup and enable it from a terminal.
 
 ```bash
 octovault --json system secure-swap-status
 octovault --system system secure-swap-enable --confirmed
-octovault --system system secure-swap-undo --confirmed
 ```
+
+To undo it later, run `octovault --system system secure-swap-undo --confirmed`.
 
 **Restore previous swap** in Settings restores the recorded sources and removes OctoVault’s RAM device and encrypted mappings. Previously installed or shared Ubuntu kernel modules stay installed. Encryption protects new writes. Data written to plaintext swap before setup may still exist on disk.
 
