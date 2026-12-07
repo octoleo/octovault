@@ -1,0 +1,24 @@
+#!/bin/bash -p
+# SPDX-License-Identifier: Apache-2.0
+set -Eeuo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
+cd /
+(( EUID == 0 )) || exit 1
+source /usr/lib/octovault/secure-swap-devices.sh
+source /usr/lib/octovault/secure-swap.sh
+ov_secure_swap_lock exclusive
+[[ -f $OV_SWAP_STATE_DIR/state.json ]] || exit 0
+boot=$(ov_managed_swap_boot_id)
+case "${1:-}" in
+    --undo-for-removal)
+        ov_managed_swap_vaults_closed || { echo 'Close all Tomb vaults before removing OctoVault.' >&2; exit 1; }
+        ov_managed_swap_restore "$boot" ;;
+    '')
+        if jq -e '.phase=="undoing"' "$OV_SWAP_STATE_DIR/state.json" >/dev/null; then
+            ov_managed_swap_vaults_closed && ov_managed_swap_restore "$boot"
+        else
+            ov_managed_swap_apply "$boot"
+        fi ;;
+    *) exit 2 ;;
+esac

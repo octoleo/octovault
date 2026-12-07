@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore the enrolled OctoVault secure swap configuration
+ConditionPathExists=/var/lib/octovault-secure-swap/state.json
+Wants=swap.target
+After=local-fs.target swap.target systemd-modules-load.service
+Before=octovault.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/octovault/secure-swap-boot
+UMask=0077
+LimitCORE=0
+TimeoutStartSec=5min

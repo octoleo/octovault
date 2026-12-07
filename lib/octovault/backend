@@ -25,12 +25,15 @@ OV_PARAMS=$(jq -c '.params // {}' <<<"$request")
 jq -e 'has("execution_scope") or has("scope")' <<< "$OV_PARAMS" >/dev/null &&
     ov_fail invalid_request 'Execution permissions cannot be selected in operation parameters.'
 ov_operation_lock "$OV_OP"
+source "$OV_LIB/secure-swap-devices.sh"
+source "$OV_LIB/secure-swap-support.sh"
+source "$OV_LIB/secure-swap.sh"
 source "$OV_LIB/vault.sh"
 # Inventory has independent lock rules. Safety closure and diagnostics must
 # remain available if a drive disappears during a rename. Close-triggered
 # backups queue separate jobs, which finish the rename before reading a plan.
 case "$OV_OP" in
-    vault.list|destination.list|repository.list|backup.list|diagnostic.*|vault.close) ;;
+    vault.list|destination.list|repository.list|backup.list|diagnostic.*|vault.close|system.secure-swap-*) ;;
     event.handle|event.session)
         case "$(ov_param event)" in
             screen-lock|logout|sleep|shutdown) ;;
@@ -61,6 +64,9 @@ case "$OV_OP" in
     event.*|schedule.*) ov_event_dispatch ;;
     diagnostic.list) ov_ok "$(ov_list diagnostics | jq 'sort_by(.created_at) | reverse')" ;;
     diagnostic.get) ov_load diagnostics "$(ov_require id)"; ov_ok "$OV_RECORD" ;;
+    system.secure-swap-status) ov_secure_swap_status ;;
+    system.secure-swap-enable) ov_secure_swap_enable ;;
+    system.secure-swap-undo) ov_secure_swap_undo ;;
     system.info)
         version=$(<"$OV_LIB/VERSION")
         ov_ok "$(jq -cn --arg version "$version" --arg owner "$OV_USER" --arg tomb "$(tomb --version 2>/dev/null | head -n1 || true)" --arg restic "$(restic version 2>/dev/null || true)" '{version:$version,owner:$owner,tomb:$tomb,restic:$restic}')" ;;

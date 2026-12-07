@@ -411,6 +411,7 @@ ov_vault_auth_preflight() {
 
 ov_vault_auth_check() {
     local recipient require_token reuse key=''
+    ov_vault_secure_swap "$(ov_param swap_policy)"
     recipient=$(ov_param recipient); require_token=$(ov_param require_token false); reuse=$(ov_param use_existing_key false)
     jq -e '((.require_token//false)|type=="boolean") and ((.use_existing_key//false)|type=="boolean")' <<< "$OV_PARAMS" >/dev/null ||
         ov_fail invalid_auth "The security-key and existing-key options must be true or false."
@@ -631,7 +632,7 @@ ov_vault_verify_recovery_passphrase() {
     ov_vault_temporary
     status="$OV_VAULT_TEMP_DIR/verify-gpg.status"
     install -d -m 0700 "$OV_VAULT_TEMP_DIR/verify-gpg"
-    timeout --signal=TERM --kill-after=2 30 gpg --no-options --homedir "$OV_VAULT_TEMP_DIR/verify-gpg" \
+    ov_vault_run_key_tool timeout --signal=TERM --kill-after=2 30 gpg --no-options --homedir "$OV_VAULT_TEMP_DIR/verify-gpg" \
         --batch --no-tty --pinentry-mode loopback --passphrase-fd "$OV_SECRET_FD" \
         --status-fd 3 --output /dev/null --decrypt "$key" 3> "$status" >/dev/null 2>&1 || rc=$?
     ov_secret_close
@@ -672,6 +673,22 @@ ov_vault_swap_active() {
     awk 'END { print (NR > 1 ? "true" : "false") }' /proc/swaps
 }
 
+# Hold the host's shared configuration lock while a secure-policy worker uses
+# keys. Older Tomb versions cannot recognize RAM-only zram or encrypted files.
+ov_vault_secure_swap() {
+    [[ $1 == secure ]] || return 0
+    local active=false
+    if [[ $# == 2 ]]; then
+        active=$(ov_vault_swap_active) || ov_fail swap_status_failed "Could not read the system's active swap devices."
+    fi
+    ov_secure_swap_guard || ov_fail secure_swap_required 'OctoVault could not verify every active swap area. Open Settings and set up secure swap before continuing.'
+    if [[ $active == true ]]; then
+        local -n verified_args=$2
+        # shellcheck disable=SC2034 # Set the caller's argument array via nameref.
+        verified_args=(--ignore-swap)
+    fi
+}
+
 # Save the first choice under the operation lock, before migration or unlock
 # loads and updates the vault record. A stale dialog cannot replace a decision.
 ov_vault_remember_swap() {
@@ -680,7 +697,7 @@ ov_vault_remember_swap() {
     ov_load vaults "$id"
     record=$OV_RECORD
     choice=$(ov_param swap_policy)
-    case $choice in ignore|disable) ;; *) ov_fail invalid_swap_policy "Choose whether to ignore or disable swap." ;; esac
+    case $choice in ignore|disable|secure) ;; *) ov_fail invalid_swap_policy "Choose a supported swap policy." ;; esac
     policy=$(ov_vault_field "$record" swap_policy)
     if [[ ${policy:-ask} != ask ]]; then
         [[ $policy == "$choice" ]] || ov_fail swap_policy_changed "This vault's swap setting changed. Reopen the dialog to use the saved setting."
@@ -696,7 +713,11 @@ ov_vault_swap_options() {
     local policy=$1 active
     local -n options=$2
     options=()
-    case $policy in ask|ignore|disable) ;; *) ov_fail invalid_swap_policy "Choose a supported swap policy." ;; esac
+    case $policy in
+        secure) ov_vault_secure_swap "$policy" "$2"; return ;;
+        ask|ignore|disable) ;;
+        *) ov_fail invalid_swap_policy "Choose a supported swap policy." ;;
+    esac
     active=$(ov_vault_swap_active) || ov_fail swap_status_failed "Could not read the system's active swap devices."
     [[ $active == true ]] || return 0
     case $policy in
@@ -726,7 +747,7 @@ ov_vault_validate_record() {
     jq -e '(.name|type=="string" and length>0 and length<=200) and
       (.file|type=="string") and (.key_file|type=="string") and
       (.auth|IN("key","gpg","image","text")) and
-      (.swap_policy == null or (.swap_policy|IN("ask","ignore","disable"))) and
+      (.swap_policy == null or (.swap_policy|IN("ask","ignore","disable","secure"))) and
       (.open_on|IN("manual","login","drive","token")) and
       ((.prompt_after_unlock//false)|type=="boolean") and ((.prompt_after_resume//false)|type=="boolean") and
       (.close_on|type=="array" and all(.[];IN("screen-lock","logout","sleep","shutdown"))) and
@@ -746,6 +767,13 @@ ov_vault_validate_record() {
     done < <(jq -r '.hooks.after_close // empty' <<< "$record")
 }
 
+# GnuPG may launch a persistent agent. The worker keeps its swap lock while
+# this command runs; the agent and Tomb's children must never inherit it.
+ov_vault_run_key_tool() (
+    if [[ -n ${OV_SECURE_SWAP_FD:-} ]]; then exec {OV_SECURE_SWAP_FD}>&-; fi
+    "$@"
+)
+
 # The immutable pinentry adapter reads a seekable inherited FD, never argv.
 ov_vault_tomb() {
     local password=${OV_VAULT_PASSWORD:-} rc=0 backend
@@ -764,12 +792,12 @@ ov_vault_tomb() {
         ov_secret_fd "$password"
         if [[ -n ${OV_VAULT_OLD_PASSWORD:-} ]]; then ov_old_secret_fd "$OV_VAULT_OLD_PASSWORD"; fi
         OV_TOMB_TMP="$OV_VAULT_TEMP_DIR" GNUPGHOME="$OV_VAULT_TEMP_DIR/gnupg" OV_TOMB_ENGINE="${OV_VAULT_ENGINE_MOUNT:-}" PATH="$OV_VAULT_TEMP_DIR/pinentry:/usr/sbin:/usr/bin:/sbin:/bin" DISPLAY='' WAYLAND_DISPLAY='' OV_PINENTRY_RAW=1 SUDO_USER="$OV_USER" SUDO_UID="$OV_UID" SUDO_GID="$(id -g "$OV_USER")" \
-            HOME="$OV_HOME" "${command[@]}" "$@" >&2 || rc=$?
+            HOME="$OV_HOME" ov_vault_run_key_tool "${command[@]}" "$@" >&2 || rc=$?
         ov_secret_close
         return "$rc"
     fi
     OV_TOMB_TMP="$OV_VAULT_TEMP_DIR" GNUPGHOME="$OV_VAULT_TEMP_DIR/gnupg" OV_TOMB_ENGINE="${OV_VAULT_ENGINE_MOUNT:-}" SUDO_USER="$OV_USER" SUDO_UID="$OV_UID" SUDO_GID="$(id -g "$OV_USER")" HOME="$OV_HOME" \
-        "${command[@]}" "$@" >&2
+        ov_vault_run_key_tool "${command[@]}" "$@" >&2
 }
 
 ov_vault_password() {
@@ -914,6 +942,7 @@ ov_vault_open_record() {
     id=$(ov_vault_field "$record" id)
     mountpoint=$(ov_vault_field "$record" mountpoint)
     if ov_vault_is_open "$record"; then
+        ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)"
         if ! ov_vault_mount_safe "$(ov_vault_active_mount "$record")" || ! ov_vault_mount_safe "$mountpoint"; then
             ov_fail unsafe_mount "The vault mount lacks required protections."
         fi
@@ -1021,6 +1050,7 @@ ov_vault_create() {
     [[ $auth == key || $auth == gpg || $auth == image || $auth == text ]] || ov_fail invalid_auth "Choose a supported protection method."
     size=$(ov_vault_mib "$(ov_require size_gb)")
     [[ ! -e $file && ! -L $file ]] || ov_fail exists "A file already exists at the selected container path."
+    ov_vault_secure_swap "$(ov_param swap_policy)"
     ov_vault_password
     [[ $auth == gpg || -n $OV_VAULT_PASSWORD ]] || ov_fail password_required "Enter the passphrase that protects this vault's key."
     if [[ $reuse == true ]]; then
@@ -1115,7 +1145,8 @@ ov_vault_create() {
     ov_failure_retain "$OV_ROOT/vaults/$id.json"
     ov_save vaults "$id" "$recovery_record"
     ov_progress initialize "Initializing the vault filesystem" 65
-    ov_vault_tomb_keyed "$locking_record" lock "$file" || ov_fail initialize_failed "The vault could not be initialized; its container, encrypted key and recovery record were retained."
+    if [[ $policy != secure ]]; then swap_args=(); fi
+    ov_vault_tomb_keyed "$locking_record" lock "$file" "${swap_args[@]}" || ov_fail initialize_failed "The vault could not be initialized; its container, encrypted key and recovery record were retained."
     ov_vault_unpin "$record" || ov_fail cleanup_failed "The new vault was initialized but its temporary container reference remains attached."
     recovery_record=$(jq '.creation_state="ready"' <<< "$recovery_record")
     ov_save vaults "$id" "$recovery_record"
@@ -1142,6 +1173,7 @@ ov_vault_import() {
     file=$(ov_vault_field "$record" file); key=$(ov_vault_field "$record" key_file)
     [[ -f $file && -f $key ]] || ov_fail invalid_path "The existing container and key must both be regular files."
     if [[ $(ov_vault_field "$record" require_token) == true ]]; then
+        ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)"
         ov_vault_auth_preflight "$(ov_vault_field "$record" recipient)" true "$key"
         record=$(jq --arg recipient "$OV_VAULT_AUTH_RECIPIENT" '.recipient=$recipient' <<< "$record")
     fi
@@ -1179,14 +1211,19 @@ ov_vault_update() {
     ov_vault_validate_record "$record"
     ov_vault_user_path "$(ov_vault_field "$record" key_file)" >/dev/null
     if jq -e 'has("fido2") and .fido2 != null' <<< "$OV_PARAMS" >/dev/null; then
+        ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)"
         ov_vault_verify_recovery_passphrase "$record"
     fi
     if [[ $(ov_vault_field "$record" require_token) == true ]] &&
         jq -e 'has("key_file") or has("auth") or has("recipient") or has("require_token")' <<< "$OV_PARAMS" >/dev/null; then
+        ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)"
         ov_vault_auth_preflight "$(ov_vault_field "$record" recipient)" true "$(ov_vault_field "$record" key_file)"
         record=$(jq --arg recipient "$OV_VAULT_AUTH_RECIPIENT" '.recipient=$recipient' <<< "$record")
     fi
-    if [[ $scripts != '{}' ]]; then ov_vault_install_scripts "$record" "$scripts"; fi
+    if [[ $scripts != '{}' ]]; then
+        ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)"
+        ov_vault_install_scripts "$record" "$scripts"
+    fi
     ov_save vaults "$id" "$record"
     ov_ok "$(ov_vault_status "$record")"
 }
@@ -1292,6 +1329,8 @@ ov_vault_rename() {
 
 ov_vault_change_password() {
     local record=$1 auth key new_password recipient token_key rc=0
+    local -a swap_args=()
+    ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)" swap_args
     auth=$(ov_vault_field "$record" auth); key=$(ov_vault_field "$record" key_file)
     ov_vault_password; ov_vault_temporary
     if [[ $auth == gpg ]]; then
@@ -1321,7 +1360,7 @@ ov_vault_change_password() {
     ov_vault_plain_key "$record"
     OV_VAULT_PASSWORD=$new_password
     OV_OLD_KEY_PATH=$OV_VAULT_MATERIALIZED_KEY; export OV_OLD_KEY_PATH
-    ov_vault_tomb passwd -k "$OV_VAULT_MATERIALIZED_KEY" || ov_fail password_failed "The passphrase could not be updated; the original key is unchanged."
+    ov_vault_tomb passwd -k "$OV_VAULT_MATERIALIZED_KEY" "${swap_args[@]}" || ov_fail password_failed "The passphrase could not be updated; the original key is unchanged."
     case $auth in
         image)
             ov_vault_image_embed "$OV_VAULT_MATERIALIZED_KEY" "$key" "$OV_VAULT_TEMP_DIR/rewrapped.jpg" || ov_fail key_failed "Could not update the image; the original remains unchanged."
@@ -1341,6 +1380,8 @@ ov_vault_change_password() {
 
 ov_vault_replace_key() {
     local record=$1 new_key auth key new_password rc=0
+    local -a swap_args=()
+    ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)" swap_args
     ov_vault_require_closed "$record"
     new_key=$(ov_vault_user_path "$(ov_require new_key_file)")
     [[ -f $new_key ]] || ov_fail not_found "The replacement key file was not found."
@@ -1355,18 +1396,18 @@ ov_vault_replace_key() {
         if [[ $(ov_vault_field "$record" require_token) == true ]]; then
             ov_vault_read_token_key "$record"
             printf '%s' "$OV_VAULT_TOKEN_KEY" | base64 --decode |
-                ov_vault_tomb --unsafe setkey cleartext "$OV_VAULT_CONTAINER_ALIAS" -k "$new_material" || rc=$?
+                ov_vault_tomb --unsafe setkey cleartext "$OV_VAULT_CONTAINER_ALIAS" -k "$new_material" "${swap_args[@]}" || rc=$?
             unset OV_VAULT_TOKEN_KEY
         else
             ov_as_user gpg --no-options --decrypt -- "$key" |
-                ov_vault_tomb --unsafe setkey cleartext "$OV_VAULT_CONTAINER_ALIAS" -k "$new_material" || rc=$?
+                ov_vault_tomb --unsafe setkey cleartext "$OV_VAULT_CONTAINER_ALIAS" -k "$new_material" "${swap_args[@]}" || rc=$?
         fi
     else
         [[ -n $OV_VAULT_OLD_PASSWORD ]] || ov_fail password_required "Provide the current key passphrase."
         new_password=$OV_VAULT_PASSWORD; OV_VAULT_PASSWORD=$OV_VAULT_OLD_PASSWORD
         ov_vault_plain_key "$record"; OV_VAULT_PASSWORD=$new_password
         OV_OLD_KEY_PATH=$OV_VAULT_MATERIALIZED_KEY; export OV_OLD_KEY_PATH
-        ov_vault_tomb setkey "$OV_VAULT_MATERIALIZED_KEY" "$OV_VAULT_CONTAINER_ALIAS" -k "$new_material" || rc=$?
+        ov_vault_tomb setkey "$OV_VAULT_MATERIALIZED_KEY" "$OV_VAULT_CONTAINER_ALIAS" -k "$new_material" "${swap_args[@]}" || rc=$?
     fi
     ((rc==0)) || ov_fail key_failed "The key could not be replaced. The saved configuration has not changed."
     ov_vault_unpin "$record" || ov_fail cleanup_failed "The key changed but its temporary container reference remains attached."
@@ -1377,6 +1418,7 @@ ov_vault_replace_key() {
 
 ov_vault_export_key() {
     local record=$1 output format cipher key generated
+    ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)"
     output=$(ov_vault_user_path "$(ov_require output)"); format=$(ov_param format key)
     [[ ! -e $output || $format == image ]] || ov_fail exists "The export destination already exists."
     ov_vault_password
@@ -1397,7 +1439,7 @@ ov_vault_export_key() {
             ov_vault_publish "$OV_VAULT_TEMP_DIR/export.txt" "$output" || ov_fail export_failed "Could not save the cloaked key."
             ;;
         qr)
-            (cd "$OV_VAULT_TEMP_DIR" && tomb --no-color engrave -k "$key") >&2 || ov_fail export_failed "Could not generate the QR code; check qrencode is installed."
+            (cd "$OV_VAULT_TEMP_DIR" && ov_vault_run_key_tool tomb --no-color engrave -k "$key") >&2 || ov_fail export_failed "Could not generate the QR code; check qrencode is installed."
             generated="$OV_VAULT_TEMP_DIR/$(basename -- "$key").qr.png"
             ov_vault_publish "$generated" "$output" || ov_fail export_failed "Could not save the QR image."
             ;;
@@ -1615,6 +1657,7 @@ ov_migration_add() {
     local id record source relative staging migration migration_id mountpoint protected mounts
     local OV_EVENT_RUNNING=1 password_loaded=false
     id=$(ov_require id); ov_load vaults "$id"; record=$OV_RECORD
+    ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)"
     source=$(ov_vault_user_path "$(ov_require source)"); relative=$(ov_vault_relative "$(ov_require relative)")
     [[ $source == "$OV_HOME/"* && $source != "$OV_HOME/.local/share/octovault"* ]] ||
         ov_fail invalid_source "Native folder mappings must be inside your home directory."
@@ -1684,7 +1727,10 @@ ov_migration_recover() {
             ;;
     esac
     case $action in
-        resume) local OV_EVENT_RUNNING=1; ov_vault_password; ov_migration_finish "$record" "$migration"; ov_ok "$OV_MIGRATION" ;;
+        resume)
+            local OV_EVENT_RUNNING=1
+            ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)"
+            ov_vault_password; ov_migration_finish "$record" "$migration"; ov_ok "$OV_MIGRATION" ;;
         rollback)
             source=$(jq -r .source <<< "$migration"); staging=$(jq -r .staging <<< "$migration")
             [[ $stage == prepared || $stage == staged || $stage == copied ]] ||
@@ -1771,8 +1817,10 @@ ov_vault_dispatch() {
                     rm -f -- "$OV_ROOT/vaults/$id.json"; ov_ok '{"removed":true,"files_preserved":true}' ;;
                 vault.resize)
                     ov_vault_require_closed "$record"
+                    local -a swap_args=()
+                    ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)" swap_args
                     size=$(ov_vault_mib "$(ov_require size_gb)"); ov_vault_password
-                    ov_vault_tomb_keyed "$record" resize "$(ov_vault_field "$record" file)" -s "$size" || ov_fail resize_failed "The vault could not be resized."
+                    ov_vault_tomb_keyed "$record" resize "$(ov_vault_field "$record" file)" -s "$size" "${swap_args[@]}" || ov_fail resize_failed "The vault could not be resized."
                     ov_vault_unpin "$record" || ov_fail cleanup_failed "The vault was resized but its temporary container reference remains attached."
                     record=$(jq --arg size "$(ov_param size_gb)" --arg time "$(ov_now)" '.size_gb=$size | .updated_at=$time' <<< "$record")
                     ov_save vaults "$id" "$record"; ov_ok "$(ov_vault_status "$record")" ;;
@@ -1780,10 +1828,12 @@ ov_vault_dispatch() {
                 vault.setkey) ov_vault_replace_key "$record" ;;
                 vault.key-export) ov_vault_export_key "$record" ;;
                 vault.index)
+                    ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)"
                     ov_vault_is_open "$record" || ov_fail locked "Open the vault before indexing."
                     ov_vault_index_or_search "$record" index >&2 || ov_fail index_failed "Vault indexing failed."
                     ov_ok '{"indexed":true}' ;;
                 vault.search)
+                    ov_vault_secure_swap "$(ov_vault_field "$record" swap_policy)"
                     ov_vault_is_open "$record" || ov_fail locked "Open the vault before searching."
                     result=$(ov_vault_index_or_search "$record" search "$(ov_require query)" 2>/dev/null) || ov_fail search_failed "The vault indexes could not be searched."
                     ov_ok "$(jq -n --arg results "$result" '{results:$results}')" ;;

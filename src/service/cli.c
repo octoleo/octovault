@@ -41,6 +41,7 @@ static void usage(void)
          "For --auth image, --image-source FILE selects a cover image; its original is preserved.\n"
          "For a YubiKey use --auth gpg --recipient FINGERPRINT --require-token.\n"
          "Use vault auth-check with --recipient and --require-token to test authentication before creation.\n"
+         "Use system secure-swap-status to inspect swap. With --system, secure-swap-enable or secure-swap-undo requires --confirmed.\n"
          "Use diagnostic list or diagnostic get --id ID to inspect saved failure details.\n"
          "Use access status to inspect permissions; access grant|revoke --user LOGIN changes personal access.\n"
          "Approved personal access is used automatically. Use --system for administrator-managed resources.\n"
@@ -136,7 +137,7 @@ static gchar *make_request(int argc, char **argv, GError **error)
     const gchar *groups[] = { "vault", "migration", "destination", "repository", "backup", "schedule", "event", "system", "diagnostic", "access", NULL };
     if (!in_list(argv[0], groups)) { g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Unknown operation group."); return NULL; }
     JsonObject *params = json_object_new();
-    const gchar *boolean_keys[] = { "force", "force_close", "read_data", "dry_run", "one_file_system", "on_battery", "metered", "use_existing_key", "require_token", NULL };
+    const gchar *boolean_keys[] = { "confirmed", "force", "force_close", "read_data", "dry_run", "one_file_system", "on_battery", "metered", "use_existing_key", "require_token", NULL };
     const gchar *number_keys[] = { "size_gb", "port", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "boot_delay_sec", "idle_sec", "idle_seconds", "upload_limit", "download_limit", "duration_seconds", NULL };
     const gchar *array_keys[] = { "sources", "excludes", "include", "close_on", NULL };
     for (int i = 2; i < argc; i++) {

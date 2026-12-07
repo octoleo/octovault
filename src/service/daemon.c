@@ -472,7 +472,7 @@ static void submit_authorized(Pending *p)
 static gboolean config_read(const gchar *op)
 {
     const gchar *allowed[] = { "vault.list", "vault.get", "destination.list", "destination.get",
-        "repository.list", "repository.get", "backup.list", "backup.get", "backup.history", "migration.list", "system.info",
+        "repository.list", "repository.get", "backup.list", "backup.get", "backup.history", "migration.list", "system.info", "system.secure-swap-status",
         "diagnostic.list", "diagnostic.get", "vault.auth-check", NULL };
     for (guint i = 0; allowed[i]; i++) if (g_str_equal(op, allowed[i])) return TRUE;
     return FALSE;

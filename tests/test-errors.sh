@@ -66,7 +66,7 @@ printf 'ok - only validated authentication session fields reach user programs\n'
 # Exercise the actual backend dispatcher with an isolated account-state setup.
 # Invalid unused GPG session hints must not block the diagnostic/recovery UI.
 mkdir "$WORK/lib" "$WORK/dispatcher"
-cp "$PROJECT/lib/octovault/"{common,vault,backup,events}.sh "$WORK/lib/"
+cp "$PROJECT/lib/octovault/"{common,vault,backup,events,secure-swap,secure-swap-devices,secure-swap-support}.sh "$WORK/lib/"
 cat >> "$WORK/lib/common.sh" <<'INIT'
 ov_init() {
     OV_ROOT=$OV_TEST_ROOT

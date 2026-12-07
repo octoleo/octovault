@@ -19,6 +19,20 @@ octovault \- manage encrypted local vaults and independent backups
 .B job
 .BR get | cancel
 .I ID
+.SH SECURE SWAP
+.B octovault system secure-swap-status
+shows active swap areas and their protection.
+.B octovault --system system secure-swap-enable --confirmed
+enrolls the host after administrator authorization.
+.B octovault --system system secure-swap-undo --confirmed
+restores the previous setup. Close all Tomb vaults before changing swap.
+.PP
+Managed swap uses compressed RAM, keeps verified encrypted areas and activates
+eligible dedicated swap partitions under per-boot encryption. Plaintext
+swapfiles stay offline and hibernation is unavailable while enrolled.
+The vault option
+.B --swap-policy secure
+requires verified swap whenever the vault handles keys.
 .SH DESCRIPTION
 OctoVault provides a terminal client for the same authorized service used by
 its native GNOME application. Run as your regular account. The client starts

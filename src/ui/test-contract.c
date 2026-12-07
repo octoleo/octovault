@@ -153,12 +153,12 @@ static void test_vault_swap_policy(void)
     const char *setup[]={"vault.create","vault.import","vault.update"};
     for(guint i=0;i<G_N_ELEMENTS(setup);i++){
         g_assert_true(advanced_field(setup[i],"swap_policy"));
-        g_assert_cmpstr(find_spec(specifications(setup[i]),"swap_policy")->options,==,"ask|ignore|disable");
+        g_assert_cmpstr(find_spec(specifications(setup[i]),"swap_policy")->options,==,"ask|secure|ignore|disable");
     }
     const char *unlock[]={"vault.open","migration.add","migration.recover"};
     for(guint i=0;i<G_N_ELEMENTS(unlock);i++){
         g_assert_false(advanced_field(unlock[i],"swap_policy"));
-        g_assert_cmpstr(find_spec(specifications(unlock[i]),"swap_policy")->options,==,"ignore|disable");
+        g_assert_cmpstr(find_spec(specifications(unlock[i]),"swap_policy")->options,==,"secure|ignore|disable");
     }
     JsonObject *record=json_object_new();
     g_assert_false(vault_needs_swap_choice(record));
@@ -166,9 +166,62 @@ static void test_vault_swap_policy(void)
     g_assert_true(vault_needs_swap_choice(record));
     json_object_set_string_member(record,"swap_policy","ignore");
     g_assert_false(vault_needs_swap_choice(record));
+    json_object_set_string_member(record,"swap_policy","secure");
+    g_assert_false(vault_needs_swap_choice(record));
+    App app={0};
+    g_assert_true(access_can(&app,"system.secure-swap-status"));
+    const char *changes[]={"system.secure-swap-enable","system.secure-swap-undo"};
+    for(guint i=0;i<G_N_ELEMENTS(changes);i++){
+        g_assert_false(access_can(&app,changes[i]));
+        const Spec *consent=find_spec(specifications(changes[i]),"confirmed");
+        g_assert_nonnull(consent);
+        g_assert_true(consent->required);
+        g_assert_null(consent->options);
+        g_assert_cmpstr(consent->kind,==,"boolean");
+    }
     json_object_set_string_member(record,"swap_policy","ask");
     g_assert_true(vault_needs_swap_choice(record));
     json_object_unref(record);
+}
+
+static void test_native_secure_swap_confirmation(void)
+{
+    if(!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")){g_test_skip("Run under Xvfb for the swap setup form.");return;}
+    if(!g_test_subprocess()){
+        g_test_trap_subprocess(NULL,20*G_USEC_PER_SEC,0);g_test_trap_assert_passed();return;
+    }
+    gtk_init();adw_init();
+    App app={0};
+    app.window=GTK_WINDOW(gtk_window_new());app.access_button=gtk_button_new();
+    app.access_label=GTK_LABEL(gtk_label_new(NULL));app.access_hint=GTK_LABEL(gtk_label_new(NULL));
+    JsonNode *state=parse_json("{\"available\":true,\"authorized\":true,\"delegated_personal\":true,\"scope\":\"personal\",\"capabilities\":[\"system.secure-swap-enable\",\"system.secure-swap-undo\"]}",NULL);
+    JsonNode *status=parse_json("{\"managed\":false,\"secure\":false,\"confirmed\":true,\"areas\":[{\"path\":\"/swapfile\",\"type\":\"file\",\"security\":\"unverified\"}]}",NULL);
+    for(guint i=0;i<2;i++){
+        JsonObject *grant=json_node_get_object(state);
+        json_object_set_string_member(grant,"scope","personal");access_apply(&app,grant);
+        json_object_set_boolean_member(json_node_get_object(status),"managed",i!=0);
+        secure_swap_status_window(&app,status);
+        GListModel *windows=gtk_window_get_toplevels();
+        GtkWindow *review=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);
+        GtkWidget *buttons=gtk_widget_get_last_child(gtk_window_get_child(review));
+        g_signal_emit_by_name(gtk_widget_get_last_child(buttons),"clicked");g_object_unref(review);
+        GtkWindow *window=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);
+        Form *form=g_object_get_data(G_OBJECT(window),"form");g_assert_nonnull(form);
+        g_assert_cmpstr(form->operation,==,i?"system.secure-swap-undo":"system.secure-swap-enable");
+        g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(form->authorize)),==,"Authorize management");
+        g_assert_false(gtk_widget_get_sensitive(form->submit));
+        json_object_set_string_member(grant,"scope","system");access_apply(&app,grant);
+        g_assert_true(gtk_widget_get_sensitive(form->submit));
+        Field *consent=find_field(form,"confirmed");g_assert_nonnull(consent);
+        g_assert_false(gtk_check_button_get_active(GTK_CHECK_BUTTON(consent->widget)));
+        gboolean accepted=TRUE;JsonObject *params=form_parameters(form,&accepted);
+        g_assert_false(accepted);json_object_unref(params);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(consent->widget),TRUE);
+        params=form_parameters(form,&accepted);g_assert_true(accepted);g_assert_true(boolean(params,"confirmed"));
+        g_assert_cmpuint(json_object_get_size(params),==,1);json_object_unref(params);
+        gtk_window_destroy(window);g_object_unref(window);
+    }
+    json_node_free(state);json_node_free(status);
 }
 
 static void test_guided_creation_fields(void)
@@ -794,6 +847,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/openpgp-card-selection", test_openpgp_card_selection);
     g_test_add_func("/ui/usable-encryption-keys", test_usable_encryption_keys);
     g_test_add_func("/ui/vault-swap-policy", test_vault_swap_policy);
+    g_test_add_func("/ui/native-secure-swap-confirmation",test_native_secure_swap_confirmation);
     g_test_add_func("/ui/guided-creation-fields", test_guided_creation_fields);
     g_test_add_func("/ui/guided-creation-validation", test_guided_creation_validation);
     g_test_add_func("/ui/decimal-size-serialization", test_decimal_size_serialization);
