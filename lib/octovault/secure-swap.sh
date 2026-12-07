@@ -353,6 +353,48 @@ ov_managed_swap_off() {
     case $rc in 0) ov_managed_swap_can_drain "$path" && swapoff -- "$path" ;; 1) return 0 ;; *) return 1 ;; esac
 }
 
+ov_managed_swap_hot_remove() {
+    printf '%s\n' "$1" >/sys/class/zram-control/hot_remove
+}
+
+# swapoff can wake a udev worker that briefly holds the block device open.
+# Each kernel removal attempt checks the same boot's journaled disk sequence,
+# RAM backing and swap signature again. Udev's database is a metadata lookup
+# through sysfs; fall back to a targeted read-only probe only if needed.
+ov_managed_swap_remove_zram() {
+    local node=$1 path=$2 id=$3 seq=$4 uuid=$5 attempt properties current size
+    for ((attempt=1; attempt<=8; ++attempt)); do
+        udevadm settle --timeout=1 >/dev/null 2>&1 || :
+        [[ -e $node ]] || return 0
+        [[ -r $node/diskseq && $(<"$node/diskseq") == "$seq" && -r $node/disksize ]] ||
+            { ov_managed_swap_error 'The zram instance changed during removal. Its replacement was left intact.'; return 1; }
+        size=$(<"$node/disksize")
+        [[ $size =~ ^[0-9]+$ ]] || return 1
+        if ! ov_swap_zram_memory_only "$node"; then
+            # A failed setup can leave an uninitialised device on a kernel
+            # whose writeback setting cannot be verified.
+            [[ $size == 0 && ! -e $node/backing_dev && ! -L $node/backing_dev ]] ||
+                { ov_managed_swap_error 'The zram backing changed during removal.'; return 1; }
+        fi
+        if [[ $size != 0 ]]; then
+            properties=$(udevadm info --query=property --path="$node" 2>/dev/null) || properties=''
+            current=$(awk -F= '$1=="ID_FS_UUID" {print $2}' <<<"$properties")
+            if [[ -z $current ]]; then
+                current=$(blkid -p -s UUID -o value "$path" 2>/dev/null) || current=''
+            fi
+            # A crash after setting disksize but before mkswap leaves an
+            # entirely unwritten device; other unrecognised contents are kept.
+            if [[ $current != "$uuid" ]]; then
+                [[ -z $current && -r $node/mm_stat && $(awk '{print $1}' "$node/mm_stat") == 0 ]] ||
+                    { ov_managed_swap_error 'The zram signature changed during removal. Its contents were left intact.'; return 1; }
+            fi
+        fi
+        if ov_managed_swap_hot_remove "$id" 2>/dev/null; then return 0; fi
+        if ((attempt < 8)); then sleep 0.25; fi
+    done
+    ov_managed_swap_error 'The managed zram device is still busy or unavailable. Its recovery journal is retained. Retry Undo secure swap after the device is released.'
+}
+
 # hot_add reserves a new device; it never repurposes an existing /dev/zramN.
 # Record its per-boot kernel sequence first, before setting size or formatting.
 ov_managed_swap_zram() {
@@ -396,8 +438,7 @@ ov_managed_swap_zram() {
     [[ -z $current || $current == "$uuid" ]] || return 1
     if [[ $action == remove ]]; then
         ov_managed_swap_off "$path" || return 1
-        # hot_remove resets and removes this instance atomically inside the kernel.
-        printf '%s\n' "$id" >/sys/class/zram-control/hot_remove
+        ov_managed_swap_remove_zram "$node" "$path" "$id" "$seq" "$uuid"
         return
     fi
     if [[ -z $current ]]; then
