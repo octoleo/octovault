@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -47,7 +48,7 @@ int main(int argc, char **argv)
     if (!secret) return 1;
     (void)mlock(secret, size + 2);
     struct rlimit zero = {0, 0};
-    (void)setrlimit(RLIMIT_CORE, &zero);
+    if (setrlimit(RLIMIT_CORE, &zero) || prctl(PR_SET_DUMPABLE, 0)) { free(secret); return 1; }
     if (pread((int)fd, secret, size, 0) != (ssize_t)size || memchr(secret, '\n', size) || memchr(secret, '\r', size)) {
         explicit_bzero(secret, size + 2); free(secret); return 2;
     }
@@ -64,7 +65,7 @@ int main(int argc, char **argv)
     pid_t child = forkpty(&master, NULL, &terminal, NULL);
     if (child < 0) { explicit_bzero(secret, size + 2); free(secret); return 1; }
     if (!child) {
-        close((int)fd);
+        if (close_range(3, ~0U, 0)) _exit(126);
         unsetenv("OV_SECRET_FD"); unsetenv("OV_OLD_SECRET_FD");
         explicit_bzero(secret, size + 2);
         setenv("LC_ALL", "C", 1);

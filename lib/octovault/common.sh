@@ -225,15 +225,36 @@ ov_credential_get() {
     [[ -f $OV_ROOT/credentials/$1.cred && ! -L $OV_ROOT/credentials/$1.cred ]] || ov_fail credential_missing 'The encrypted credential is unavailable.'
     systemd-creds decrypt --name="$1" "$OV_ROOT/credentials/$1.cred" - 2>/dev/null || ov_fail credential_error 'Cannot unlock the stored credential on this installation. Restore it using your recovery information.'
 }
-ov_secret_fd() {
-    local file
-    install -d -m 0700 /run/octovault
-    file=$(mktemp /run/octovault/.secret.XXXXXX) || ov_fail credential_error 'Cannot allocate secret input.'
-    chmod 0600 "$file"
-    printf '%s' "$1" >"$file"
-    exec {OV_SECRET_FD}<"$file"
-    rm -f -- "$file"
+# Allocate the seekable input required by Tomb's pinentry and carrier readers.
+# Only an empty inode ever has a name. A terminated writer leaves no plaintext
+# directory entry. Some containers mount /run on disk, so check the filesystem.
+ov_secret_allocate() {
+    local -n result_fd=$1
+    local directory=/run/octovault file
+    install -d -m 0700 "$directory"
+    if [[ $(stat -f -c %t -- "$directory") != 1021994 ]]; then
+        directory=/dev/shm
+        [[ $(stat -f -c %t -- "$directory") == 1021994 ]] ||
+            ov_fail credential_error 'A private memory-backed passphrase input is unavailable.'
+    fi
+    file=$(mktemp "$directory/.octovault-secret.XXXXXXXX") ||
+        ov_fail credential_error 'Cannot allocate private passphrase input.'
+    local fd
+    if ! exec {fd}<>"$file"; then
+        rm -f -- "$file"
+        ov_fail credential_error 'Cannot open private passphrase input.'
+    fi
+    rm -f -- "$file" || ov_fail credential_error 'Cannot detach private passphrase input.'
+    # shellcheck disable=SC2034 # This nameref sets the caller's descriptor.
+    result_fd=$fd
+}
+ov_secret_empty_fd() {
+    ov_secret_allocate OV_SECRET_FD
     export OV_SECRET_FD
+}
+ov_secret_fd() {
+    ov_secret_empty_fd
+    printf '%s' "$1" >"/proc/self/fd/$OV_SECRET_FD"
 }
 ov_secret_close() {
     if [[ ${OV_SECRET_FD-} =~ ^[0-9]+$ ]]; then exec {OV_SECRET_FD}<&-; fi
@@ -241,13 +262,8 @@ ov_secret_close() {
     unset OV_SECRET_FD OV_OLD_SECRET_FD OV_OLD_KEY_PATH
 }
 ov_old_secret_fd() {
-    local file
-    install -d -m 0700 /run/octovault
-    file=$(mktemp /run/octovault/.secret.XXXXXX) || ov_fail credential_error 'Cannot allocate old secret input.'
-    chmod 0600 "$file"
-    printf '%s' "$1" >"$file"
-    exec {OV_OLD_SECRET_FD}<"$file"
-    rm -f -- "$file"
+    ov_secret_allocate OV_OLD_SECRET_FD
+    printf '%s' "$1" >"/proc/self/fd/$OV_OLD_SECRET_FD"
     export OV_OLD_SECRET_FD
 }
 ov_validate_path() {
