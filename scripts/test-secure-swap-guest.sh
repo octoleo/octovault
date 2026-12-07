@@ -17,8 +17,22 @@ state=/var/lib/octovault-swap-integration
 backend=/usr/libexec/octovault/backend
 external=/dev/mapper/ovcisafe
 swap_op() {
-    jq -cn --arg op "system.secure-swap-$1" --argjson confirmed "${2:-true}" \
-        '{op:$op,params:{confirmed:$confirmed}}' | "$backend" 0 system
+    local request response rc=0
+    request=$(jq -cn --arg op "system.secure-swap-$1" --argjson confirmed "${2:-true}" \
+        '{op:$op,params:{confirmed:$confirmed}}')
+    # Capture a trace only of the test VM's machine-wide swap operation. This
+    # path never carries vault credentials. Print it for unexpected failures.
+    response=$(bash -px "$backend" 0 system <<<"$request" 2>"$state/swap-operation.log") || rc=$?
+    if ((rc != 0)); then
+        printf '%s\n' "$response" >&2
+        if ! jq -e '.error.code | IN("confirmation_required","vault_open")' <<<"$response" >/dev/null; then
+            swapon --show >&2
+            lsblk -o NAME,TYPE,FSTYPE,PARTTYPE,MOUNTPOINTS >&2
+            tail -n 300 "$state/swap-operation.log" >&2
+        fi
+    fi
+    printf '%s\n' "$response"
+    return "$rc"
 }
 current_swaps() {
     local name priority
@@ -90,7 +104,10 @@ check_vault() {
 }
 case ${AUTOPKGTEST_REBOOT_MARK:-} in
     '')
-        [[ -z $(wipefs --noheadings -o TYPE "$part") && -z $(wipefs --noheadings -o TYPE "$safe_part") ]]
+        for target in "$part" "$safe_part"; do
+            signatures=$(wipefs --noheadings --output TYPE -- "$target")
+            [[ -z $signatures ]]
+        done
         mkdir -m 0700 "$state"
         # New cloud images can supply a swapfile. Only disable the known image
         # defaults on this VM's root disk. Unknown sources abort the test.

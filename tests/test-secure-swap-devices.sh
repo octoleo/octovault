@@ -77,15 +77,18 @@ if ov_swap_node_protected 250:0; then exit 1; fi
     ov_swap_devno() {
         case $1 in "/dev/mapper/$mapper_name") echo 254:0 ;; /dev/sda1) echo 8:1 ;; *) return 1 ;; esac
     }
-    mock_offset=2048
     cryptsetup() {
         [[ $1 == status && $2 == -- && $3 == "$mapper_name" ]]
-        printf '  type: PLAIN\n  cipher: aes-xts-plain64\n  offset: %s sectors\n' "$mock_offset"
+        printf '  type: PLAIN\n  cipher: aes-xts-plain64\n  offset:  %s\n' "$mock_offset"
     }
-    ov_swap_mapper_owned /dev/sda1 "$mapper_name"
-    mock_offset=0
-    if ov_swap_mapper_owned /dev/sda1 "$mapper_name"; then exit 1; fi
-    mock_offset=2048
+    for mock_offset in '2048 sectors' '2048 [512-byte units] (1048576 [bytes])'; do
+        ov_swap_mapper_owned /dev/sda1 "$mapper_name"
+    done
+    for mock_offset in '0 sectors' '0 [512-byte units] (0 [bytes])' \
+        '2048 [512-byte units] (4096 [bytes])' '2048 bytes' $'0 sectors\n offset: 2048 sectors'; do
+        if ov_swap_mapper_owned /dev/sda1 "$mapper_name"; then exit 1; fi
+    done
+    mock_offset='2048 sectors'
     printf 'CRYPT-PLAIN-another\n' > "$nodes/dm-0/dm/uuid"
     if ov_swap_mapper_owned /dev/sda1 "$mapper_name"; then exit 1; fi
 )

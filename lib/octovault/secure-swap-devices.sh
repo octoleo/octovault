@@ -286,8 +286,13 @@ ov_swap_mapper_owned() {
     status=$(LC_ALL=C cryptsetup status -- "$mapper") || return 1
     awk '$1=="type:" && $2=="PLAIN" {p=1}
          $1=="cipher:" && $2=="aes-xts-plain64" {c=1}
-         $1=="offset:" && $2=="2048" && $3=="sectors" {o=1}
-         END {exit !(p && c && o)}' <<< "$status"
+         $1=="offset:" {
+             offsets++
+             $1=$1
+             # cryptsetup 2.7 reports sectors; 2.8 also spells out the byte count.
+             o=($0=="offset: 2048 sectors" || $0=="offset: 2048 [512-byte units] (1048576 [bytes])")
+         }
+         END {exit !(p && c && offsets==1 && o)}' <<< "$status"
 }
 
 ov_swap_partition_owned() {
