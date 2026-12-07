@@ -53,6 +53,16 @@ static gboolean recovery_path(const char *path)
     }
 }
 
+/* Restic JSON can render distinct on-disk byte strings with the same
+ * replacement character. Only an unambiguous containing folder or the
+ * snapshot itself can safely select those entries. */
+static gboolean recovery_ambiguous(const char *path)
+{
+    return strstr(path,"\uFFFD")!=NULL;
+}
+
+static const char ambiguous_archive_name[]="Restic cannot distinguish this archived filename. Restore its containing folder or the entire snapshot.";
+
 static JsonArray *recovery_array(JsonObject *obj, const char *name)
 {
     JsonNode *node = obj ? json_object_get_member(obj, name) : NULL;
@@ -163,7 +173,7 @@ static void recovery_next(GtkButton *button, gpointer data)
 
 static void recovery_folder(RecoveryBrowser *v, const char *path)
 {
-    if (v->loading || (strcmp(path,"/") && !recovery_path(path))) return;
+    if (v->loading || recovery_ambiguous(path) || (strcmp(path,"/") && !recovery_path(path))) return;
     g_free(v->path); v->path = g_strdup(path);
     g_array_set_size(v->pages, 0);
     recovery_load(v, 0);
@@ -206,7 +216,7 @@ static void recovery_toggle(GtkCheckButton *check, gpointer data)
 {
     RecoveryBrowser *v = data;
     const char *path = g_object_get_data(G_OBJECT(check),"recovery-path");
-    if (gtk_check_button_get_active(check)) g_hash_table_add(v->selection,g_strdup(path));
+    if (gtk_check_button_get_active(check) && !recovery_ambiguous(path)) g_hash_table_add(v->selection,g_strdup(path));
     else g_hash_table_remove(v->selection,path);
     recovery_update_selection(v);
 }
@@ -237,6 +247,7 @@ static void recovery_found(GtkButton *button, gpointer data)
 {
     RecoveryBrowser *v = data;
     JsonObject *hit = g_object_get_data(G_OBJECT(button),"hit");
+    if(recovery_ambiguous(str(hit,"path")))return;
     g_autoptr(JsonObject) context = recovery_scope(v->context,"selection");
     json_object_set_string_member(context,"snapshot",str(hit,"snapshot"));
     json_object_set_string_member(context,"time",str(hit,"time"));
@@ -279,10 +290,12 @@ static void recovery_list(RecoveryBrowser *v, JsonObject *result)
         const char *path = str(item,"path"), *snapshot = str(item,"snapshot");
         if (!recovery_path(path) || (v->search && (!recovery_snapshot(snapshot) ||
             (*str(v->context,"snapshot") && strcmp(snapshot,str(v->context,"snapshot")))))) continue;
+        gboolean ambiguous=recovery_ambiguous(path);
         GtkBox *row = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,10));
         margin(GTK_WIDGET(row),8);
         if (!v->search) {
             GtkWidget *check=gtk_check_button_new();
+            gtk_widget_set_sensitive(check,!ambiguous);
             gtk_accessible_update_property(GTK_ACCESSIBLE(check),GTK_ACCESSIBLE_PROPERTY_LABEL,path,-1);
             gtk_check_button_set_active(GTK_CHECK_BUTTON(check),g_hash_table_contains(v->selection,path));
             g_object_set_data_full(G_OBJECT(check),"recovery-path",g_strdup(path),g_free);
@@ -292,14 +305,17 @@ static void recovery_list(RecoveryBrowser *v, JsonObject *result)
         GtkBox *description=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,4));
         gtk_widget_set_hexpand(GTK_WIDGET(description),TRUE); gtk_box_append(row,GTK_WIDGET(description));
         append_text(description,v->search || !*str(item,"name") ? path : str(item,"name"),"heading");
+        if(ambiguous)append_text(description,ambiguous_archive_name,"dim-label");
         if (v->search) {
             g_autofree char *date=format_backup_run_time(str(item,"time"));
             g_autofree char *detail=g_strdup_printf("%s  ·  %.12s  %s",date,snapshot,str(item,"hostname"));
             append_text(description,detail,"dim-label");
             GtkWidget *restore=recovery_button(row,"Restore this version…",G_CALLBACK(recovery_found),v);
+            gtk_widget_set_sensitive(restore,!ambiguous);
             g_object_set_data_full(G_OBJECT(restore),"hit",json_object_ref(item),(GDestroyNotify)json_object_unref);
         } else if (!strcmp(str(item,"type"),"dir")) {
             GtkWidget *open=recovery_button(row,"Open folder",G_CALLBACK(recovery_enter),v);
+            gtk_widget_set_sensitive(open,!ambiguous);
             g_object_set_data_full(G_OBJECT(open),"recovery-path",g_strdup(path),g_free);
         }
         gtk_list_box_append(v->list,GTK_WIDGET(row)); shown++;
@@ -373,11 +389,17 @@ static const char *recovery_mode_label(const char *mode)
     return NULL;
 }
 
-static gboolean restore_occupied(const char *path)
+static gboolean restore_target_is_new(const char *path)
 {
-    g_autoptr(GDir) dir = g_dir_open(path,0,NULL);
-    return dir && g_dir_read_name(dir)!=NULL;
+    g_autoptr(GFile) file=g_file_new_for_path(path);
+    g_autoptr(GError) error=NULL;
+    g_autoptr(GFileInfo) info=g_file_query_info(file,G_FILE_ATTRIBUTE_STANDARD_TYPE,
+        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL,&error);
+    return !info && g_error_matches(error,G_IO_ERROR,G_IO_ERROR_NOT_FOUND);
 }
+
+static const Spec existing_restore_folder={.key="target",.kind="folder"};
+static const Spec new_restore_folder={.key="target",.kind="new-folder"};
 
 static char *restore_target(RestoreReview *r)
 {
@@ -417,8 +439,8 @@ static JsonObject *restore_parameters(RestoreReview *r, const char **problem)
     guint chosen=gtk_drop_down_get_selected(GTK_DROP_DOWN(r->overwrite));
     if (chosen>=r->modes->len) { *problem="Choose an available overwrite policy.";return NULL; }
     const char *mode=g_ptr_array_index(r->modes,chosen);
-    if (!r->native && !strcmp(mode,"never") && (original||restore_occupied(target))) {
-        *problem="This Restic can keep existing files only in a new or empty folder. Choose another folder or explicitly select Overwrite existing files.";return NULL;
+    if (!r->native && !strcmp(mode,"never") && (original||!restore_target_is_new(target))) {
+        *problem="Choose a folder that does not exist yet, or select Overwrite existing files to approve this destination.";return NULL;
     }
     g_autoptr(JsonObject) p=json_object_new();
     json_object_set_string_member(p,"id",str(r->context,"id"));json_object_set_string_member(p,"snapshot",snapshot);
@@ -431,6 +453,7 @@ static JsonObject *restore_parameters(RestoreReview *r, const char **problem)
         for (guint i=0;i<json_array_get_length(paths);i++) {
             const char *path=json_array_get_string_element(paths,i);
             if (!recovery_path(path)) {*problem="A selected snapshot path is invalid.";return NULL;}
+            if (recovery_ambiguous(path)) {*problem=ambiguous_archive_name;return NULL;}
         }
         json_object_set_array_member(p,"literal_paths",json_array_ref(paths));
     } else if (!strcmp(scope,"patterns")) {
@@ -455,6 +478,10 @@ static void restore_preview(RestoreReview *r)
     if (r->running || !r->overwrite) return;
     gboolean original=gtk_check_button_get_active(GTK_CHECK_BUTTON(r->original));
     gtk_widget_set_visible(r->folder_row,!original);
+    guint choice=gtk_drop_down_get_selected(GTK_DROP_DOWN(r->overwrite));
+    gboolean require_new=!r->native && choice<r->modes->len && !strcmp(g_ptr_array_index(r->modes,choice),"never");
+    r->folder.spec=require_new?&new_restore_folder:&existing_restore_folder;
+    gtk_button_set_label(GTK_BUTTON(r->folder.picker),require_new?"Name new folder…":"Choose folder…");
     g_autofree char *target=restore_target(r);
     const char *scope=str(r->context,"restore_scope");
     g_autoptr(GString) description=g_string_new(NULL);
@@ -661,9 +688,8 @@ static void restore_render_options(RestoreReview *r,JsonObject *options)
     r->entry=gtk_entry_new();gtk_widget_set_hexpand(r->entry,TRUE);
     gtk_accessible_update_property(GTK_ACCESSIBLE(r->entry),GTK_ACCESSIBLE_PROPERTY_LABEL,"Restore destination folder",-1);
     gtk_entry_set_placeholder_text(GTK_ENTRY(r->entry),"Destination folder");gtk_box_append(GTK_BOX(r->folder_row),r->entry);
-    static const Spec folder_spec={.kind="folder"};
-    r->folder.spec=&folder_spec;r->folder.widget=r->entry;
-    recovery_button(GTK_BOX(r->folder_row),"Choose folder…",G_CALLBACK(choose_file),&r->folder);
+    r->folder.spec=&existing_restore_folder;r->folder.widget=r->entry;r->folder.row=r->folder_row;
+    r->folder.picker=recovery_button(GTK_BOX(r->folder_row),"Choose folder…",G_CALLBACK(choose_file),&r->folder);
     if(strcmp(scope,"selection")){
         GtkBox *nav=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8));gtk_box_append(r->root,GTK_WIDGET(nav));
         r->preview_button=recovery_button(nav,r->patterns?"Preview matching paths":"Read snapshot roots",G_CALLBACK(restore_first_page),r);
@@ -678,7 +704,7 @@ static void restore_render_options(RestoreReview *r,JsonObject *options)
     r->overwrite=gtk_drop_down_new(G_LIST_MODEL(g_steal_pointer(&names)),NULL);
     gtk_accessible_update_property(GTK_ACCESSIBLE(r->overwrite),GTK_ACCESSIBLE_PROPERTY_LABEL,"Existing files",-1);
     gtk_drop_down_set_selected(GTK_DROP_DOWN(r->overwrite),keep);gtk_box_append(r->root,r->overwrite);
-    if (!r->native)append_text(r->root,"This Restic requires explicit overwrite approval for the original location or an occupied destination. Keep existing files works in a new or empty folder.","dim-label");
+    if (!r->native)append_text(r->root,"With this Restic version, Keep existing files requires a new folder. For the original location or any existing folder, including an empty one, select Overwrite existing files.","dim-label");
     r->message=GTK_LABEL(label("","dim-label"));gtk_box_append(r->root,GTK_WIDGET(r->message));
     GtkBox *actions=GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8));gtk_widget_set_halign(GTK_WIDGET(actions),GTK_ALIGN_END);
     gtk_box_append(r->root,GTK_WIDGET(actions));recovery_button(actions,"_Cancel",G_CALLBACK(close_window),r->window);

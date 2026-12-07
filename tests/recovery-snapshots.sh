@@ -14,19 +14,20 @@ test_fresh_recovery() (
     printf 'First selected revision\n' >"$selected"
     printf 'Original unselected sibling\n' >"$sibling"
     printf 'Deleted in the second snapshot\n' >"$deleted"
+    printf 'Hidden file at the root of the snapshot\n' >"$base/.snapshot-hidden"
     cp -- "$selected" "$base/first-selected"
     cp -- "$deleted" "$base/first-deleted"
     cp -- "$sibling" "$base/first-sibling"
     export RESTIC_REPOSITORY="$repo" RESTIC_PASSWORD_FILE="$base/recovery-password"
     cat /proc/sys/kernel/random/uuid >"$RESTIC_PASSWORD_FILE"
     restic init >/dev/null
-    restic backup --time '2024-04-19 12:00:00' "$source_root" >/dev/null
+    (cd -- "$base" && restic backup --time '2024-04-19 12:00:00' "$source_root" .snapshot-hidden >/dev/null)
     old=$(restic snapshots --json | jq -er '.[0].id')
     rm -- "$deleted"
     printf 'Second revision is longer\n' >"$selected"
     printf 'New sibling must survive selected restores.\n' >"$sibling"
     cp -- "$sibling" "$base/current-sibling"
-    restic backup --time '2024-04-20 12:00:00' "$source_root" >/dev/null
+    (cd -- "$base" && restic backup --time '2024-04-20 12:00:00' "$source_root" .snapshot-hidden >/dev/null)
     latest=$(restic snapshots --json | jq -er 'sort_by(.time)|last.id')
     [[ $latest != "$old" ]]
 
@@ -72,6 +73,7 @@ test_fresh_recovery() (
     cmp "$base/first-selected" "$full$selected"
     cmp "$base/first-sibling" "$full$sibling"
     cmp "$base/first-deleted" "$full$deleted"
+    cmp "$base/.snapshot-hidden" "$full/.snapshot-hidden"
 
     printf 'Testing the installed engine overwrite choices at alternate and original locations...\n'
     original=$(jq 'del(.target) | .location="original"' <<<"$params")
@@ -96,6 +98,9 @@ test_fresh_recovery() (
     else
         assert_json "$options" '.data.overwrite==["never","always"]'
         expect_error restic_upgrade_required repository.restore "$params"
+        mkdir "$base/empty-existing"
+        expect_error restic_upgrade_required repository.restore "$(jq --arg t "$base/empty-existing" '.target=$t' <<<"$params")"
+        [[ -z $(find "$base/empty-existing" -mindepth 1 -print -quit) ]]
         expect_error restic_upgrade_required repository.restore "$original"
         [[ ! -e $deleted ]]
         expect_error invalid_overwrite repository.restore "$(jq '.overwrite="if-newer"' <<<"$params")"

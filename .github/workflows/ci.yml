@@ -22,7 +22,12 @@ jobs:
   package:
     name: Ubuntu ${{ matrix.ubuntu }} amd64
     runs-on: ubuntu-24.04
-    container: ubuntu:${{ matrix.ubuntu }}
+    container:
+      image: ubuntu:${{ matrix.ubuntu }}
+      # The restore supervisor binds its selected directory inside a private
+      # mount namespace before dropping to the owner. Docker's default
+      # AppArmor profile forbids mounts even when this capability is granted.
+      options: --cap-add SYS_ADMIN --security-opt apparmor=unconfined
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -160,6 +165,9 @@ jobs:
           if [[ $SUITE == resolute ]]; then deps+=', systemd-cryptsetup'; fi
           printf '%s\n' 'Test-Command: bash scripts/test-secure-swap-guest.sh' \
             "Depends: $deps" 'Restrictions: needs-root, isolation-machine, needs-reboot, allow-stderr' > "$work/control"
+          printf '\n%s\n' 'Test-Command: OCTOVAULT_DISPOSABLE_TEST=1 bash tests/test-authorization-integration.sh --installed-restore' >> "$work/control"
+          printf '%s\n' 'Depends: @, build-essential, pkg-config, libjson-glib-dev, libpolkit-agent-1-dev, libpam-systemd' \
+            'Restrictions: needs-root, isolation-machine, allow-stderr' >> "$work/control"
           sudo autopkgtest --override-control="$work/control" --no-built-binaries \
             --env="OV_TEST_SWAP_PARTUUID=$swap_id" --env="OV_TEST_SAFE_PARTUUID=$safe_id" \
             "$RUNNER_TEMP"/packages/*.deb . -- qemu --show-boot --cpus=2 --ram-size=2048 --timeout-reboot=240 \

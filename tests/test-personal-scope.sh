@@ -93,6 +93,9 @@ if [[ $EUID != 0 ]] || ! runuser -u nobody -- /usr/bin/true 2>/dev/null; then
 fi
 command -v restic >/dev/null
 stage ordinary-user-fixture
+install -m 0755 build/restore-target "$work/restore-target"
+# shellcheck disable=SC2034 # Used by the sourced Restic process runner.
+OV_RESTORE_TARGET_HELPER="$work/restore-target"
 OV_USER=nobody
 OV_UID=$(id -u "$OV_USER")
 OV_HOME="$work/ordinary-home"

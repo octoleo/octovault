@@ -47,7 +47,7 @@ ov_restore_snapshot() {
 ov_repository_restore() {
     local requested snapshot target location scope overwrite options path base parent rc=0
     local -a paths=() args=()
-    local OV_RESTORE_EMPTY_TARGET=
+    local OV_RESTORE_TARGET='' OV_RESTORE_GUARD=direct OV_RESTORE_LOCATION
     requested=$(ov_param snapshot latest)
     ov_backup_snapshot "$requested"
     location=$(ov_param location alternate)
@@ -62,11 +62,8 @@ ov_repository_restore() {
                 (explode | all(. != 0 and . != 9 and . != 10 and . != 13))' >/dev/null <<<"$OV_PARAMS" ||
                 ov_fail invalid_path 'Choose an absolute destination folder without control characters.'
             target=$(ov_require target); ov_backup_absolute "$target"
-            # Prevent spelling the root as // or /./ and bypassing the explicit
-            # original-location choice. Restic still enforces filesystem access.
-            [[ $(realpath -ms -- "$target") != / && $(realpath -m -- "$target") != / ]] ||
-                ov_fail invalid_path 'Choose Original location to recover to the snapshot paths.'
-            target=${target%/}
+            # The native runner pins and checks each component as the actual
+            # restore account. Keep the original path for its final identity check.
             ;;
         *) ov_fail invalid_path 'Choose Original location or another folder.' ;;
     esac
@@ -93,6 +90,7 @@ ov_repository_restore() {
                 <<<"$OV_PARAMS" >"$OV_BACKUP_TMP/selection" ||
                 ov_fail invalid_selection 'Select one or more absolute snapshot paths.'
             mapfile -d '' -t paths < <(jq -j '.[] | ., "\u0000"' "$OV_BACKUP_TMP/selection")
+            for path in "${paths[@]}"; do ov_recovery_require_exact_path "$path"; done
             ;;
         patterns)
             jq -e 'has("literal_path") == false and has("literal_paths") == false and
@@ -106,7 +104,7 @@ ov_repository_restore() {
         *) ov_fail selection_required 'Select files or folders, enter patterns, or explicitly choose Restore entire snapshot.' ;;
     esac
     snapshot=$(ov_restore_snapshot "$requested") || { printf '%s\n' "$snapshot"; return 1; }
-    args=(restore "$snapshot" --target "$target" --verify)
+    args=(restore "$snapshot" --verify)
     if [[ $scope == selection ]]; then
         # Restic can return success when nothing matched. Verify every selected
         # path against the pinned tree before it is allowed to write any files.
@@ -131,14 +129,14 @@ ov_repository_restore() {
                 while [[ -n $base && $path != "$base/"* ]]; do base=${base%/*}; done
                 parent=${path%/*}
                 while [[ -n $parent ]]; do
-                    [[ ! -L $parent ]] || ov_fail unsafe_path 'An original parent folder is a symbolic link. Choose another restore folder.'
+                    ! ov_backup_process test -L "$parent" || ov_fail unsafe_path 'An original parent folder is a symbolic link. Choose another restore folder.'
                     parent=${parent%/*}
                 done
             done
             while [[ -n $base ]] && ! ov_backup_process test -d "$base"; do base=${base%/*}; done
             if [[ -n $base ]]; then
                 target=$base
-                args=(restore "$snapshot:$base" --target "$target" --verify)
+                args=(restore "$snapshot:$base" --verify)
             fi
         fi
         for path in "${paths[@]}"; do ov_restore_literal "${path#"$base"}"; done
@@ -149,23 +147,15 @@ ov_repository_restore() {
         args+=(--overwrite "$overwrite")
     elif [[ $overwrite == never ]]; then
         [[ $location != original ]] ||
-            ov_fail restic_upgrade_required 'This Restic requires explicit overwrite approval for original locations. Choose another empty folder to keep existing files.'
-        # Restic 0.16 has no no-clobber mode. Never run its unconditional
-        # overwrite on an occupied target when the user requested Keep existing.
-        if ov_backup_process test -e "$target"; then
-            ov_backup_process test -d "$target" && ov_backup_process test -r "$target" ||
-                ov_fail permission_denied 'The restore folder is inaccessible.'
-            local occupied
-            occupied=$(ov_backup_process find "$target" -mindepth 1 -maxdepth 1 -printf x -quit) ||
-                ov_fail permission_denied 'Cannot inspect the restore folder.'
-            [[ -z $occupied ]] || ov_fail restic_upgrade_required 'This Restic can keep existing files only when restoring to a new or empty folder. Select another folder or explicitly approve overwriting.'
-        fi
-        # Use the same Restic account and repository. The old engine writes to
-        # a private empty directory and cannot overwrite a concurrently created file.
-        install -m 0400 "${BASH_SOURCE[0]%/*}/restore-empty.sh" "$OV_BACKUP_IO/restore-empty.sh"
+            ov_fail restic_upgrade_required 'This Restic requires explicit overwrite approval for original locations. Enter a new folder name to keep existing files.'
+        # Publish a verified stage atomically under a previously unused name.
         # shellcheck disable=SC2034 # Read by ov_backup_restic_process.
-        OV_RESTORE_EMPTY_TARGET=$target
-        args[3]=.
+        OV_RESTORE_GUARD=empty
     fi
+    [[ -x $OV_RESTORE_TARGET_HELPER ]] || ov_fail dependency_missing 'The restore destination helper is unavailable.'
+    # shellcheck disable=SC2034 # Used across the sourced backup adapter.
+    OV_RESTORE_LOCATION=$location
+    # shellcheck disable=SC2034 # Read only when executing the restoring engine.
+    OV_RESTORE_TARGET=$target
     ov_restore_run "$snapshot" "$target" "$overwrite" "${args[@]}"
 }

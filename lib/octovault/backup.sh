@@ -2,6 +2,11 @@
 # OctoVault's Restic adapter. Sourced only by the privileged, authorized worker.
 # Credentials never enter command arguments, persistent logs or configuration.
 
+# Always initialize on source. Privileged workers never inherit this executable
+# or target choice from their environment.
+OV_RESTORE_TARGET_HELPER=/usr/libexec/octovault/restore-target
+OV_RESTORE_TARGET=
+
 # shellcheck source=lib/octovault/restore.sh
 source "${BASH_SOURCE[0]%/*}/restore.sh"
 # shellcheck source=lib/octovault/recovery-list.sh
@@ -56,7 +61,8 @@ ov_backup_require_record() {
 }
 
 ov_backup_process() (
-    local item path descriptor name owner_user=$OV_USER owner_home=$OV_HOME
+    local item path descriptor name owner_user=$OV_USER owner_home=$OV_HOME owner_uid=$OV_UID
+    local target_helper=$OV_RESTORE_TARGET_HELPER
     if [[ ${OV_BACKUP_SCOPE:-system} == personal ]]; then
         # These directory entries remain root-owned. Root never executes their
         # contents: an SSH askpass helper runs with the owner's identity.
@@ -77,6 +83,10 @@ ov_backup_process() (
         export HOME="$owner_home" USER="$owner_user" LOGNAME="$owner_user"
         for item in "${OV_RESTIC_ENV[@]}"; do export "${item?}"; done
         [[ -z ${OV_RESTIC_PASSWORD_FILE:-} ]] || export RESTIC_PASSWORD_FILE="$OV_RESTIC_PASSWORD_FILE"
+        if [[ $1 == "$target_helper" ]]; then
+            shift
+            exec "$target_helper" --as-user "$owner_user" "$owner_uid" "$@"
+        fi
         exec runuser --preserve-environment -u "$owner_user" -- "$@"
     fi
     unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_REPOSITORY RESTIC_REPOSITORY_FILE
@@ -108,6 +118,13 @@ ov_backup_number() {
 
 ov_backup_snapshot() {
     [[ $1 == latest || $1 =~ ^[a-fA-F0-9]{8,64}$ ]] || ov_fail invalid_snapshot 'Choose a snapshot ID or latest.'
+}
+
+ov_recovery_require_exact_path() {
+    # Restic JSON encodes both an invalid filename byte and a genuine U+FFFD
+    # as the same character. A literal request cannot identify that tree node.
+    [[ $1 != *$'\xef\xbf\xbd'* ]] ||
+        ov_fail ambiguous_path 'Restic cannot distinguish the bytes in this archived name. Restore a containing folder with a distinct name or the entire snapshot.'
 }
 
 ov_backup_require_tools() {
@@ -237,8 +254,9 @@ ov_backup_prepare_repository() {
 # in /proc/.../cmdline. Export only inside this short-lived subshell instead.
 ov_backup_restic_process() (
     local -a cmd=(restic --json --no-cache --repo "$OV_RESTIC_REPOSITORY" "${OV_RESTIC_OPTIONS[@]}" "$@")
-    if [[ -n ${OV_RESTORE_EMPTY_TARGET:-} ]]; then
-        ov_backup_process /bin/bash -p "$OV_BACKUP_IO/restore-empty.sh" "$OV_RESTORE_EMPTY_TARGET" "${cmd[@]}"
+    if [[ -n ${OV_RESTORE_TARGET:-} ]]; then
+        ov_backup_process "$OV_RESTORE_TARGET_HELPER" "$OV_RESTORE_LOCATION" "$OV_RESTORE_TARGET" \
+            "$OV_RESTORE_GUARD" "${cmd[@]}"
     else
         ov_backup_process "${cmd[@]}"
     fi
@@ -529,6 +547,7 @@ ov_repository_action() {
             IFS= read -r -d '' path < <(jq -j '
                 (.path // "") | select(type == "string" and index("\u0000") == null) | ., "\u0000"
             ' <<<"$OV_PARAMS") || ov_fail invalid_path 'The snapshot folder path is invalid.'
+            ov_recovery_require_exact_path "$path"
             [[ -z $path ]] || args+=(-- "$path")
             ;;
         find)

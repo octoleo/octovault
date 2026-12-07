@@ -241,6 +241,50 @@ static void test_single_paths(Fixture *f, gconstpointer data)
     assert_field(field, path);
 }
 
+static void test_restore_destination(Fixture *f, gconstpointer unused)
+{
+    (void)unused;
+    f->app.preview_instance=TRUE;
+    g_autoptr(JsonNode) context=parse_json(
+        "{\"id\":\"saved-repository\",\"snapshot\":\"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\","
+        "\"restore_scope\":\"selection\",\"literal_paths\":[\"/archived document.txt\"]}",NULL);
+    restore_review_open(&f->app,json_node_get_object(context));
+    RestoreReview *review=NULL;
+    GListModel *windows=gtk_window_get_toplevels();
+    for(guint i=0;i<g_list_model_get_n_items(windows);i++){
+        GtkWindow *window=g_list_model_get_item(windows,i);
+        review=g_object_get_data(G_OBJECT(window),"restore-review");
+        if(review && review->app==&f->app){f->window=window;break;}
+        g_object_unref(window);
+    }
+    g_assert_nonnull(f->window);
+    WAIT_FOR(gtk_widget_get_mapped(GTK_WIDGET(f->window)));
+    g_autoptr(JsonNode) options=parse_json("{\"native_overwrite\":false,\"overwrite\":[\"never\",\"always\"]}",NULL);
+    restore_render_options(review,json_node_get_object(options));
+
+    Field *target=&review->folder;
+    GtkDialog *dialog=click_picker(f,target,"Name new folder…",GTK_FILE_CHOOSER_ACTION_SAVE,FALSE);
+    g_assert_false(gtk_file_chooser_get_create_folders(GTK_FILE_CHOOSER(dialog)));
+    g_autoptr(GFile) parent=g_file_new_for_path(f->directory);
+    g_assert_true(gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dialog),parent,NULL));
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog),"Restored files");
+    g_autofree char *new_folder=g_build_filename(f->directory,"Restored files",NULL);
+    WAIT_FOR(selected_path(dialog,new_folder));
+    respond(dialog,GTK_RESPONSE_ACCEPT);
+    assert_field(target,new_folder);
+    g_assert_true(gtk_widget_get_sensitive(review->start));
+    g_assert_false(g_file_test(new_folder,G_FILE_TEST_EXISTS));
+
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(review->overwrite),1);
+    dialog=click_picker(f,target,"Choose folder…",GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,FALSE);
+    select_path(dialog,f->folder_b);
+    respond(dialog,GTK_RESPONSE_ACCEPT);
+    assert_field(target,f->folder_b);
+    g_assert_true(gtk_widget_get_sensitive(review->start));
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(review->overwrite),0);
+    g_assert_false(gtk_widget_get_sensitive(review->start));
+}
+
 static void test_save_path(Fixture *f, gconstpointer unused)
 {
     (void)unused;
@@ -411,7 +455,6 @@ int main(int argc, char **argv)
         {"migration.add", "source", "Choose a file", GTK_FILE_CHOOSER_ACTION_OPEN},
         {"migration.add", "source", "Choose a folder", GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER},
         {"destination.save", "path", "Choose a backup folder", GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER},
-        {"repository.restore", "target", "Choose a folder", GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER},
     };
     g_test_add("/picker/vault-directory", Fixture, NULL, fixture_init, test_vault_directory, fixture_clear);
     for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
@@ -419,6 +462,7 @@ int main(int argc, char **argv)
         g_test_add(name, Fixture, &cases[i], fixture_init, test_single_paths, fixture_clear);
         g_free(name);
     }
+    g_test_add("/picker/restore-destination", Fixture, NULL, fixture_init, test_restore_destination, fixture_clear);
     g_test_add("/picker/save-output", Fixture, NULL, fixture_init, test_save_path, fixture_clear);
     g_test_add("/picker/backup-multiple", Fixture, NULL, fixture_init, test_backup_multiple, fixture_clear);
     g_test_add("/picker/secret-file", Fixture, NULL, fixture_init, test_secret_file, fixture_clear);

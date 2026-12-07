@@ -63,6 +63,14 @@ static void test_restore_and_retention_contract(void)
 {
     g_assert_cmpstr(recovery_mode_label("never"), ==, "Keep existing files");
     g_assert_null(recovery_mode_label("unknown"));
+    g_assert_true(recovery_ambiguous("/old/\uFFFD/data"));
+    g_assert_false(recovery_ambiguous("/old/日本語/é.txt"));
+    g_autofree char *empty=g_dir_make_tmp("octovault-existing-folder-XXXXXX",NULL);
+    g_assert_nonnull(empty);
+    g_autofree char *new_path=g_build_filename(empty,"new folder",NULL);
+    g_assert_false(restore_target_is_new(empty));
+    g_assert_true(restore_target_is_new(new_path));
+    g_assert_cmpint(g_rmdir(empty),==,0);
     g_autoptr(JsonNode) changed=parse_json("{\"status\":\"destination_changed\",\"location\":null}",NULL);
     JsonObject *report=json_node_get_object(changed);
     g_assert_null(restore_accessible_parent(report,g_get_tmp_dir()));
@@ -952,6 +960,14 @@ static void test_native_snapshot_item_restore(void)
         gtk_check_button_set_active(check,TRUE);
         g_assert_cmpuint(g_hash_table_size(v->selection),==,i+1);
     }
+    /* Restic renders invalid UTF-8 bytes as U+FFFD in its JSON output. */
+    g_autoptr(JsonNode) ambiguous_page=parse_json("{\"items\":[{\"path\":\"/ambiguous\\ufffd\",\"type\":\"dir\"}]}",NULL);
+    JsonObject *ambiguous_data=json_node_get_object(ambiguous_page);
+    json_object_set_string_member(ambiguous_data,"snapshot",id);
+    recovery_list(v,ambiguous_data);
+    GtkWidget *ambiguous_row=gtk_list_box_row_get_child(gtk_list_box_get_row_at_index(v->list,0));
+    g_assert_false(gtk_widget_get_sensitive(gtk_widget_get_first_child(ambiguous_row)));
+    g_assert_false(gtk_widget_get_sensitive(gtk_widget_get_last_child(ambiguous_row)));
     g_signal_emit_by_name(v->selected_button,"clicked");
     RestoreReview *r=restore_test_review();
     g_autoptr(JsonNode) native = parse_json("{\"native_overwrite\":true,\"overwrite\":[\"always\",\"never\",\"if-newer\",\"if-changed\"]}",NULL);
@@ -1007,6 +1023,35 @@ static void test_native_snapshot_item_restore(void)
     g_autofree char *docs=g_build_filename(target,"docs",NULL);
     g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(r->preview)),==,docs);
     g_assert_null(strstr(gtk_label_get_text(GTK_LABEL(r->preview)),"actual-backup-cwd"));
+    g_autofree char *empty=g_dir_make_tmp("octovault-empty-restore-XXXXXX",NULL);
+    g_assert_nonnull(empty);
+    gtk_editable_set_text(GTK_EDITABLE(r->entry),empty);
+    g_assert_false(gtk_widget_get_sensitive(r->start));
+    g_assert_null(restore_parameters(r,&problem));
+    g_assert_nonnull(problem);
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(r->folder.picker)),==,"Name new folder…");
+    g_signal_emit_by_name(r->folder.picker,"clicked");
+    GtkWidget *picker=g_object_get_data(G_OBJECT(r->folder.picker),"octovault-file-chooser");
+    g_assert_nonnull(picker);
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    g_assert_cmpint(gtk_file_chooser_get_action(GTK_FILE_CHOOSER(picker)),==,GTK_FILE_CHOOSER_ACTION_SAVE);
+    g_assert_false(gtk_file_chooser_get_create_folders(GTK_FILE_CHOOSER(picker)));
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    gtk_window_destroy(GTK_WINDOW(picker));
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(r->overwrite),1);
+    g_autoptr(JsonObject) approved=restore_parameters(r,&problem);
+    g_assert_nonnull(approved);
+    g_assert_cmpstr(str(approved,"target"),==,empty);
+    g_assert_cmpstr(str(approved,"overwrite"),==,"always");
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(r->overwrite),0);
+    g_autofree char *new_target=g_build_filename(empty,"not yet created",NULL);
+    gtk_editable_set_text(GTK_EDITABLE(r->entry),new_target);
+    g_autoptr(JsonObject) new_destination=restore_parameters(r,&problem);
+    g_assert_nonnull(new_destination);
+    g_assert_cmpstr(str(new_destination,"target"),==,new_target);
+    g_assert_cmpstr(str(new_destination,"overwrite"),==,"never");
+    g_assert_false(g_file_test(new_target,G_FILE_TEST_EXISTS));
+    g_assert_cmpint(g_rmdir(empty),==,0);
     gtk_check_button_set_active(GTK_CHECK_BUTTON(r->original),TRUE);
     g_assert_false(gtk_widget_get_sensitive(r->start));
     g_assert_null(restore_parameters(r,&problem));g_assert_nonnull(problem);
@@ -1047,7 +1092,12 @@ static void test_native_snapshot_item_restore(void)
     JsonObject *hit=json_object_new();json_object_set_string_member(hit,"path",paths[0]);
     json_object_set_string_member(hit,"snapshot",id);json_object_set_string_member(hit,"time","2025-01-01T00:00:00Z");
     JsonArray *rows=json_array_new();json_array_add_object_element(rows,hit);json_object_set_array_member(hits,"items",rows);
+    JsonObject *ambiguous_hit=copy_object(hit);
+    json_object_set_string_member(ambiguous_hit,"path","/ambiguous\uFFFD");
+    json_array_add_object_element(rows,ambiguous_hit);
     recovery_list(find,hits);
+    GtkWidget *ambiguous_match=gtk_list_box_row_get_child(gtk_list_box_get_row_at_index(find->list,1));
+    g_assert_false(gtk_widget_get_sensitive(gtk_widget_get_last_child(ambiguous_match)));
     GtkWidget *row=gtk_list_box_row_get_child(gtk_list_box_get_row_at_index(find->list,0));
     g_signal_emit_by_name(gtk_widget_get_last_child(row),"clicked");
     r=restore_test_review();

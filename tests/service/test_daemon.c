@@ -49,6 +49,47 @@ static void valid_request(void)
     g_assert_false(config_read("diagnostic.delete"));
 }
 
+static void cancelled_restore_commit_boundary(void)
+{
+    const gchar *verified = "{\"ok\":true,\"data\":{\"verified\":true,\"status\":\"restored\",\"restored\":1,\"failed\":0,\"location\":\"/home/user/recovered\"}}";
+    const struct {
+        const gchar *operation, *reply;
+        gboolean exited_successfully, overflow, committed;
+    } cases[] = {
+        {"repository.restore", verified, TRUE, FALSE, TRUE},
+        {"repository.restore", verified, FALSE, FALSE, FALSE},
+        {"repository.restore", verified, TRUE, TRUE, FALSE},
+        {"backup.run", verified, TRUE, FALSE, FALSE},
+        {"repository.restore", "{\"ok\":true,\"data\":{\"verified\":true}}", TRUE, FALSE, FALSE},
+        {"repository.restore", "{\"ok\":false,\"error\":{\"code\":\"partial\"}}", TRUE, FALSE, FALSE},
+        {"repository.restore", "{", TRUE, FALSE, FALSE},
+    };
+    shutting_down = TRUE; /* The isolated completion fixture has no job queue. */
+    for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+        Job j = { .op = (gchar *)cases[i].operation, .success = cases[i].exited_successfully,
+                  .stdin_done = TRUE, .stdout_done = TRUE, .stderr_done = TRUE, .process_done = TRUE,
+                  .cancelled = TRUE, .overflow = cases[i].overflow,
+                  .output = g_string_new(cases[i].reply), .errors = g_string_new(NULL) };
+        complete(&j);
+        g_assert_cmpstr(j.state, ==, cases[i].committed ? "succeeded" : "cancelled");
+        JsonObject *reply = json_node_get_object(j.result);
+        if (cases[i].committed) {
+            g_assert_true(json_object_get_boolean_member(reply, "ok"));
+            g_assert_true(json_object_get_boolean_member(json_object_get_object_member(reply, "data"), "verified"));
+        } else {
+            JsonObject *error = json_object_get_object_member(reply, "error");
+            g_assert_cmpstr(json_object_get_string_member(error, "code"), ==, "CANCELLED");
+            if (!strcmp(j.op, "repository.restore"))
+                g_assert_nonnull(strstr(json_object_get_string_member(error, "message"), "destination"));
+        }
+        g_free(j.state);
+        json_node_unref(j.result);
+        g_string_free(j.output, TRUE);
+        g_string_free(j.errors, TRUE);
+    }
+    shutting_down = FALSE;
+}
+
 static void cancelled_removal_commit_boundary(void)
 {
     if (geteuid() != 0) { g_test_skip("The saved vault records must be owned by root."); return; }
@@ -665,6 +706,7 @@ int main(int argc, char **argv)
     test_access_path = g_build_filename(test_directory, "access.json", NULL);
     test_passwd_path = g_build_filename(test_directory, "passwd", NULL);
     test_defs_path = g_build_filename(test_directory, "login.defs", NULL);
+    g_test_add_func("/daemon/restore-cancel-commit-boundary", cancelled_restore_commit_boundary);
     g_test_add_func("/daemon/removal-cancel-commit-boundary", cancelled_removal_commit_boundary);
     g_test_add_func("/daemon/private-credential-dbus", private_credential_dbus);
     g_test_add_func("/daemon/private-vault-credential", private_credential_packet);

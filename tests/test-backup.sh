@@ -8,6 +8,9 @@ trap 'rm -rf -- "$TEST_ROOT"' EXIT
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 source "$PROJECT_ROOT/lib/octovault/common.sh"
 source "$PROJECT_ROOT/lib/octovault/backup.sh"
+make -s -C "$PROJECT_ROOT" build/restore-target
+# shellcheck disable=SC2034 # Read by the sourced backup adapter.
+OV_RESTORE_TARGET_HELPER="$PROJECT_ROOT/build/restore-target"
 OV_ROOT="$TEST_ROOT/state"
 OV_RUNTIME_ROOT="$TEST_ROOT/runtime"
 OV_UID=$(id -u)

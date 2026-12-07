@@ -166,6 +166,36 @@ static JsonNode *failure(const gchar *code, const gchar *message)
 static gboolean terminal(Job *j) { return j->finished != 0; }
 static void start_next(guint32 uid);
 
+static JsonNode *worker_result(GString *output)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!output || !json_parser_load_from_data(parser, output->str, output->len, NULL)) return NULL;
+    JsonNode *node = json_parser_get_root(parser);
+    if (!JSON_NODE_HOLDS_OBJECT(node)) return NULL;
+    JsonNode *ok = json_object_get_member(json_node_get_object(node), "ok");
+    return ok && json_node_get_value_type(ok) == G_TYPE_BOOLEAN ? json_node_copy(node) : NULL;
+}
+
+static gboolean verified_restore_result(JsonNode *result)
+{
+    if (!result) return FALSE;
+    JsonObject *reply = json_node_get_object(result);
+    if (!json_object_get_boolean_member(reply, "ok")) return FALSE;
+    JsonNode *data = json_object_get_member(reply, "data");
+    if (!data || !JSON_NODE_HOLDS_OBJECT(data)) return FALSE;
+    JsonObject *report = json_node_get_object(data);
+    JsonNode *verified = json_object_get_member(report, "verified");
+    JsonNode *restored = json_object_get_member(report, "restored");
+    JsonNode *failed = json_object_get_member(report, "failed");
+    JsonNode *status = json_object_get_member(report, "status");
+    JsonNode *location = json_object_get_member(report, "location");
+    return verified && json_node_get_value_type(verified) == G_TYPE_BOOLEAN && json_node_get_boolean(verified) &&
+           restored && json_node_get_value_type(restored) == G_TYPE_INT64 && json_node_get_int(restored) > 0 &&
+           failed && json_node_get_value_type(failed) == G_TYPE_INT64 && json_node_get_int(failed) == 0 &&
+           status && json_node_get_value_type(status) == G_TYPE_STRING && !strcmp(json_node_get_string(status), "restored") &&
+           location && json_node_get_value_type(location) == G_TYPE_STRING && g_path_is_absolute(json_node_get_string(location));
+}
+
 static void complete(Job *j)
 {
     if (!j->stdin_done || !j->process_done || !j->stdout_done || !j->stderr_done || terminal(j)) return;
@@ -173,25 +203,25 @@ static void complete(Job *j)
     /* Queued cancellation or a spawn failure has no stdin callback to scrub it. */
     wipe(j->request); g_clear_pointer(&j->request, g_free);
     if (j->kill_timer) { g_source_remove(j->kill_timer); j->kill_timer = 0; }
-    if (j->cancelled) j->result = failure("CANCELLED", "Operation cancelled. Check its state before retrying.");
-    else if (j->overflow) j->result = failure("OUTPUT_LIMIT", "The operation exceeded the safe output limit. Narrow the request.");
-    else {
-        JsonParser *parser = json_parser_new();
-        if (json_parser_load_from_data(parser, j->output->str, j->output->len, NULL)) {
-            JsonNode *node = json_parser_get_root(parser);
-            if (JSON_NODE_HOLDS_OBJECT(node)) {
-                JsonObject *obj = json_node_get_object(node);
-                JsonNode *ok = json_object_get_member(obj, "ok");
-                if (ok && JSON_NODE_HOLDS_VALUE(ok) && json_node_get_value_type(ok) == G_TYPE_BOOLEAN)
-                    j->result = json_node_copy(node);
-            }
-        }
-        g_object_unref(parser);
-        if (!j->result) j->result = failure("BACKEND_FAILURE", "The operation did not return a valid result. Check the activity status.");
-        else if (!j->success && json_object_get_boolean_member(json_node_get_object(j->result), "ok")) {
-            json_node_unref(j->result);
-            j->result = failure("BACKEND_FAILURE", "The operation exited unsuccessfully.");
-        }
+    gboolean restore = g_strcmp0(j->op, "repository.restore") == 0;
+    if (!j->overflow && (!j->cancelled || (restore && j->success)))
+        j->result = worker_result(j->output);
+    /* A successful worker can finish publishing and verifying the destination
+     * just before a Cancel arrives. Keep its acknowledgement in that case. */
+    if (j->cancelled && restore && j->success && verified_restore_result(j->result))
+        j->cancelled = FALSE;
+    if (j->cancelled) {
+        g_clear_pointer(&j->result, json_node_unref);
+        j->result = failure("CANCELLED", restore ?
+            "Restore cancelled. Check the destination for partially or fully restored files before retrying." :
+            "Operation cancelled. Check its state before retrying.");
+    } else if (j->overflow) {
+        j->result = failure("OUTPUT_LIMIT", "The operation exceeded the safe output limit. Narrow the request.");
+    } else if (!j->result) {
+        j->result = failure("BACKEND_FAILURE", "The operation did not return a valid result. Check the activity status.");
+    } else if (!j->success && json_object_get_boolean_member(json_node_get_object(j->result), "ok")) {
+        json_node_unref(j->result);
+        j->result = failure("BACKEND_FAILURE", "The operation exited unsuccessfully.");
     }
     if (j->removal_id && j->process && j->cancelled) reconcile_removal(j);
     task_event_result(j);
@@ -686,9 +716,9 @@ static void uid_done(GObject *bus, GAsyncResult *result, gpointer data)
         wipe(json); g_free(json);
     } else {
         gboolean cancelled = !terminal(j);
-        if (cancelled && j->removal_id && j->process) {
-            /* The worker might already have atomically saved the removal.
-             * Answer only once its durable state can be reconciled. */
+        if (cancelled && j->process && (j->removal_id || g_str_equal(j->op, "repository.restore"))) {
+            /* The worker might have committed the removal or verified restore
+             * before this request. Return the reconciled terminal state. */
             if (!j->cancel_waiters) j->cancel_waiters = g_ptr_array_new_with_free_func((GDestroyNotify)pending_free);
             g_ptr_array_add(j->cancel_waiters, p);
             if (!j->cancelled) { j->cancelled = TRUE; stop_process(j); }

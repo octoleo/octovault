@@ -61,6 +61,7 @@ ov_recovery_list() {
                 select(type=="string" and startswith("/") and index("\u0000")==null and
                     (.=="/" or (split("/")[1:] | all(.!="." and .!=".." and .!="")))) |
                 ., "\u0000"' <<<"$OV_PARAMS") || ov_fail invalid_path 'Choose an absolute snapshot folder.'
+            ov_recovery_require_exact_path "$path"
             ov_recovery_query files ls "$snapshot" -- "$path"
             ;;
         snapshots) ov_recovery_query snapshots snapshots ;;

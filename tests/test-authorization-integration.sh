@@ -4,7 +4,8 @@
 # systemd machine. Polkit's normal setuid PAM helper verifies every credential.
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
-if [[ ${1-} != --disposable-system ]]; then
+mode=${1:-}
+if [[ $mode != --disposable-system && $mode != --installed-restore ]]; then
     printf 'Real authorization integration requires --disposable-system and OCTOVAULT_DISPOSABLE_TEST=1; CI runs it in a dedicated machine.\n'
     exit 0
 fi
@@ -13,6 +14,10 @@ fi
     exit 2
 }
 [[ $(cat /proc/1/comm) == systemd ]] || { printf 'A real systemd/logind machine is required.\n' >&2; exit 2; }
+if [[ $mode == --installed-restore ]]; then
+    [[ -n ${AUTOPKGTEST_TMP:-} ]]
+    case $(systemd-detect-virt --vm) in qemu|kvm) ;; *) exit 2 ;; esac
+fi
 for dependency in cc pkg-config jq systemctl systemd-run loginctl useradd chpasswd gdbus; do
     command -v "$dependency" >/dev/null || { printf 'Missing integration dependency: %s\n' "$dependency" >&2; exit 2; }
 done
@@ -93,15 +98,26 @@ start_client() {
     exec {output}<>"$work/$user/output"
     inputs[$user]=$input; outputs[$user]=$output
     units[$user]=octovault-authorization-$user.service
+    local -a launcher=(--pipe) program=("$work/agent" "$administrator" "$work/$user/credentials.json")
+    if [[ $mode == guest && $(loginctl show-seat seat0 --property=CanTTY --value) == yes ]]; then
+        # A real VM seat requires a virtual terminal. PAM registers the process
+        # there first; the agent subsequently speaks through its private FIFOs.
+        [[ -c /dev/tty12 ]]
+        launcher=(--property=StandardInput=tty --property=TTYPath=/dev/tty12 --property=StandardOutput=journal)
+        session_options+=(--setenv=XDG_VTNR=12)
+        chown "$user:$user" "$work/$user/input" "$work/$user/output"
+        program=(/bin/bash -c 'input=$1; output=$2; shift 2; exec "$@" <"$input" >"$output"'
+            _ "$work/$user/input" "$work/$user/output" "${program[@]}")
+    fi
     # systemd 255's PAM child retains the Type=exec notification pipe, leaving
     # a working agent in "activating" until its startup timeout kills it.
     # Use simple with the real agent's bounded JSON readiness handshake below;
     # give the whole fixture its own runtime limit, separate from startup.
-    systemd-run --quiet --wait --collect --pipe --unit="${units[$user]}" \
+    systemd-run --quiet --wait --collect "${launcher[@]}" --unit="${units[$user]}" \
         --uid="$user" "${session_options[@]}" --property=Type=simple \
         --property=TimeoutStartSec=30s --property=RuntimeMaxSec=10min --property=TimeoutStopSec=30s \
         --setenv=OCTOVAULT_DISPOSABLE_TEST=1 --setenv=G_DEBUG=fatal-criticals \
-        "$work/agent" "$administrator" "$work/$user/credentials.json" \
+        "${program[@]}" \
         <"$work/$user/input" >"$work/$user/output" 2>"$work/$user/client.err" &
     drivers[$user]=$!
     IFS= read -r -t 40 last <&"$output"
@@ -128,42 +144,47 @@ stop_client() {
     rm -f "$work/$user/input" "$work/$user/output"
 }
 
-step 'building the production daemon, client and real PAM authentication agent'
-# No OCTOVAULT_TEST define is used anywhere in this integration build.
-make build/octovaultd build/octovault
+step 'building the real PAM authentication agent'
 read -r -a cflags <<< "$(pkg-config --cflags polkit-agent-1 gio-2.0 json-glib-1.0)"
 read -r -a libs <<< "$(pkg-config --libs polkit-agent-1 gio-2.0 json-glib-1.0)"
 cc -std=c11 -Wall -Wextra -Werror -Isrc/service "${cflags[@]}" \
     tests/service/authorization_agent.c src/service/client.c -o "$work/agent" "${libs[@]}"
 chmod 0755 "$work/agent"
-# Only the security-key device exchange is simulated in this disposable image.
-# Enrollment encryption, vault service, passphrase verification and Tomb mounts are real.
-read -r -a fido_cflags <<<"$(pkg-config --cflags json-glib-1.0 libfido2 openssl)"
-read -r -a fido_libs <<<"$(pkg-config --libs json-glib-1.0 libfido2 openssl)"
-cc -std=c11 -Wall -Wextra -Werror "${fido_cflags[@]}" tests/service/fido_fixture.c -o "$work/fido-device" "${fido_libs[@]}"
-install -Dm 0755 "$work/fido-device" /usr/libexec/octovault/fido2
-install -Dm 0755 build/octovaultd /usr/libexec/octovault/daemon
-install -Dm 0755 build/octovault /usr/bin/octovault
-make build/pinentry-octovault build/tomb-mount
-install -Dm 0755 build/pinentry-octovault /usr/bin/pinentry-octovault
-# Docker supplies a private /dev. The runner has loaded loop and the device-mapper crypto target.
-if [[ $(systemd-detect-virt --container || true) == docker ]]; then
-    install -d -m 0755 /dev/mapper
-    [[ -c /dev/mapper/control ]] || mknod -m 0600 /dev/mapper/control c 10 236
+if [[ $mode == --installed-restore ]]; then
+    dpkg-query -W -f='Installed package: ${Package} ${Version}\n' octovault
+    [[ -x /usr/bin/octovault && -x /usr/libexec/octovault/restore-target ]]
+else
+    make build/octovaultd build/octovault build/restore-target
+    install -Dm 0755 build/restore-target /usr/libexec/octovault/restore-target
+    # Only the security-key device exchange is simulated in this disposable image.
+    # Enrollment encryption, vault service, passphrase verification and Tomb mounts are real.
+    read -r -a fido_cflags <<<"$(pkg-config --cflags json-glib-1.0 libfido2 openssl)"
+    read -r -a fido_libs <<<"$(pkg-config --libs json-glib-1.0 libfido2 openssl)"
+    cc -std=c11 -Wall -Wextra -Werror "${fido_cflags[@]}" tests/service/fido_fixture.c -o "$work/fido-device" "${fido_libs[@]}"
+    install -Dm 0755 "$work/fido-device" /usr/libexec/octovault/fido2
+    install -Dm 0755 build/octovaultd /usr/libexec/octovault/daemon
+    install -Dm 0755 build/octovault /usr/bin/octovault
+    make build/pinentry-octovault build/tomb-mount
+    install -Dm 0755 build/pinentry-octovault /usr/bin/pinentry-octovault
+    # Docker supplies a private /dev. The runner has loaded loop and the device-mapper crypto target.
+    if [[ $(systemd-detect-virt --container || true) == docker ]]; then
+        install -d -m 0755 /dev/mapper
+        [[ -c /dev/mapper/control ]] || mknod -m 0600 /dev/mapper/control c 10 236
+    fi
+    [[ -c /dev/loop-control && -c /dev/mapper/control ]]
+    install -Dm 0755 build/tomb-mount /usr/libexec/octovault/tomb-mount
+    install -Dm 0755 lib/octovault/backend /usr/libexec/octovault/backend
+    install -Dm 0755 lib/octovault/priority-backend /usr/libexec/octovault/priority-backend
+    install -d /usr/lib/octovault
+    install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh lib/octovault/*.jq /usr/lib/octovault/
+    install -Dm 0644 data/io.vdm.octovault.policy /usr/share/polkit-1/actions/io.vdm.octovault.policy
+    install -Dm 0644 data/io.vdm.OctoVault1.conf /usr/share/dbus-1/system.d/io.vdm.OctoVault1.conf
+    install -Dm 0644 data/io.vdm.OctoVault1.service /usr/share/dbus-1/system-services/io.vdm.OctoVault1.service
+    install -Dm 0644 systemd/octovault.service /etc/systemd/system/octovault.service
 fi
-[[ -c /dev/loop-control && -c /dev/mapper/control ]]
-install -Dm 0755 build/tomb-mount /usr/libexec/octovault/tomb-mount
-install -Dm 0755 lib/octovault/backend /usr/libexec/octovault/backend
-install -Dm 0755 lib/octovault/priority-backend /usr/libexec/octovault/priority-backend
-install -d /usr/lib/octovault
-install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh lib/octovault/*.jq /usr/lib/octovault/
-install -Dm 0644 data/io.vdm.octovault.policy /usr/share/polkit-1/actions/io.vdm.octovault.policy
-install -Dm 0644 data/io.vdm.OctoVault1.conf /usr/share/dbus-1/system.d/io.vdm.OctoVault1.conf
-install -Dm 0644 data/io.vdm.OctoVault1.service /usr/share/dbus-1/system-services/io.vdm.OctoVault1.service
-install -Dm 0644 systemd/octovault.service /etc/systemd/system/octovault.service
 
 step 'creating an administrator and two accounts without sudo privileges'
-[[ $(passwd -S root | awk '{print $2}') == L ]]
+if [[ $mode == --disposable-system ]]; then [[ $(passwd -S root | awk '{print $2}') == L ]]; fi
 admin_password=$(cat /proc/sys/kernel/random/uuid)
 for user in "$administrator" "$ordinary" "$other"; do
     useradd --create-home --shell /bin/bash "$user"
@@ -219,6 +240,22 @@ for capability_field in CapPrm CapEff; do
         exit 1
     fi
 done
+if [[ $mode == --installed-restore ]]; then
+    # Test the package exactly as installed, including its systemd capability
+    # bounding set, while leaving the distro's AppArmor and userns setup intact.
+    for capability_field in CapPrm CapEff; do
+        daemon_capabilities=$(awk -v field="$capability_field:" '$1 == field {print $2}' "/proc/$daemon_pid/status")
+        (( (16#$daemon_capabilities & 0x200000) != 0 ))
+    done
+    # Only this supplementary group can create the alternate destination.
+    usermod -a -G "$other" "$ordinary"
+    install -d -m 0770 -o root -g "$other" "$work/group-recovery"
+    start_client "$ordinary" guest
+    # shellcheck source=tests/installed-personal-restore.sh
+    source tests/installed-personal-restore.sh
+    test_installed_personal_restore "$ordinary"
+    exit 0
+fi
 step 'starting a real local user login session'
 [[ $(loginctl show-seat seat0 --property=CanTTY --value) == no ]] || {
     printf 'This fixture requires the disposable runner\047s non-VT container seat.\n' >&2

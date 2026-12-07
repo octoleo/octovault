@@ -19,7 +19,7 @@ GUI_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GUI_PKGS))
 GUI_LIBS := $(shell $(PKG_CONFIG) --libs $(GUI_PKGS))
 
 .PHONY: all gui check test lint install clean package
-all: build/octovault build/octovaultd build/octovault-session build/pinentry-octovault build/steghide build/fido2 build/app-key build/text-carrier build/tomb-mount gui
+all: build/octovault build/octovaultd build/octovault-session build/pinentry-octovault build/steghide build/fido2 build/app-key build/text-carrier build/tomb-mount build/restore-target gui
 gui: build/octovault-gtk build/unlock-prompt
 
 build:
@@ -55,6 +55,9 @@ build/steghide: src/service/steghide.c | build
 build/tomb-mount: src/service/tomb-mount.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+build/restore-target: src/service/restore-target.c src/service/restore-stage.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 build/text-carrier: src/service/text-carrier.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell $(PKG_CONFIG) --cflags glib-2.0) $< -o $@ $(LDFLAGS) $(shell $(PKG_CONFIG) --libs glib-2.0)
 
@@ -78,7 +81,7 @@ install: all
 	install -m 0755 build/octovaultd $(DESTDIR)$(PREFIX)/libexec/octovault/daemon
 	install -m 0755 build/steghide $(DESTDIR)$(PREFIX)/libexec/octovault/steghide
 	install -m 0755 build/fido2 $(DESTDIR)$(PREFIX)/libexec/octovault/fido2
-	install -m 0755 build/app-key build/unlock-prompt build/text-carrier build/tomb-mount $(DESTDIR)$(PREFIX)/libexec/octovault/
+	install -m 0755 build/app-key build/unlock-prompt build/text-carrier build/tomb-mount build/restore-target $(DESTDIR)$(PREFIX)/libexec/octovault/
 	install -m 0755 lib/octovault/backend $(DESTDIR)$(PREFIX)/libexec/octovault/backend
 	install -m 0755 lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend $(DESTDIR)$(PREFIX)/libexec/octovault/
 	install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh lib/octovault/*.jq $(DESTDIR)$(PREFIX)/lib/octovault/

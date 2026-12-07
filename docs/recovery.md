@@ -56,7 +56,9 @@ Open OctoVault and choose **Connect existing backup…**. Select or add the stor
 
 Choose the dated snapshot for the source computer and paths you need. Select files and folders across directories, restore a dated search match, or choose **Restore entire snapshot**. A file or folder selection is literal, including brackets and wildcards in its name. Review the output paths and overwrite choice before starting. **Restore to original location** puts the data back at its recorded absolute paths. **Restore to another folder** keeps the snapshot hierarchy beneath the folder you choose.
 
-**Keep existing files** is the default. Ubuntu 24.04’s Restic 0.16.4 can safely use this option with a new or empty destination. It requires explicit overwrite approval for the original location or an occupied folder. Newer Restic versions expose their native conditional overwrite choices. Restic verifies the files it restores.
+If an archived filename is shown with a replacement character (�), Restic’s listing may represent more than one filename with the same text. Select its containing folder or restore the entire snapshot to recover the original filename bytes.
+
+**Keep existing files** is the default. Ubuntu 24.04’s system Restic 0.16.4 can use this option when OctoVault creates a new destination folder. For the original location or any folder that already exists, select **Overwrite existing files** to approve the restore. Ubuntu 26.04’s system Restic also supports **Keep existing files** in an existing folder and the native **if-newer** and **if-changed** policies. Restic verifies the files it restores.
 
 Personal repositories and their destinations and plans must all use personal scope. Personal restore runs as your account and can write only where that account is allowed; it cannot restore arbitrary system ownership. Restoring protected system files requires an administrator-managed repository and system authorization. Existing personal records keep their scope even when operated from a management session.
 
