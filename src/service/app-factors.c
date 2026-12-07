@@ -99,7 +99,10 @@ static const gchar *app_factor_mode(JsonObject *store, guint32 uid)
 
 /* Fixed-size rate state lives in a separate private file: ordinary attempts must
  * not modify the access policy revision. A torn/unsafe record fails closed. */
-typedef struct { guint64 failures, next; } AppFactorRate;
+#ifndef OV_APP_RATE_NOW
+#define OV_APP_RATE_NOW() g_get_real_time()
+#endif
+typedef struct { guint64 failures, next_usec; } AppFactorRate;
 
 static int app_factor_open_rate(guint32 uid, AppFactorRate *rate, GError **error)
 {
@@ -118,8 +121,8 @@ static int app_factor_open_rate(guint32 uid, AppFactorRate *rate, GError **error
     if (valid && fresh) valid = pwrite(fd, encoded, sizeof(encoded), 0) == (ssize_t)sizeof(encoded) && !fsync(fd) && !fsync(directory);
     else if (valid) valid = st.st_size == (off_t)sizeof(encoded) && pread(fd, encoded, sizeof(encoded), 0) == (ssize_t)sizeof(encoded);
     close(directory);
-    rate->failures = GUINT64_FROM_BE(encoded[0]); rate->next = GUINT64_FROM_BE(encoded[1]);
-    if (valid && rate->failures <= 32 && rate->next <= G_MAXINT64) return fd;
+    rate->failures = GUINT64_FROM_BE(encoded[0]); rate->next_usec = GUINT64_FROM_BE(encoded[1]);
+    if (valid && rate->failures <= 32 && rate->next_usec <= G_MAXINT64) return fd;
     if (fd >= 0) close(fd);
     access_store_error(error, "The application authentication attempt counter is unavailable.");
     return -1;
@@ -127,7 +130,7 @@ static int app_factor_open_rate(guint32 uid, AppFactorRate *rate, GError **error
 
 static gboolean app_factor_write_rate(int fd, const AppFactorRate *rate, GError **error)
 {
-    guint64 encoded[] = { GUINT64_TO_BE(rate->failures), GUINT64_TO_BE(rate->next) };
+    guint64 encoded[] = { GUINT64_TO_BE(rate->failures), GUINT64_TO_BE(rate->next_usec) };
     if (pwrite(fd, encoded, sizeof(encoded), 0) == (ssize_t)sizeof(encoded) && !fsync(fd)) return TRUE;
     access_store_error(error, "The application authentication attempt counter could not be saved.");
     return FALSE;
@@ -316,10 +319,11 @@ static gboolean app_factor_check(AppChallenge *c, JsonObject *store, JsonObject 
     AppFactorRate rate = {0};
     int fd = app_factor_open_rate(c->uid, &rate, error);
     if (fd < 0) return FALSE;
-    guint64 now = (guint64)(g_get_real_time() / G_USEC_PER_SEC);
-    if (rate.next > now) {
+    guint64 now = OV_APP_RATE_NOW();
+    if (rate.next_usec > now) {
+        guint64 seconds = (rate.next_usec - now + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC;
         close(fd);
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "Try again in %" G_GUINT64_FORMAT " seconds.", rate.next - now);
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "Try again in %" G_GUINT64_FORMAT " second%s.", seconds, seconds == 1 ? "" : "s");
         return FALSE;
     }
     guchar digest[32] = {0};
@@ -338,8 +342,11 @@ static gboolean app_factor_check(AppChallenge *c, JsonObject *store, JsonObject 
     OPENSSL_cleanse(digest, sizeof(digest));
     if (!valid) {
         rate.failures = MIN(rate.failures + 1, 32);
-        rate.next = now + MIN((guint64)1 << MIN(rate.failures - 1, 12), (guint64)3600);
-    } else { rate.failures = 0; rate.next = 0; }
+        guint64 seconds = MIN((guint64)1 << MIN(rate.failures - 1, 12), (guint64)3600);
+        /* Start the full delay after the verifier, retaining subsecond precision
+         * in the root-owned record across requests and daemon restarts. */
+        rate.next_usec = OV_APP_RATE_NOW() + seconds * G_USEC_PER_SEC;
+    } else { rate.failures = 0; rate.next_usec = 0; }
     gboolean saved = app_factor_write_rate(fd, &rate, error);
     close(fd);
     if (saved && !valid) access_store_error(error, "The application credential was not accepted.");

@@ -4,6 +4,16 @@
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
 static gchar *policy_path, *passwd_path;
+static gint64 rate_clock, rate_clock_step;
+
+static gint64 test_rate_now(void)
+{
+    gint64 now = rate_clock;
+    rate_clock += rate_clock_step;
+    return now;
+}
+
+#define OV_APP_RATE_NOW() test_rate_now()
 #define OV_ACCESS_PATH policy_path
 #define OV_ACCESS_PASSWD_PATH passwd_path
 #define main octovault_daemon_entrypoint
@@ -156,14 +166,20 @@ static void private_storage_and_recovery(void)
     g_autofree gchar *attempt = issue(&p, store, NULL);
     json_object_set_string_member(params, "challenge", attempt);
     g_autoptr(GError) error = NULL;
+    /* The wrong PIN is submitted just before a second boundary. Simulate a
+     * 250-ms verification so the next call tests the entire post-check delay. */
+    rate_clock = G_GINT64_CONSTANT(1700000000900000);
+    rate_clock_step = 250000;
     g_assert_null(app_factor_verify(&p, store, params, &error));
     g_assert_nonnull(error); g_clear_error(&error);
+    const gint64 retry_at = G_GINT64_CONSTANT(1700000002150000);
+    rate_clock = retry_at - 1; rate_clock_step = 0;
     g_autofree gchar *retry = issue(&p, store, NULL);
     json_object_set_string_member(params, "challenge", retry);
     json_object_set_string_member(params, "pin", "829442");
     g_assert_null(app_factor_verify(&p, store, params, &error));
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_BUSY); g_clear_error(&error);
-    g_usleep(1100000);
+    rate_clock = retry_at;
     g_autofree gchar *last = issue(&p, store, NULL);
     json_object_set_string_member(params, "challenge", last);
     p.duration = 250;
