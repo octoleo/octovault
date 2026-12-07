@@ -70,7 +70,7 @@ static gboolean in_list(const gchar *key, const gchar *const *keys)
 static gboolean is_secret(const gchar *key)
 {
     const gchar *keys[] = { "password", "old_password", "new_password", "access_key", "secret_key", "ssh_private_key",
-        "ssh_passphrase", "rest_username", "rest_password", "session_token", "pin", "old_pin", "new_pin", "recovery_code", "new_recovery_code", NULL };
+        "ssh_passphrase", "rest_username", "rest_password", "session_token", "pin", "fido2_pin", "old_pin", "new_pin", "recovery_code", "new_recovery_code", NULL };
     return in_list(key, keys);
 }
 

@@ -14,6 +14,8 @@ ov_vault_temporary() { :; }
 ov_as_user() { "$@"; }
 ov_secret_fd() { exec {OV_SECRET_FD}< <(printf '%s' "$1"); }
 ov_vault_status() { printf '%s\n' "$1"; }
+ov_vault_pin() { OV_VAULT_CONTAINER_ALIAS=/unit-fixture; }
+ov_vault_verify_luks_key() { cmp -s - "$WORK/plain.key"; }
 ov_load() { OV_RECORD=$SAVED; }
 ov_save() { SAVED=$3; printf '%s\n' "$SAVED" > "$WORK/saved.json"; }
 ov_ok() { printf '%s\n' "$1"; }
@@ -35,6 +37,7 @@ if ! printf 'recovery-passphrase' | gpg --no-options --homedir "$WORK/gpg" --bat
     # Restricted sandboxes may forbid gpg-agent sockets. Keep schema/update
     # tests runnable here; CI must exercise the actual encrypted key above.
     mkdir "$WORK/bin"
+    export OCTOVAULT_TEST_PLAIN_KEY="$WORK/plain.key"
     cat > "$WORK/bin/gpg" <<'MOCK'
 #!/bin/bash
 status_fd=''
@@ -51,6 +54,7 @@ if [[ $value != recovery-passphrase ]]; then
     exit 2
 fi
 if [[ -n $status_fd ]]; then printf '[GNUPG:] DECRYPTION_OKAY\n' >&"$status_fd"; fi
+cat -- "$OCTOVAULT_TEST_PLAIN_KEY"
 MOCK
     chmod +x "$WORK/bin/gpg"
     export PATH="$WORK/bin:$PATH"
@@ -85,6 +89,27 @@ for failure_case in 0:key_verification_failed 2:key_verification_failed 124:veri
     )
 done
 printf 'ok - GPG infrastructure failures and timeouts preserve the saved enrollment and report their cause\n'
+(
+    generation=$(jq -er .fido2_generation <<<"$SAVED")
+    OV_PARAMS=$(jq -nc --arg g "$generation" '{id:"vaulttest",fido2:null,fido2_generation:$g}')
+    assert_error password_required ov_vault_update
+    OV_PARAMS=$(jq '.password="wrong"' <<<"$OV_PARAMS")
+    assert_error invalid_password ov_vault_update
+    OV_PARAMS=$(jq '.password="recovery-passphrase" | .name="unrelated edit"' <<<"$OV_PARAMS")
+    assert_error invalid_fido2_update ov_vault_update
+    OV_PARAMS=$(jq 'del(.name) | .fido2_generation="stale"' <<<"$OV_PARAMS")
+    assert_error fido2_changed ov_vault_update
+    OV_PARAMS=$(jq --arg g "$generation" '.fido2_generation=$g' <<<"$OV_PARAMS")
+    (
+        ov_vault_verify_luks_key() { cat >/dev/null; return 1; }
+        assert_error key_verification_failed ov_vault_update
+    )
+    cmp "$WORK/saved.json" "$WORK/verified-record.json"
+    ov_vault_update >/dev/null
+    jq -e 'has("fido2")==false and has("fido2_generation")==false' <<<"$SAVED" >/dev/null
+    assert_error fido2_changed ov_vault_update
+)
+printf 'ok - removing a security key requires its original matching Tomb credential and generation\n'
 # Image carriers contain the encrypted key without its public armor. Exercise
 # actual GPG and steghide together; only redirect the installed helper path.
 if [[ $REAL_GPG == true ]] && command -v steghide >/dev/null; then
@@ -139,6 +164,8 @@ fi
 # A new key file means a new recovery secret; a saved old descriptor is removed.
 cp "$WORK/tomb.key" "$WORK/other.key"
 OV_PARAMS=$(jq -nc --arg key "$WORK/other.key" '{id:"vaulttest",key_file:$key}')
+assert_error password_required ov_vault_update
+OV_PARAMS=$(jq '.password="recovery-passphrase"' <<<"$OV_PARAMS")
 ov_vault_update >/dev/null
 jq -e 'has("fido2")|not' <<< "$SAVED" >/dev/null
 printf 'ok - changing the Tomb key invalidates FIDO enrollment without changing the key bytes\n'

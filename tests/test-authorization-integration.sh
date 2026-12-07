@@ -136,6 +136,12 @@ read -r -a libs <<< "$(pkg-config --libs polkit-agent-1 gio-2.0 json-glib-1.0)"
 cc -std=c11 -Wall -Wextra -Werror -Isrc/service "${cflags[@]}" \
     tests/service/authorization_agent.c src/service/client.c -o "$work/agent" "${libs[@]}"
 chmod 0755 "$work/agent"
+# Only the security-key device exchange is simulated in this disposable image.
+# Enrollment encryption, vault service, passphrase verification and Tomb mounts are real.
+read -r -a fido_cflags <<<"$(pkg-config --cflags json-glib-1.0 libfido2 openssl)"
+read -r -a fido_libs <<<"$(pkg-config --libs json-glib-1.0 libfido2 openssl)"
+cc -std=c11 -Wall -Wextra -Werror "${fido_cflags[@]}" tests/service/fido_fixture.c -o "$work/fido-device" "${fido_libs[@]}"
+install -Dm 0755 "$work/fido-device" /usr/libexec/octovault/fido2
 install -Dm 0755 build/octovaultd /usr/libexec/octovault/daemon
 install -Dm 0755 build/octovault /usr/bin/octovault
 make build/pinentry-octovault build/tomb-mount
@@ -385,6 +391,10 @@ check '.response.ok'
 if findmnt -rn --mountpoint "$ticket_mount" >/dev/null; then exit 1; fi
 [[ ! -e $ticket_mount/fixture ]]
 
+# shellcheck source=tests/vault-fido-removal.sh
+source tests/vault-fido-removal.sh
+test_vault_fido_removal "$other" "$ticket_vault" "$ticket_mount"
+
 step 'running a saved personal backup with the dashboard locked and an application PIN enrolled'
 source_file="/home/$other/authorization-backup-input"
 runuser -u "$other" -- touch "$source_file"
@@ -404,6 +414,11 @@ check '.response.ok'
 query "$other" '{"op":"access.status","params":{}}'
 check '.response.data.app_mode == "pin" and (.response.data.authorized|not)'
 expect_locked_inventory "$other"
+for operation in repository.snapshots repository.restore-options repository.files repository.find repository.restore; do
+    query "$other" "$(jq -cn --arg id "$personal_repository" --arg op "$operation" \
+        '{op:$op,params:{id:$id}}')"
+    check '(.response.ok|not) and (.response|has("data")|not)'
+done
 prompts=$(jq -er .challenges <<< "$last")
 query "$other" "$(jq -cn --arg id "$plan" '{op:"task.backup",params:{id:$id}}')"
 check ".response.ok and .response.data == {} and .challenges == $prompts"

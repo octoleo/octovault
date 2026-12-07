@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <poll.h>
 static gchar *test_directory, *test_access_path, *test_passwd_path, *test_defs_path;
 #define OV_ACCESS_PATH test_access_path
 #define OV_ACCESS_PASSWD_PATH test_passwd_path
@@ -33,6 +34,8 @@ static void valid_request(void)
     g_assert_true(parse_request(&pending)); g_assert_cmpstr(pending.op, ==, "vault.open"); g_free(pending.op);
     g_assert_false(config_read("repository.snapshots"));
     g_assert_false(config_read("repository.files"));
+    g_assert_false(config_read("repository.restore-options"));
+    g_assert_true(access_contains("repository.restore-options", access_managed_operations));
     g_assert_false(config_read("vault.search"));
     g_assert_true(config_read("repository.get"));
     g_assert_true(config_read("backup.history"));
@@ -43,6 +46,111 @@ static void valid_request(void)
     g_assert_true(config_read("diagnostic.list"));
     g_assert_true(config_read("diagnostic.get"));
     g_assert_false(config_read("diagnostic.delete"));
+}
+
+static void private_credential_packet(void)
+{
+    const gchar *request = "{\"op\":\"vault.open\",\"params\":{\"fido2_pin\":\"\"}}";
+    int pair[2];
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), ==, 0);
+    Job j = { .request = g_strdup(request), .secret_field = "fido2_pin", .secret_handle = pair[1] + 1 };
+    g_assert_cmpint(send(pair[0], "example", 7, MSG_NOSIGNAL), ==, 7);
+    g_assert_true(job_read_credential(&j));
+    g_assert_cmpint(j.secret_handle, ==, 0);
+    g_assert_nonnull(strstr(j.request, "example"));
+    wipe(j.request); g_free(j.request); close(pair[0]);
+
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), ==, 0);
+    j.request = g_strdup(request); j.secret_handle = pair[1] + 1;
+    close(pair[0]); /* Client cancelled before its authorization succeeded. */
+    g_assert_false(job_read_credential(&j));
+    g_assert_cmpint(j.secret_handle, ==, 0);
+    g_assert_cmpstr(j.request, ==, request);
+    g_free(j.request);
+}
+
+typedef struct {
+    gint fd;
+    GMainLoop *loop;
+} PrivatePeer;
+
+static GIOStream *test_socket_stream(int fd)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocket) socket = g_socket_new_from_fd(fd, &error);
+    g_assert_no_error(error);
+    return G_IO_STREAM(g_socket_connection_factory_create_connection(socket));
+}
+
+static void private_peer_call(GDBusConnection *peer, const gchar *sender, const gchar *path, const gchar *interface,
+                              const gchar *method, GVariant *parameters, GDBusMethodInvocation *invocation, gpointer user_data)
+{
+    (void)sender; (void)path; (void)interface;
+    PrivatePeer *test = user_data;
+    const gchar *document; gint index;
+    g_assert_cmpstr(method, ==, "SubmitPrivate");
+    g_variant_get(parameters, "(&sh)", &document, &index);
+    g_assert_null(strstr(document, "private-test-pin"));
+    g_assert_nonnull(strstr(document, "fido2_credential"));
+    GUnixFDList *fds = g_dbus_message_get_unix_fd_list(g_dbus_method_invocation_get_message(invocation));
+    g_assert_cmpint(g_unix_fd_list_get_length(fds), ==, 1);
+    int fd = g_unix_fd_list_get(fds, index, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    char received[64] = {0};
+    g_assert_cmpint(recv(fd, received, sizeof(received), MSG_DONTWAIT), ==, -1);
+    g_assert_cmpint(errno, ==, EAGAIN);
+    g_dbus_method_invocation_return_value(invocation, g_variant_new("(s)", "authorized-job"));
+    g_assert_true(g_dbus_connection_flush_sync(peer, NULL, NULL));
+    struct pollfd event = { .fd = fd, .events = POLLIN };
+    g_assert_cmpint(poll(&event, 1, 5000), ==, 1);
+    g_assert_cmpint(recv(fd, received, sizeof(received), MSG_DONTWAIT), ==, (ssize_t)strlen("private-test-pin"));
+    g_assert_cmpstr(received, ==, "private-test-pin");
+    wipe(received); close(fd);
+    g_main_loop_quit(test->loop);
+}
+
+static gpointer private_peer_server(gpointer data)
+{
+    PrivatePeer *test = data;
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+    test->loop = g_main_loop_new(context, FALSE);
+    g_autofree gchar *guid = g_dbus_generate_guid();
+    g_autoptr(GIOStream) stream = test_socket_stream(test->fd);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GDBusConnection) peer = g_dbus_connection_new_sync(stream, guid,
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_SERVER | G_DBUS_CONNECTION_FLAGS_DELAY_MESSAGE_PROCESSING,
+        NULL, NULL, &error);
+    g_assert_no_error(error);
+    g_autoptr(GDBusNodeInfo) info = g_dbus_node_info_new_for_xml(introspection, &error);
+    g_assert_no_error(error);
+    static const GDBusInterfaceVTable table = { .method_call = private_peer_call };
+    guint registered = g_dbus_connection_register_object(peer, OV_OBJECT_PATH, info->interfaces[0], &table, test, NULL, &error);
+    g_assert_no_error(error); g_assert_cmpuint(registered, >, 0);
+    g_dbus_connection_start_message_processing(peer);
+    g_main_loop_run(test->loop);
+    g_dbus_connection_unregister_object(peer, registered);
+    g_main_loop_unref(test->loop);
+    g_main_context_pop_thread_default(context);
+    return NULL;
+}
+
+static void private_credential_dbus(void)
+{
+    int pair[2];
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), ==, 0);
+    PrivatePeer test = { .fd = pair[1] };
+    GThread *server = g_thread_new("private-peer", private_peer_server, &test);
+    g_autoptr(GIOStream) stream = test_socket_stream(pair[0]);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GDBusConnection) client = g_dbus_connection_new_sync(stream, NULL,
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT, NULL, NULL, &error);
+    g_assert_no_error(error);
+    g_autofree gchar *id = ov_client_submit(client, "{\"op\":\"vault.open\",\"params\":{\"id\":\"vault\","
+        "\"fido2_credential\":\"enrollment\",\"fido2_generation\":\"generation\",\"fido2_pin\":\"private-test-pin\"}}", &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(id, ==, "authorized-job");
+    g_thread_join(server);
 }
 
 static void session_allowlist(void)
@@ -515,6 +623,8 @@ int main(int argc, char **argv)
     test_access_path = g_build_filename(test_directory, "access.json", NULL);
     test_passwd_path = g_build_filename(test_directory, "passwd", NULL);
     test_defs_path = g_build_filename(test_directory, "login.defs", NULL);
+    g_test_add_func("/daemon/private-credential-dbus", private_credential_dbus);
+    g_test_add_func("/daemon/private-vault-credential", private_credential_packet);
     g_test_add_func("/daemon/identity-overrides", identity_overrides);
     g_test_add_func("/daemon/request-and-authorization", valid_request);
     g_test_add_func("/daemon/bounded-request", bounded_request);

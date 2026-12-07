@@ -7,6 +7,12 @@
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
 #include <openssl/rand.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
+#include <signal.h>
+#include <sys/stat.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <stdio.h>
@@ -27,7 +33,7 @@ static void wipe(void *p,size_t n){if(p)OPENSSL_cleanse(p,n);}
 static void wipe_string(char *p){if(p){wipe(p,strlen(p));g_free(p);}}
 static const char *string_member(JsonObject *o,const char *name){JsonNode *n=json_object_get_member(o,name);return n&&JSON_NODE_HOLDS_VALUE(n)&&json_node_get_value_type(n)==G_TYPE_STRING?json_node_get_string(n):NULL;}
 static void wipe_member(JsonObject *o,const char *name){const char *s=string_member(o,name);if(s)wipe((void *)s,strlen(s));}
-static void output(JsonObject *o){JsonNode *n=json_node_new(JSON_NODE_OBJECT);json_node_take_object(n,o);JsonGenerator *g=json_generator_new();json_generator_set_root(g,n);char *s=json_generator_to_data(g,NULL);puts(s);fflush(stdout);wipe_string(s);wipe_member(o,"password");g_object_unref(g);json_node_free(n);}
+static void output(FILE *stream, JsonObject *o){JsonNode *n=json_node_new(JSON_NODE_OBJECT);json_node_take_object(n,o);JsonGenerator *g=json_generator_new();json_generator_set_root(g,n);char *s=json_generator_to_data(g,NULL);fputs(s,stream);fputc('\n',stream);fflush(stream);wipe_string(s);wipe_member(o,"password");g_object_unref(g);json_node_free(n);}
 static gboolean fail(const char *code,const char *message){failure_code=code;failure=message;return FALSE;}
 static gboolean valid_id(const char *id){return id&&*id&&strlen(id)<=64&&strspn(id,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==strlen(id);}
 static gboolean decode(JsonObject *o,const char *name,unsigned char **bytes,size_t *length,size_t min,size_t max){
@@ -76,12 +82,30 @@ if(fido_cred_set_type(c,COSE_ES256)!=FIDO_OK||fido_cred_set_clientdata_hash(c,ch
 rc=fido_dev_make_cred(d,c,pin);if(rc!=FIDO_OK)goto done;e->credential_len=fido_cred_id_len(c);if(!e->credential_len||e->credential_len>1024)goto done;e->credential=g_memdup2(fido_cred_id_ptr(c),e->credential_len);ok=TRUE;
 done:wipe(challenge,32);wipe(user,32);fido_cred_free(&c);if(!ok)fido_error(rc);return ok;
 }
+/* With one allow-list entry CTAP permits the device to omit its credential
+ * descriptor. The credential-specific hmac-secret must still authenticate the
+ * saved GCM envelope before any plaintext can leave the helper. */
+static gboolean matches_assertion(const fido_assert_t *a, const Enrollment *e)
+{
+    if (fido_assert_count(a) != 1 || (fido_assert_flags(a, 0) & 0x05) != 0x05 ||
+        fido_assert_hmac_secret_len(a, 0) != 32) return FALSE;
+    size_t id_length = fido_assert_id_len(a, 0);
+    if (id_length && (id_length != e->credential_len ||
+        CRYPTO_memcmp(fido_assert_id_ptr(a, 0), e->credential, id_length))) return FALSE;
+    unsigned char rp_hash[32];
+    unsigned int length = 0;
+    const unsigned char *auth = fido_assert_authdata_raw_ptr(a, 0);
+    return auth && fido_assert_authdata_raw_len(a, 0) >= 37 &&
+        EVP_Digest(RP, strlen(RP), rp_hash, &length, EVP_sha256(), NULL) == 1 &&
+        length == sizeof(rp_hash) && CRYPTO_memcmp(rp_hash, auth, sizeof(rp_hash)) == 0;
+}
+
 static gboolean derive(fido_dev_t *d,const char *pin,const Enrollment *e,unsigned char key[32]){
 fido_assert_t *a=fido_assert_new();unsigned char challenge[32];int rc=FIDO_ERR_INTERNAL;gboolean ok=FALSE;EVP_PKEY_CTX *ctx=NULL;size_t n=32;
 if(!a||RAND_bytes(challenge,32)!=1)goto done;
 if(fido_assert_set_rp(a,RP)!=FIDO_OK||fido_assert_set_clientdata_hash(a,challenge,32)!=FIDO_OK||fido_assert_allow_cred(a,e->credential,e->credential_len)!=FIDO_OK||fido_assert_set_extensions(a,FIDO_EXT_HMAC_SECRET)!=FIDO_OK||fido_assert_set_hmac_salt(a,e->salt,32)!=FIDO_OK||fido_assert_set_up(a,FIDO_OPT_TRUE)!=FIDO_OK||fido_assert_set_uv(a,FIDO_OPT_TRUE)!=FIDO_OK)goto done;
 rc=fido_dev_get_assert(d,a,pin);if(rc!=FIDO_OK)goto done;
-if(fido_assert_count(a)!=1||(fido_assert_flags(a,0)&0x05)!=0x05||fido_assert_hmac_secret_len(a,0)!=32)goto done;
+if(!matches_assertion(a,e)){rc=FIDO_ERR_INVALID_SIG;goto done;}
 ctx=EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF,NULL);
 if(!ctx||EVP_PKEY_derive_init(ctx)<=0||EVP_PKEY_CTX_set_hkdf_md(ctx,EVP_sha256())<=0||EVP_PKEY_CTX_set1_hkdf_salt(ctx,e->salt,32)<=0||EVP_PKEY_CTX_set1_hkdf_key(ctx,fido_assert_hmac_secret_ptr(a,0),32)<=0||EVP_PKEY_CTX_add1_hkdf_info(ctx,(const unsigned char *)DOMAIN,strlen(DOMAIN))<=0||EVP_PKEY_derive(ctx,key,&n)<=0||n!=32)goto done;
 ok=TRUE;
@@ -105,32 +129,143 @@ if(!*length||memchr(password,0,*length)||!g_utf8_validate((const char *)password
 done:if(!ok&&!encrypt)wipe(password,PASSWORD_LIMIT+1);g_free(aad);EVP_CIPHER_CTX_free(c);return ok;
 }
 #ifndef OCTOVAULT_FIDO_TEST
-int main(int argc,char **argv){
-struct rlimit limit={0,0};setrlimit(RLIMIT_CORE,&limit);if(prctl(PR_SET_DUMPABLE,0)!=0)return 1;
-if(argc!=2||(strcmp(argv[1],"enroll")&&strcmp(argv[1],"unlock")))return 2;
-gboolean enroll=!strcmp(argv[1],"enroll"),ok=FALSE;char input[INPUT_LIMIT+1];size_t used=fread(input,1,INPUT_LIMIT+1,stdin);
-JsonParser *parser=json_parser_new();JsonObject *request=NULL,*result=NULL;fido_dev_t *device=NULL;
-Enrollment e={0};unsigned char key[32]={0},password[PASSWORD_LIMIT+1]={0};size_t password_len=0;char *pin=NULL;
-if(used>INPUT_LIMIT||!json_parser_load_from_data(parser,input,used,NULL)||!JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))){fail("invalid_request","The FIDO2 request is invalid.");goto done;}
-request=json_node_get_object(json_parser_get_root(parser));const char *p=string_member(request,"pin");
-if(!p||!*p||strlen(p)>63){fail("pin_required","Enter the FIDO2 PIN for your security key.");goto done;}pin=g_strdup(p);
-if(enroll){
-const char *value=string_member(request,"password"),*id=string_member(request,"id");
-if(!valid_id(id)||!value||!*value||strlen(value)>PASSWORD_LIMIT||strchr(value,'\n')||strchr(value,'\r')){fail("invalid_request","Provide the vault identity and recovery passphrase.");goto done;}
-e.vault_id=g_strdup(id);password_len=strlen(value);memcpy(password,value,password_len);
-if(RAND_bytes(e.salt,32)!=1||RAND_bytes(e.nonce,12)!=1)goto done;
-}else{
-JsonNode *n=json_object_get_member(request,"enrollment");
-if(!n||!JSON_NODE_HOLDS_OBJECT(n)||!parse_enrollment(json_node_get_object(n),&e)){fail("invalid_enrollment","The saved FIDO2 enrollment is invalid. Use your recovery passphrase.");goto done;}
+static volatile sig_atomic_t interrupted;
+static void interrupt_io(int signo)
+{
+    (void)signo;
+    interrupted = 1;
+    close(STDIN_FILENO);
+    close(STDOUT_FILENO);
 }
-wipe_member(request,"pin");wipe_member(request,"password");json_object_remove_member(request,"pin");json_object_remove_member(request,"password");wipe(input,sizeof(input));fido_init(0);device=open_device();if(!device)goto done;
-if(enroll&&!create_credential(device,pin,&e))goto done;
-if(!derive(device,pin,&e,key))goto done;
-if(!crypt_password(&e,key,password,&password_len,enroll)){fail("invalid_enrollment","The security key could not decrypt this enrollment. Use your recovery passphrase.");goto done;}
-result=json_object_new();if(enroll)json_object_set_object_member(result,"enrollment",serialize(&e));else json_object_set_string_member(result,"password",(const char *)password);ok=TRUE;
+
+static gboolean anonymous_root_pipe(int fd, gboolean output_pipe)
+{
+    struct stat info;
+    char name[64], link[64];
+    snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(name, link, sizeof(link) - 1);
+    if (n < 0 || (size_t)n >= sizeof(link) - 1) return FALSE;
+    link[n] = 0;
+    int flags = fcntl(fd, F_GETFL);
+    return flags >= 0 && (flags & O_ACCMODE) == (output_pipe ? O_WRONLY : O_RDONLY) &&
+        !fstat(fd, &info) && S_ISFIFO(info.st_mode) && info.st_uid == 0 && g_str_has_prefix(link, "pipe:[");
+}
+
+/* Only the fixed privileged backend may start open. Drop its identity before
+ * accepting a PIN or touching USB. No worker lock or secret FD travels on. */
+static gboolean prepare_worker(const char *owner)
+{
+    if (getuid() != 0 || geteuid() != 0 || !anonymous_root_pipe(STDIN_FILENO, FALSE) ||
+        !anonymous_root_pipe(STDOUT_FILENO, TRUE) || !owner || !*owner ||
+        strspn(owner, "0123456789") != strlen(owner)) return FALSE;
+    char *end = NULL;
+    errno = 0;
+    guint64 value = g_ascii_strtoull(owner, &end, 10);
+    if (errno || *end || value >= G_MAXUINT32) return FALSE;
+    pid_t parent = getppid();
+    if (close_range(3, ~0U, 0) != 0 || clearenv() != 0) return FALSE;
+    struct passwd *account = getpwuid((uid_t)value);
+    if (!account) return FALSE;
+    gid_t gid = account->pw_gid;
+    /* A restricted root user namespace may prohibit setgroups entirely.
+     * An already empty supplementary group list contains no inherited rights. */
+    if (initgroups(account->pw_name, gid) < 0 && (errno != EPERM || getgroups(0, NULL) != 0)) return FALSE;
+    if (setresgid(gid, gid, gid) < 0 || setresuid((uid_t)value, (uid_t)value, (uid_t)value) < 0) return FALSE;
+    return !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) && !prctl(PR_SET_DUMPABLE, 0) &&
+        !prctl(PR_SET_PDEATHSIG, SIGTERM) && getppid() == parent;
+}
+
+static gboolean write_secret(const unsigned char *data, size_t length)
+{
+    size_t sent = 0;
+    while (sent < length && !interrupted) {
+        ssize_t n = write(STDOUT_FILENO, data + sent, length - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return FALSE;
+        sent += (size_t)n;
+    }
+    return sent == length && !interrupted;
+}
+
+int main(int argc, char **argv)
+{
+    struct rlimit limit = {0,0};
+    if (setrlimit(RLIMIT_CORE, &limit) != 0 || prctl(PR_SET_DUMPABLE, 0) != 0) return 1;
+    gboolean enrolling = argc == 2 && !strcmp(argv[1], "enroll");
+    if (!enrolling && (argc != 3 || strcmp(argv[1], "open"))) return 2;
+    struct sigaction sig = {.sa_handler = interrupt_io};
+    sigemptyset(&sig.sa_mask);
+    if (sigaction(SIGTERM, &sig, NULL) || sigaction(SIGINT, &sig, NULL) || signal(SIGPIPE, SIG_IGN) == SIG_ERR) return 1;
+    if (!enrolling && !prepare_worker(argv[2])) return 1;
+    char input[INPUT_LIMIT + 1] = {0}, pin[64] = {0};
+    unsigned char key[32] = {0}, password[PASSWORD_LIMIT + 1] = {0};
+    size_t used = 0, password_len = 0;
+    gboolean ok = FALSE;
+    JsonParser *parser = json_parser_new();
+    JsonObject *request = NULL;
+    fido_dev_t *device = NULL;
+    Enrollment e = {0};
+    while (!interrupted && used < sizeof(input)) {
+        ssize_t n = read(STDIN_FILENO, input + used, sizeof(input) - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) goto done;
+        if (n == 0) break;
+        used += (size_t)n;
+    }
+    if (interrupted || used > INPUT_LIMIT || !json_parser_load_from_data(parser, input, used, NULL) ||
+        !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
+        fail("invalid_request", "The FIDO2 request is invalid."); goto done;
+    }
+    request = json_node_get_object(json_parser_get_root(parser));
+    const char *supplied = string_member(request, "pin"), *id = string_member(request, "id");
+    if (!supplied || !*supplied || strlen(supplied) >= sizeof(pin)) {
+        fail("pin_required", "Enter the FIDO2 PIN for your security key."); goto done;
+    }
+    memcpy(pin, supplied, strlen(supplied));
+    if (enrolling) {
+        const char *value = string_member(request, "password");
+        if (!valid_id(id) || !value || !*value || strlen(value) > PASSWORD_LIMIT || strchr(value, '\n') || strchr(value, '\r')) {
+            fail("invalid_request", "Provide the vault identity and recovery passphrase."); goto done;
+        }
+        e.vault_id = g_strdup(id); password_len = strlen(value); memcpy(password, value, password_len);
+        if (RAND_bytes(e.salt, 32) != 1 || RAND_bytes(e.nonce, 12) != 1) goto done;
+    } else {
+        JsonNode *n = json_object_get_member(request, "enrollment");
+        if (!valid_id(id) || !n || !JSON_NODE_HOLDS_OBJECT(n) ||
+            !parse_enrollment(json_node_get_object(n), &e) || strcmp(e.vault_id, id)) {
+            fail("invalid_enrollment", "The saved enrollment does not match the selected vault."); goto done;
+        }
+    }
+    wipe_member(request, "pin"); wipe_member(request, "password"); wipe(input, sizeof(input));
+    g_clear_object(&parser); request = NULL;
+    if (interrupted) goto done;
+    fido_init(0);
+    device = open_device();
+    if (!device || interrupted || (enrolling && !create_credential(device, pin, &e)) ||
+        interrupted || !derive(device, pin, &e, key) || interrupted) goto done;
+    if (!crypt_password(&e, key, password, &password_len, enrolling)) {
+        fail("invalid_enrollment", "The security key could not decrypt this enrollment."); goto done;
+    }
+    if (!interrupted && enrolling) {
+        JsonObject *result = json_object_new();
+        json_object_set_object_member(result, "enrollment", serialize(&e));
+        output(stdout, result);
+        ok = !ferror(stdout) && !interrupted;
+    } else if (!interrupted) {
+        ok = write_secret(password, password_len);
+    }
 done:
-wipe(input,sizeof(input));wipe(password,sizeof(password));wipe(key,sizeof(key));wipe_string(pin);
-if(device){fido_dev_close(device);fido_dev_free(&device);}g_free(e.credential);g_free(e.vault_id);wipe(&e,sizeof(e));
-if(!ok){result=json_object_new();json_object_set_string_member(result,"error",failure_code);json_object_set_string_member(result,"message",failure);}output(result);if(request){wipe_member(request,"pin");wipe_member(request,"password");}g_object_unref(parser);return ok?0:1;
+    wipe(input, sizeof(input)); wipe(password, sizeof(password)); wipe(key, sizeof(key)); wipe(pin, sizeof(pin));
+    if (request) { wipe_member(request, "pin"); wipe_member(request, "password"); }
+    g_clear_object(&parser);
+    if (device) { fido_dev_close(device); fido_dev_free(&device); }
+    g_free(e.credential); g_free(e.vault_id); wipe(&e, sizeof(e));
+    if (!ok && !interrupted) {
+        JsonObject *result = json_object_new();
+        json_object_set_string_member(result, "error", failure_code);
+        json_object_set_string_member(result, "message", failure);
+        output(enrolling ? stdout : stderr, result);
+    }
+    return ok ? 0 : 1;
 }
 #endif

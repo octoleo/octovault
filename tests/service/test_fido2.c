@@ -7,11 +7,19 @@ static int token_create(fido_dev_t *, fido_cred_t *, const char *);
 static int token_assert(fido_dev_t *, fido_assert_t *, const char *);
 #define fido_dev_make_cred token_create
 #define fido_dev_get_assert token_assert
+static gboolean wrong_id;
+static size_t token_id_length(const fido_assert_t *a,size_t i){return wrong_id?4:fido_assert_id_len(a,i);}
+static const unsigned char *token_id(const fido_assert_t *a,size_t i){
+    static const unsigned char other[]={9,2,3,4};return wrong_id?other:fido_assert_id_ptr(a,i);
+}
+#define fido_assert_id_len token_id_length
+#define fido_assert_id_ptr token_id
 #define OCTOVAULT_FIDO_TEST
 #include "../../src/service/fido2.c"
 static int token_result=FIDO_OK;
 static guint exchanges;
 static unsigned char flags=5, secret[32]={7};
+static gboolean wrong_rp;
 static int token_create(fido_dev_t *d,fido_cred_t *c,const char *pin){
     (void)d;exchanges++;g_assert_cmpstr(pin,==,"123456");g_assert_cmpstr(fido_cred_rp_id(c),==,RP);
     if(token_result!=FIDO_OK)return token_result;
@@ -21,6 +29,8 @@ static int token_assert(fido_dev_t *d,fido_assert_t *a,const char *pin){
     (void)d;exchanges++;g_assert_cmpstr(pin,==,"123456");g_assert_cmpstr(fido_assert_rp_id(a),==,RP);
     if(token_result!=FIDO_OK)return token_result;
     unsigned char data[37]={0};data[32]=flags;
+    unsigned int digest_len=0;g_assert_cmpint(EVP_Digest(RP,strlen(RP),data,&digest_len,EVP_sha256(),NULL),==,1);
+    if(wrong_rp)data[0]^=1;
     g_assert_cmpint(fido_assert_set_count(a,1),==,FIDO_OK);
     g_assert_cmpint(fido_assert_set_authdata_raw(a,0,data,sizeof(data)),==,FIDO_OK);
     return fido_assert_set_hmac_secret(a,0,secret,sizeof(secret));
@@ -53,6 +63,8 @@ static void pin_presence(void){
     Enrollment e={0};unsigned char key[32];fixture(&e,key);token_result=FIDO_ERR_PIN_INVALID;exchanges=0;
     g_assert_false(derive(NULL,"123456",&e,key));g_assert_cmpstr(failure_code,==,"pin_invalid");g_assert_cmpuint(exchanges,==,1);
     token_result=FIDO_OK;flags=1;g_assert_false(derive(NULL,"123456",&e,key));flags=4;g_assert_false(derive(NULL,"123456",&e,key));
+    flags=5;wrong_rp=TRUE;g_assert_false(derive(NULL,"123456",&e,key));wrong_rp=FALSE;
+    wrong_id=TRUE;g_assert_false(derive(NULL,"123456",&e,key));wrong_id=FALSE;
     token_result=FIDO_ERR_KEEPALIVE_CANCEL;g_assert_false(derive(NULL,"123456",&e,key));g_assert_cmpstr(failure_code,==,"cancelled");release(&e);wipe(key,32);
 }
 static void malformed(void){

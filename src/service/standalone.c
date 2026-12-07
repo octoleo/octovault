@@ -135,7 +135,9 @@ static gboolean task_arguments(JsonObject *params, const gchar *op)
         JsonNode *value = json_object_get_member(params, name);
         if (g_str_equal(name, ref)) continue;
         if (id && !prompt && g_str_equal(name, "system")) valid = json_node_get_value_type(value) == G_TYPE_BOOLEAN;
-        else if (open && g_str_equal(name, "password")) valid = json_node_get_value_type(value) == G_TYPE_STRING;
+        else if (open && (g_str_equal(name, "password") || g_str_equal(name, "fido2_pin") ||
+                          g_str_equal(name, "fido2_credential") || g_str_equal(name, "fido2_generation")))
+            valid = JSON_NODE_HOLDS_VALUE(value) && json_node_get_value_type(value) == G_TYPE_STRING;
         else valid = FALSE;
     }
     g_list_free(names);
@@ -153,14 +155,19 @@ static void task_run(Pending *p, const gchar *id, const gchar *digest, gboolean 
     json_object_set_string_member(fixed, "id", id);
     if (!backup && json_object_has_member(params, "password"))
         json_object_set_string_member(fixed, "password", access_string(params, "password"));
+    if (p->secret_field && !strcmp(p->secret_field, "fido2_pin")) {
+        json_object_set_string_member(fixed, "fido2_pin", "");
+        json_object_set_string_member(fixed, "fido2_credential", access_string(params, "fido2_credential"));
+        json_object_set_string_member(fixed, "fido2_generation", access_string(params, "fido2_generation"));
+    }
     g_free(p->op); p->op = g_strdup(backup ? "backup.run" : "vault.open");
     json_object_set_string_member(request, "op", backup ? "task.backup-run" : "task.vault-open");
     json_object_set_string_member(fixed, "task_record_sha256", digest);
     JsonObject *original = json_object_get_object_member(request, "params");
-    if (original && json_object_has_member(original, "password")) wipe((gchar *)access_string(original, "password"));
+    ov_clear_vault_secrets(original);
     json_object_set_object_member(request, "params", fixed);
     wipe(p->request); g_free(p->request); p->request = ov_json_encode(root, FALSE);
-    if (json_object_has_member(fixed, "password")) wipe((gchar *)access_string(fixed, "password"));
+    ov_clear_vault_secrets(fixed);
     g_object_unref(parser);
     p->one_shot = TRUE; p->task_execution = TRUE;
     g_free(p->scope); p->scope = g_strdup(system ? "system" : "personal");
@@ -170,7 +177,7 @@ static void task_run(Pending *p, const gchar *id, const gchar *digest, gboolean 
 static void task_params_free(JsonObject **params)
 {
     if (!*params) return;
-    if (json_object_has_member(*params, "password")) wipe((gchar *)access_string(*params, "password"));
+    ov_clear_vault_secrets(*params);
     json_object_unref(*params);
 }
 
@@ -206,6 +213,11 @@ static void task_prepare(Pending *p)
         access_check_polkit(p, "io.vdm.octovault.manage", TRUE); return;
     }
     if (!record) { access_error(p, "TASK_UNAVAILABLE", "The saved operation is unavailable."); return; }
+    JsonNode *enrollment = json_object_get_member(record, "fido2");
+    JsonObject *fido = enrollment && JSON_NODE_HOLDS_OBJECT(enrollment) ? json_node_get_object(enrollment) : NULL;
+    const gchar *credential = access_string(fido, "credential");
+    const gchar *generation = access_string(record, "fido2_generation");
+    if (!*generation) generation = credential;
     if (prompt || *ticket) {
         if (*ticket && g_strcmp0(digest, t->fingerprint)) {
             g_hash_table_remove(task_tickets, ticket);
@@ -223,12 +235,19 @@ static void task_prepare(Pending *p)
             json_object_set_string_member(data, "ticket", token);
             json_object_set_string_member(data, "name", access_string(record, "name"));
             json_object_set_string_member(data, "auth", !strcmp(access_string(record, "auth"), "gpg") ? "gpg" : "passphrase");
-            JsonNode *fido = json_object_get_member(record, "fido2");
-            if (fido && JSON_NODE_HOLDS_OBJECT(fido)) json_object_set_member(data, "fido2", json_node_copy(fido));
+            if (*credential) {
+                json_object_set_string_member(data, "fido2_credential", credential);
+                json_object_set_string_member(data, "fido2_generation", generation);
+            }
             p->one_shot = TRUE; p->immediate_result = access_success(data);
             submit_authorized(p); return;
         }
         g_hash_table_remove(task_tickets, ticket);
+    }
+    if (p->secret_field && !strcmp(p->secret_field, "fido2_pin") && (!*credential ||
+        strcmp(credential, access_string(params, "fido2_credential")) ||
+        strcmp(generation, access_string(params, "fido2_generation")))) {
+        access_error(p, "TASK_CREDENTIAL_DENIED", "The enrolled security key changed. Request a fresh unlock."); return;
     }
     task_run(p, id, digest, backup, system, params);
 }
@@ -251,7 +270,11 @@ static void task_event_result(Job *j)
             if (g_str_equal(code, "unlock_failed")) message = "The vault could not be unlocked. Check its credential and try again.";
             else if (g_str_equal(code, "swap_policy_required")) message = "Open OctoVault and choose this vault's swap policy before unlocking it.";
             else if (g_str_equal(code, "secure_swap_required")) message = "This vault requires verified secure swap. Check the system swap settings in OctoVault.";
-            replacement = failure(g_str_equal(code, "unlock_failed") ? "TASK_CREDENTIAL_DENIED" : "TASK_FAILED", message);
+            static const gchar *const key_errors[] = { "pin_invalid", "pin_blocked", "pin_not_set", "wrong_key",
+                "unsupported_device", "device_missing", "multiple_devices", "cancelled", "fido2_denied", NULL };
+            gboolean key_error = g_strv_contains(key_errors, code);
+            if (key_error) message = "The security key did not approve this unlock. Check the key and its PIN, or use the original Tomb passphrase.";
+            replacement = failure(g_str_equal(code, "unlock_failed") || key_error ? "TASK_CREDENTIAL_DENIED" : "TASK_FAILED", message);
         }
         json_node_unref(j->result); j->result = replacement;
     } else if (g_str_equal(j->op, "event.session")) {

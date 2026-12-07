@@ -14,6 +14,18 @@ set -euo pipefail
 work=$(dirname -- "$0")
 request=$(cat)
 case $(jq -r .op <<<"$request") in
+    vault.update)
+        if jq -e '.params.fido2 == null and .params.password == "fixture-original"' <<<"$request" >/dev/null; then
+            printf '%s\n' '{"ok":true,"data":{"verified":true}}'
+            exit 0
+        fi
+        ;;
+    vault.open|task.open)
+        if jq -e '.params.fido2_pin == "fixture-pin" and .params.fido2_generation == "current"' <<<"$request" >/dev/null; then
+            printf '%s\n' '{"ok":true,"data":{"verified":true}}'
+            exit 0
+        fi
+        ;;
     backup.run)
         printf '{"stage":"backup","message":"Backing up","percent":10}\n' >&2
         if jq -e '.params.await_cancel == true' <<<"$request" >/dev/null; then
@@ -93,6 +105,17 @@ stage='CLI version and typed request framing'
 "$work/cli" --version | grep -q OctoVault
 output=$("$work/cli" --json vault create --size-gb 1.5 --name 'My documents' --close-on sleep --close-on shutdown --force-close false)
 jq -e --arg uid "$(id -u)" '.ok and .data.uid == $uid and .data.request.params.size_gb == "1.5" and .data.request.params.close_on == ["sleep","shutdown"] and .data.request.params.force_close == false' <<<"$output" >/dev/null
+stage='delivering isolated vault credentials over an anonymous descriptor'
+for request in '{"op":"vault.update","params":{"id":"sample","password":"fixture-original","fido2":null}}' \
+    '{"op":"task.open","params":{"id":"sample","fido2_pin":"fixture-pin","fido2_credential":"key","fido2_generation":"current"}}'; do
+    printf '%s\n' "$request" | "$work/cli" --json request - | jq -e '.data.verified == true' >/dev/null
+done
+# Direct submitters cannot put a token PIN in the ordinary string message or
+# omit the descriptor and obtain the FIDO path with an empty PIN marker.
+if gdbus call --session --dest io.vdm.OctoVault1 --object-path /io/vdm/OctoVault1 \
+    --method io.vdm.OctoVault1.Submit '{"op":"vault.open","params":{"id":"sample","fido2_pin":"","fido2_generation":"current"}}' \
+    >"$work/bare-private" 2>&1; then exit 1; fi
+grep -q 'io.vdm.OctoVault1.InvalidRequest' "$work/bare-private"
 stage='preserving decimal capacity through client and service'
 output=$("$work/cli" --json vault create --size-gb 0.05 --name 'Small vault')
 jq -e '.ok and .data.request.params.size_gb == "0.05"' <<<"$output" >/dev/null

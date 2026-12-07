@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <gio/gunixfdlist.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -39,7 +41,10 @@ typedef struct {
     JsonNode *result;
     gboolean stdin_done, stdout_done, stderr_done, process_done, success, cancelled, overflow, priority;
     gboolean requires_session, one_shot, auth_invalidated, inventory, can_share_backup, task_execution;
-    guint kill_timer;
+    int secret_handle; /* Descriptor + 1, zero when absent. */
+    const gchar *secret_field;
+    gboolean credential_checked;
+    guint credential_ready, credential_timeout, kill_timer;
     GPid pid;
 } Job;
 
@@ -57,6 +62,8 @@ typedef struct {
     gboolean session_active, session_remote, session_user_class, auth_completed, requires_session, one_shot, can_request_system;
     gboolean session_manager_class, resolving_display, watching_sessions, session_changed;
     gboolean counted, task_execution;
+    int secret_handle;
+    const gchar *secret_field;
 } Pending;
 
 static GHashTable *jobs;
@@ -74,6 +81,7 @@ static void task_event_result(Job *j);
 static const gchar introspection[] =
     "<node><interface name='io.vdm.OctoVault1'>"
     "<method name='Submit'><arg type='s' direction='in'/><arg type='s' direction='out'/></method>"
+    "<method name='SubmitPrivate'><arg type='s' direction='in'/><arg type='h' direction='in'/><arg type='s' direction='out'/></method>"
     "<method name='GetJob'><arg type='s' direction='in'/><arg type='s' direction='out'/></method>"
     "<method name='Cancel'><arg type='s' direction='in'/><arg type='b' direction='out'/></method>"
     "<signal name='AccessRevoked'/>"
@@ -87,8 +95,22 @@ static void wipe(gchar *data)
     while (n--) *p++ = 0;
 }
 
+static void close_credential(int *handle)
+{
+    if (*handle > 0) close(*handle - 1);
+    *handle = 0;
+}
+
+static void close_job_credential(Job *j)
+{
+    if (j->credential_ready) { g_source_remove(j->credential_ready); j->credential_ready = 0; }
+    if (j->credential_timeout) { g_source_remove(j->credential_timeout); j->credential_timeout = 0; }
+    close_credential(&j->secret_handle);
+}
+
 static void pending_free(Pending *p)
 {
+    close_credential(&p->secret_handle);
     access_unwatch_request(p);
     if (p->counted) pending_count--;
     g_object_unref(p->invocation);
@@ -103,6 +125,7 @@ static void pending_free(Pending *p)
 static void job_free(gpointer pointer)
 {
     Job *j = pointer;
+    close_job_credential(j);
     if (j->kill_timer) g_source_remove(j->kill_timer);
     wipe(j->request); g_free(j->request);
     if (j->output) { wipe(j->output->str); g_string_free(j->output, TRUE); }
@@ -138,6 +161,7 @@ static void start_next(guint32 uid);
 static void complete(Job *j)
 {
     if (!j->stdin_done || !j->process_done || !j->stdout_done || !j->stderr_done || terminal(j)) return;
+    close_job_credential(j);
     /* Queued cancellation or a spawn failure has no stdin callback to scrub it. */
     wipe(j->request); g_clear_pointer(&j->request, g_free);
     if (j->kill_timer) { g_source_remove(j->kill_timer); j->kill_timer = 0; }
@@ -266,12 +290,72 @@ static void child_setup(gpointer data)
     umask(0077);
 }
 
+/* Only read a submitted credential after authorization and queue validation.
+ * MSG_DONTWAIT prevents a hostile peer from blocking the service main loop. */
+static gboolean job_read_credential(Job *j)
+{
+    if (!j->secret_field) return TRUE;
+    if (!j->secret_handle) return FALSE;
+    gchar secret[4097] = {0};
+    gsize limit = !strcmp(j->secret_field, "password") ? 4096 : 63;
+    ssize_t n;
+    do {
+        n = recv(j->secret_handle - 1, secret, limit, MSG_DONTWAIT | MSG_TRUNC);
+    } while (n < 0 && errno == EINTR);
+    close_credential(&j->secret_handle);
+    gboolean ok = n > 0 && (gsize)n <= limit && !memchr(secret, 0, n) && g_utf8_validate(secret, n, NULL);
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (ok && json_parser_load_from_data(parser, j->request, -1, NULL)) {
+        JsonNode *root = json_parser_get_root(parser);
+        JsonObject *params = json_object_get_object_member(json_node_get_object(root), "params");
+        json_object_set_string_member(params, j->secret_field, secret);
+        wipe(j->request); g_free(j->request);
+        j->request = ov_json_encode(root, FALSE);
+        ov_clear_vault_secrets(params);
+    } else ok = FALSE;
+    volatile gchar *bytes = secret;
+    for (gsize i = 0; i < sizeof(secret); i++) bytes[i] = 0;
+    return ok;
+}
+
+static void start_job(Job *j);
+static gboolean credential_arrived(gint fd, GIOCondition condition, gpointer data)
+{
+    (void)fd; (void)condition;
+    Job *j = data;
+    j->credential_ready = 0;
+    j->credential_checked = TRUE;
+    if (j->credential_timeout) { g_source_remove(j->credential_timeout); j->credential_timeout = 0; }
+    start_job(j);
+    return G_SOURCE_REMOVE;
+}
+static gboolean credential_timeout(gpointer data)
+{
+    Job *j = data;
+    j->credential_timeout = 0;
+    close_job_credential(j);
+    start_job(j);
+    return G_SOURCE_REMOVE;
+}
+
 static void start_job(Job *j)
 {
     if (!access_job_valid(j)) {
         JsonNode *denied = failure("AUTH_REVOKED", "Authorization ended before this queued operation could start. Unlock OctoVault and submit it again.");
         gchar *encoded = ov_json_encode(denied, FALSE);
         g_string_assign(j->output, encoded); g_free(encoded); json_node_unref(denied);
+        j->stdin_done = j->process_done = j->stdout_done = j->stderr_done = TRUE;
+        complete(j); return;
+    }
+    if (j->secret_handle && !j->credential_checked) {
+        g_free(j->state); j->state = g_strdup("running");
+        j->credential_ready = g_unix_fd_add(j->secret_handle - 1, G_IO_IN | G_IO_HUP | G_IO_ERR,
+            credential_arrived, j);
+        j->credential_timeout = g_timeout_add_seconds(5, credential_timeout, j);
+        return;
+    }
+    if (!job_read_credential(j)) {
+        g_string_assign(j->output, "{\"ok\":false,\"error\":{\"code\":\"CREDENTIAL_UNAVAILABLE\",\"message\":\"The private vault credential is unavailable. Start a new request.\"}}");
         j->stdin_done = j->process_done = j->stdout_done = j->stderr_done = TRUE;
         complete(j); return;
     }
@@ -436,6 +520,10 @@ static void submit_authorized(Pending *p)
     j->display_user_path = g_strdup(p->display_user_path); j->display_revision = p->display_revision;
     j->one_shot = p->one_shot;
     j->task_execution = p->task_execution;
+    if (!p->immediate_result) {
+        j->secret_field = p->secret_field; j->secret_handle = p->secret_handle;
+        p->secret_handle = 0;
+    }
     j->policy_revision = p->policy_revision; j->sender_revision = p->sender_revision; j->session_revision = p->session_revision;
     j->request = g_steal_pointer(&p->request); j->state = g_strdup("queued"); j->inventory = inventory;
     classify_vault_job(j);
@@ -526,7 +614,7 @@ static void uid_done(GObject *bus, GAsyncResult *result, gpointer data)
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, NULL);
     if (!reply) { dbus_error(p, "NotAuthorized", "The calling identity could not be verified."); return; }
     g_variant_get(reply, "(u)", &p->uid); g_variant_unref(reply);
-    if (g_str_equal(p->method, "Submit")) { authorize(p); return; }
+    if (g_str_equal(p->method, "Submit") || g_str_equal(p->method, "SubmitPrivate")) { authorize(p); return; }
     Job *j = g_hash_table_lookup(jobs, p->id);
     if (j && terminal(j) && g_get_monotonic_time() >= j->expires) {
         g_hash_table_remove(jobs, p->id); j = NULL;
@@ -572,7 +660,15 @@ static gboolean parse_request(Pending *p)
                         JsonNode *force = json_object_get_member(par, "force");
                         valid = valid && JSON_NODE_HOLDS_VALUE(force) && json_node_get_value_type(force) == G_TYPE_BOOLEAN;
                     }
+                    p->secret_field = ov_vault_secret_field(name, par);
+                    if (p->secret_field) {
+                        JsonNode *input = json_object_get_member(par, p->secret_field);
+                        valid = valid && p->secret_handle && input && JSON_NODE_HOLDS_VALUE(input) &&
+                            json_node_get_value_type(input) == G_TYPE_STRING && !*json_node_get_string(input) &&
+                            (strcmp(p->secret_field, "fido2_pin") || !json_object_has_member(par, "password"));
+                    } else if (p->secret_handle) valid = FALSE;
                     if (valid) p->op = g_strdup(name);
+                    ov_clear_vault_secrets(par);
                     if (!strcmp(name, "access.verify") || !strcmp(name, "access.configure-finish"))
                         app_factor_wipe_params(par);
                 }
@@ -594,8 +690,20 @@ static void method_call(GDBusConnection *bus, const gchar *sender, const gchar *
     Pending *p = g_new0(Pending, 1);
     pending_count++; p->counted = TRUE;
     p->invocation = g_object_ref(invocation); p->sender = g_strdup(sender); p->method = g_strdup(method);
-    if (g_str_equal(method, "Submit")) {
-        g_variant_get(parameters, "(s)", &p->request);
+    if (g_str_equal(method, "Submit") || g_str_equal(method, "SubmitPrivate")) {
+        if (!strcmp(method, "SubmitPrivate")) {
+            gint index;
+            g_variant_get(parameters, "(sh)", &p->request, &index);
+            GUnixFDList *list = g_dbus_message_get_unix_fd_list(g_dbus_method_invocation_get_message(invocation));
+            int fd = list && g_unix_fd_list_get_length(list) == 1 && index == 0 ? g_unix_fd_list_get(list, index, NULL) : -1;
+            int type, domain; socklen_t size = sizeof(type);
+            if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) < 0 || type != SOCK_SEQPACKET ||
+                getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &size) < 0 || domain != AF_UNIX) {
+                if (fd >= 0) close(fd);
+                dbus_error(p, "InvalidRequest", "A private local credential channel is required."); return;
+            }
+            p->secret_handle = fd + 1;
+        } else g_variant_get(parameters, "(s)", &p->request);
         if (!parse_request(p)) { dbus_error(p, "InvalidRequest", "Expected a bounded JSON operation and params object without identity overrides."); return; }
     } else if (g_str_equal(method, "GetJob") || g_str_equal(method, "Cancel")) {
         g_variant_get(parameters, "(s)", &p->id);

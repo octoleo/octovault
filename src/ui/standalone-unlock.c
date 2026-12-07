@@ -3,7 +3,6 @@
  * dashboard, inventory, file browser, management settings or access lease. */
 #include "../service/client.h"
 #include <gtk/gtk.h>
-#include <signal.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -19,7 +18,8 @@ typedef struct {
     JsonObject *details;
     const gchar *ref;
     gchar *login_path;
-    gboolean automatic, busy, renew;
+    gboolean automatic, busy, renew, closing;
+    guint expiry;
 } Prompt;
 
 typedef struct {
@@ -56,13 +56,14 @@ static JsonObject *perform(Prompt *p, const gchar *op, JsonObject *params, GErro
     json_node_take_object(node, obj);
     gchar *encoded = ov_json_encode(node, FALSE);
     if (json_object_has_member(params, "password")) clear_text((gchar *)field(params, "password"));
+    if (json_object_has_member(params, "fido2_pin")) clear_text((gchar *)field(params, "fido2_pin"));
     json_node_unref(node);
     g_autofree gchar *job = ov_client_submit_cancellable(p->bus, encoded, p->cancel, error);
     clear_text(encoded); g_free(encoded);
     if (!job) return NULL;
     while (!g_cancellable_set_error_if_cancelled(p->cancel, error)) {
-        g_autoptr(JsonNode) reply = ov_client_get_job(p->bus, job, error);
-        if (!reply) return NULL;
+        g_autoptr(JsonNode) reply = ov_client_get_job_cancellable(p->bus, job, p->cancel, error);
+        if (!reply) break;
         JsonObject *state = json_node_get_object(reply);
         JsonNode *result_node = json_object_get_member(state, "result");
         if (result_node && JSON_NODE_HOLDS_OBJECT(result_node)) {
@@ -80,62 +81,41 @@ static JsonObject *perform(Prompt *p, const gchar *op, JsonObject *params, GErro
         }
         g_usleep(125000);
     }
+    if (g_cancellable_is_cancelled(p->cancel)) {
+        /* Submit may already have handed work to the daemon. Cancel using
+         * the same sender even though this prompt stopped waiting for it. */
+        g_autoptr(GVariant) ignored = g_dbus_connection_call_sync(p->bus, OV_BUS_NAME, OV_OBJECT_PATH,
+            OV_INTERFACE, "Cancel", g_variant_new("(s)", job), G_VARIANT_TYPE("(b)"),
+            G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+    }
     return NULL;
 }
 
-static void child_lifetime(gpointer data)
+static gboolean token_available(JsonObject *details)
 {
-    pid_t parent = GPOINTER_TO_INT(data);
-    prctl(PR_SET_PDEATHSIG, SIGTERM);
-    if (getppid() != parent) _exit(1);
+    return *field(details, "fido2_credential") && *field(details, "fido2_generation");
 }
 
-static void stop_child(GCancellable *cancel, gpointer data)
+/* A ticket binds this one attempt to the saved record. The worker owns the
+ * token interaction and clear vault key. This client only supplies the PIN. */
+static JsonObject *unlock_params(JsonObject *details, gboolean token, const gchar *secret, GError **error)
 {
-    (void)cancel;
-    g_subprocess_force_exit(G_SUBPROCESS(data));
-}
-
-static gchar *hardware_password(Prompt *p, const gchar *pin, GError **error)
-{
-    g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(
-        G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
-    g_subprocess_launcher_set_child_setup(launcher, child_lifetime, GINT_TO_POINTER(getpid()), NULL);
-    g_autoptr(GSubprocess) child = g_subprocess_launcher_spawn(launcher, error,
-        "/usr/libexec/octovault/fido2", "unlock", NULL);
-    if (!child) return NULL;
-    JsonObject *request = json_object_new();
-    json_object_set_string_member(request, "pin", pin);
-    json_object_set_member(request, "enrollment", json_node_copy(json_object_get_member(p->details, "fido2")));
-    JsonNode *node = json_node_new(JSON_NODE_OBJECT);
-    json_node_take_object(node, request);
-    gchar *input = ov_json_encode(node, FALSE), *output = NULL;
-    clear_text((gchar *)field(request, "pin")); json_node_unref(node);
-    gulong handler = g_cancellable_connect(p->cancel, G_CALLBACK(stop_child), child, NULL);
-    gboolean done = g_subprocess_communicate_utf8(child, input, p->cancel, &output, NULL, error);
-    g_cancellable_disconnect(p->cancel, handler);
-    clear_text(input); g_free(input);
-    gchar *password = NULL;
-    if (done) {
-        g_autoptr(JsonParser) parser = json_parser_new();
-        JsonObject *result = NULL;
-        if (output && json_parser_load_from_data(parser, output, -1, NULL)) {
-            JsonNode *root = json_parser_get_root(parser);
-            if (JSON_NODE_HOLDS_OBJECT(root)) result = json_node_get_object(root);
-        }
-        if (g_subprocess_get_successful(child) && *field(result, "password")) {
-            password = g_strdup(field(result, "password"));
-            clear_text((gchar *)field(result, "password"));
-        } else {
-            const gchar *message = field(result, "message");
-            /* The operation ticket has not been submitted yet; the user can
-             * retry the hardware or select the original recovery passphrase. */
-            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                *message ? message : "The security key was unavailable. Use the recovery passphrase or try again.");
-        }
+    const gchar *ticket = field(details, "ticket");
+    if (!*ticket || (token && (!token_available(details) || !*secret))) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "The vault security key request is incomplete. Request a new unlock.");
+        return NULL;
     }
-    clear_text(output); g_free(output);
-    return password;
+    JsonObject *params = json_object_new();
+    json_object_set_string_member(params, "ticket", ticket);
+    if (token) {
+        json_object_set_string_member(params, "fido2_pin", secret);
+        json_object_set_string_member(params, "fido2_credential", field(details, "fido2_credential"));
+        json_object_set_string_member(params, "fido2_generation", field(details, "fido2_generation"));
+    } else if (*secret) {
+        json_object_set_string_member(params, "password", secret);
+    }
+    return params;
 }
 
 static void work(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
@@ -143,15 +123,15 @@ static void work(GTask *task, gpointer source, gpointer data, GCancellable *canc
     (void)source; (void)cancel;
     Request *r = data; Prompt *p = r->prompt;
     GError *error = NULL;
-    JsonObject *params = json_object_new();
+    JsonObject *params;
     if (r->submit) {
-        gchar *password = r->fido ? hardware_password(p, r->secret, &error) : g_strdup(r->secret);
-        if (error) { json_object_unref(params); g_task_return_error(task, error); return; }
-        json_object_set_string_member(params, "ticket", field(p->details, "ticket"));
-        if (password && *password) json_object_set_string_member(params, "password", password);
-        clear_text(password); g_free(password);
-    } else json_object_set_string_member(params, p->automatic ? "offer" : "id", p->ref);
+        params = unlock_params(p->details, r->fido, r->secret, &error);
+    } else {
+        params = json_object_new();
+        json_object_set_string_member(params, p->automatic ? "offer" : "id", p->ref);
+    }
     clear_text(r->secret);
+    if (!params) { g_task_return_error(task, error); return; }
     JsonObject *response = perform(p, r->submit ? "task.open" : "task.prompt", params, &error);
     if (!response) { g_task_return_error(task, error); return; }
     g_task_return_pointer(task, response, (GDestroyNotify)json_object_unref);
@@ -162,7 +142,7 @@ static void credentials_changed(GtkCheckButton *check, gpointer data)
     (void)check;
     Prompt *p = data;
     gboolean gpg = g_str_equal(field(p->details, "auth"), "gpg");
-    gboolean hardware = json_object_has_member(p->details, "fido2") &&
+    gboolean hardware = token_available(p->details) &&
         !gtk_check_button_get_active(GTK_CHECK_BUTTON(p->recovery));
     gtk_label_set_text(p->instruction, gpg ? "Unlock using your OpenPGP key. GnuPG will request its credentials when needed." :
         hardware ? "Enter the security key PIN, then touch the key when it flashes." : "Enter the vault passphrase.");
@@ -177,7 +157,9 @@ static gboolean close_prompt(GtkWindow *window, gpointer data);
 
 static gboolean expire_prompt(gpointer data)
 {
-    close_prompt(NULL, data);
+    Prompt *p = data;
+    p->expiry = 0;
+    close_prompt(NULL, p);
     return G_SOURCE_REMOVE;
 }
 
@@ -188,15 +170,20 @@ static void completed(GObject *source, GAsyncResult *async, gpointer data)
     Request *r = g_task_get_task_data(task); GError *error = NULL;
     JsonObject *result = g_task_propagate_pointer(task, &error);
     p->busy = FALSE;
+    if (p->closing) {
+        g_clear_pointer(&result, json_object_unref);
+        g_clear_error(&error);
+        g_main_loop_quit(p->loop);
+        return;
+    }
     if (!result) {
         gtk_label_set_text(p->message, error->message);
-        gboolean retry_key = r->submit && r->fido && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
         p->renew = r->submit && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
         g_error_free(error);
         if (p->renew) gtk_button_set_label(GTK_BUTTON(p->submit), "Try again");
-        gtk_widget_set_sensitive(p->submit, retry_key || p->renew);
-        gtk_widget_set_sensitive(p->secret, retry_key);
-        gtk_widget_set_sensitive(p->recovery, retry_key);
+        gtk_widget_set_sensitive(p->submit, p->renew);
+        gtk_widget_set_sensitive(p->secret, FALSE);
+        gtk_widget_set_sensitive(p->recovery, FALSE);
         return;
     }
     if (r->submit) { json_object_unref(result); g_main_loop_quit(p->loop); return; }
@@ -204,24 +191,25 @@ static void completed(GObject *source, GAsyncResult *async, gpointer data)
     gtk_button_set_label(GTK_BUTTON(p->submit), "_Unlock");
     gtk_widget_set_sensitive(p->submit, TRUE); gtk_widget_set_sensitive(p->recovery, TRUE);
     gtk_widget_set_sensitive(p->secret, TRUE);
-    g_timeout_add_seconds(300, expire_prompt, p);
+    if (p->expiry) g_source_remove(p->expiry);
+    p->expiry = g_timeout_add_seconds(300, expire_prompt, p);
     const gchar *name = field(result, "name");
     gtk_label_set_text(p->name, *name ? name : "Unlock a vault");
     gtk_label_set_text(p->message, "");
     gtk_widget_set_visible(p->submit, TRUE);
-    gtk_widget_set_visible(p->recovery, json_object_has_member(result, "fido2"));
+    gtk_widget_set_visible(p->recovery, token_available(result));
     credentials_changed(NULL, p);
 }
 
 static void start(Prompt *p, gboolean submit)
 {
-    if (p->busy) return;
+    if (p->busy || p->closing) return;
     if (p->renew) {
         p->renew = FALSE; submit = FALSE;
         gtk_widget_set_sensitive(p->submit, FALSE);
         gtk_label_set_text(p->message, "Checking permission for another unlock attempt…");
     }
-    gboolean hardware = submit && json_object_has_member(p->details, "fido2") &&
+    gboolean hardware = submit && token_available(p->details) &&
         !gtk_check_button_get_active(GTK_CHECK_BUTTON(p->recovery));
     const gchar *value = submit ? gtk_editable_get_text(GTK_EDITABLE(p->secret)) : "";
     if (submit && !*value && !g_str_equal(field(p->details, "auth"), "gpg")) {
@@ -247,10 +235,14 @@ static gboolean close_prompt(GtkWindow *window, gpointer data)
 {
     (void)window;
     Prompt *p = data;
+    if (p->closing) return TRUE;
+    p->closing = TRUE;
+    if (p->expiry) { g_source_remove(p->expiry); p->expiry = 0; }
     gtk_editable_set_text(GTK_EDITABLE(p->secret), "");
     gtk_label_set_text(p->name, "Unlock a vault");
     gtk_widget_set_visible(GTK_WIDGET(p->window), FALSE);
-    g_cancellable_cancel(p->cancel); g_main_loop_quit(p->loop);
+    g_cancellable_cancel(p->cancel);
+    if (!p->busy) g_main_loop_quit(p->loop);
     return TRUE;
 }
 
@@ -355,7 +347,13 @@ int main(int argc, char **argv)
         if (path) g_variant_get(path, "(o)", &p.login_path);
     }
     show_prompt(&p); start(&p, FALSE); g_main_loop_run(p.loop);
-    /* A cancel during a long Polkit/GPG operation must release the unique bus
-     * connection immediately. Process exit also terminates a live FIDO child. */
+    if (p.expiry) g_source_remove(p.expiry);
+    gtk_window_destroy(p.window);
+    g_clear_pointer(&p.details, json_object_unref);
+    g_free(p.login_path);
+    g_clear_object(&p.cancel);
+    g_clear_object(&desktop);
+    g_clear_object(&p.bus);
+    g_main_loop_unref(p.loop);
     return 0;
 }

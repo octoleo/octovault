@@ -12,5 +12,7 @@ cc -std=c11 -Wall -Wextra -Werror "${flags[@]}" src/service/fido2.c -o "$work/fi
 if printf '%s' '{}' | "$work/fido2" enroll > "$work/result"; then exit 1; fi
 jq -e '.error == "pin_required" and (has("password")|not)' "$work/result" >/dev/null
 if printf '%s' '{"pin":"123456","enrollment":{}}' | "$work/fido2" unlock > "$work/result"; then exit 1; fi
-jq -e '.error == "invalid_enrollment" and (has("password")|not)' "$work/result" >/dev/null
+[[ ! -s "$work/result" ]]
+if printf '%s' '{}' | "$work/fido2" open "$(id -u)" > "$work/result"; then exit 1; fi
+[[ ! -s "$work/result" ]]
 printf 'FIDO2 protocol-object, cryptography and input-boundary tests passed.\n'

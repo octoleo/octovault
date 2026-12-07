@@ -30,7 +30,7 @@ static const gchar *access_managed_operations[] = {
     "migration.add", "migration.recover", "destination.save", "destination.test", "destination.remove",
     "repository.create", "repository.import", "repository.check", "repository.restore", "repository.forget",
     "repository.prune", "repository.password", "repository.copy", "repository.remove", "repository.recovery",
-    "repository.snapshots", "repository.files", "repository.find", "repository.diff", "repository.stats",
+    "repository.snapshots", "repository.restore-options", "repository.files", "repository.find", "repository.diff", "repository.stats",
     "backup.save", "backup.run", "backup.remove", "schedule.sync", NULL
 };
 static const gchar *access_system_operations[] = {
@@ -139,6 +139,31 @@ static void access_clear_recovery(void)
     g_hash_table_iter_init(&iter, jobs);
     while (g_hash_table_iter_next(&iter, NULL, &value)) access_protect_result(value);
 }
+static gboolean access_pending_current(Pending *p);
+
+/* A live token interaction belongs to its authorizing session. Other running
+ * backups, mounts already opened, and saved close policies remain independent. */
+static void access_cancel_private_operations(void)
+{
+    for (GList *item = access_pending_requests; item; item = item->next) {
+        Pending *p = item->data;
+        if (p->secret_handle && !access_pending_current(p)) close_credential(&p->secret_handle);
+    }
+    if (!jobs) return;
+    GHashTableIter iter; gpointer value;
+    g_hash_table_iter_init(&iter, jobs);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        Job *j = value;
+        if (!j->secret_field || terminal(j) || j->cancelled || access_job_valid(j)) continue;
+        j->cancelled = TRUE;
+        if (j->process) stop_process(j);
+        else {
+            j->stdin_done = j->process_done = j->stdout_done = j->stderr_done = TRUE;
+            complete(j);
+        }
+    }
+}
+
 static void access_notify_revoked(const gchar *sender)
 {
     if (connection)
@@ -158,6 +183,7 @@ static void access_invalidate_sender(const gchar *sender, gboolean notify)
             Job *j = value; if (!g_strcmp0(j->sender, sender)) j->auth_invalidated = TRUE;
         }
     }
+    access_cancel_private_operations();
     access_clear_recovery();
 }
 static void access_revoke_sender(const gchar *sender)
@@ -216,6 +242,7 @@ static void access_revoke_session(const gchar *path)
             if (!g_strcmp0(j->session_path, path) || !g_strcmp0(j->display_user_path, path)) j->auth_invalidated = TRUE;
         }
     }
+    access_cancel_private_operations();
     access_clear_recovery();
 }
 static void access_revoke_all(void)
@@ -228,6 +255,7 @@ static void access_revoke_all(void)
     while (g_hash_table_iter_next(&iter, &sender, NULL)) access_notify_revoked(sender);
     g_hash_table_remove_all(access_leases);
     g_hash_table_remove_all(access_display_identities);
+    access_cancel_private_operations();
     access_clear_recovery();
 }
 static JsonNode *access_success(JsonObject *data)
@@ -952,7 +980,7 @@ static gboolean access_expire_leases(gpointer unused)
         g_hash_table_iter_remove(&iter);
         expired = TRUE;
     }
-    if (expired) access_clear_recovery();
+    if (expired) { access_cancel_private_operations(); access_clear_recovery(); }
     return G_SOURCE_CONTINUE;
 }
 static void access_initialize(void)
