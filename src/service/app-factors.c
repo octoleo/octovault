@@ -180,6 +180,11 @@ static gchar *app_factor_fingerprint(JsonObject *store, guint32 uid)
     return g_compute_checksum_for_string(G_CHECKSUM_SHA256, data, -1);
 }
 
+static gboolean app_factor_has_challenge(const gchar *sender)
+{
+    return app_challenges && sender && g_hash_table_contains(app_challenges, sender);
+}
+
 static void app_factor_revoke_sender(const gchar *sender)
 {
     if (app_challenges && sender) g_hash_table_remove(app_challenges, sender);
@@ -187,6 +192,14 @@ static void app_factor_revoke_sender(const gchar *sender)
 
 static void app_factor_revoke_all(void)
 {
+    if (!app_challenges) return;
+    GHashTableIter iter;
+    gpointer sender;
+    g_hash_table_iter_init(&iter, app_challenges);
+    while (g_hash_table_iter_next(&iter, &sender, NULL)) {
+        /* The service separately notifies and revokes existing leases. */
+        if (!access_leases || !g_hash_table_contains(access_leases, sender)) access_notify_revoked(sender);
+    }
     g_clear_pointer(&app_challenges, g_hash_table_unref);
 }
 
@@ -194,11 +207,15 @@ static void app_factor_revoke_session(const gchar *path)
 {
     if (!app_challenges || !path) return;
     GHashTableIter iter;
-    gpointer value;
+    gpointer sender, value;
     g_hash_table_iter_init(&iter, app_challenges);
-    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+    while (g_hash_table_iter_next(&iter, &sender, &value)) {
         AppChallenge *c = value;
-        if (!g_strcmp0(c->session_path, path) || !g_strcmp0(c->display_path, path)) g_hash_table_iter_remove(&iter);
+        if (g_strcmp0(c->session_path, path) && g_strcmp0(c->display_path, path)) continue;
+        AccessLease *lease = access_leases ? g_hash_table_lookup(access_leases, sender) : NULL;
+        if (!lease || (g_strcmp0(lease->session_path, path) && g_strcmp0(lease->display_user_path, path)))
+            access_notify_revoked(sender);
+        g_hash_table_iter_remove(&iter);
     }
 }
 
@@ -221,7 +238,9 @@ static JsonNode *app_factor_issue(Pending *p, JsonObject *store, const gchar *sc
     while (g_hash_table_iter_next(&iter, NULL, &value)) {
         if (((AppChallenge *)value)->expires <= now) g_hash_table_iter_remove(&iter);
     }
-    app_factor_revoke_sender(p->sender);
+    /* Replacing an earlier prompt is intentional; a revocation signal here
+     * would dismiss the new prompt delivered to this same peer. */
+    g_hash_table_remove(app_challenges, p->sender);
     if (g_hash_table_size(app_challenges) >= APP_FACTOR_PENDING_MAX)
         return failure("BUSY", "Too many pending authentication requests. Try again shortly.");
     AppChallenge *c = g_new0(AppChallenge, 1);

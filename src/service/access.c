@@ -17,6 +17,7 @@ static GList *access_pending_requests;
 static GFileMonitor *access_monitor;
 static guint access_subscriptions[6];
 static guint access_expiry_timer;
+static gboolean app_factor_has_challenge(const gchar *sender);
 static void app_factor_revoke_sender(const gchar *sender);
 static void app_factor_revoke_session(const gchar *path);
 static void app_factor_revoke_all(void);
@@ -145,10 +146,12 @@ static void access_notify_revoked(const gchar *sender)
 }
 static void access_invalidate_sender(const gchar *sender, gboolean notify)
 {
+    gboolean had_challenge = app_factor_has_challenge(sender);
     app_factor_revoke_sender(sender);
     task_invalidate(NULL, sender);
     access_bump(access_sender_revisions, sender);
-    if (g_hash_table_remove(access_leases, sender) && notify) access_notify_revoked(sender);
+    gboolean had_lease = g_hash_table_remove(access_leases, sender);
+    if (notify && (had_lease || had_challenge)) access_notify_revoked(sender);
     if (jobs) {
         GHashTableIter iter; gpointer value; g_hash_table_iter_init(&iter, jobs);
         while (g_hash_table_iter_next(&iter, NULL, &value)) {
