@@ -152,6 +152,7 @@ cc -std=c11 -Wall -Wextra -Werror -Isrc/service "${cflags[@]}" \
 chmod 0755 "$work/agent"
 if [[ $mode == --installed-restore ]]; then
     dpkg-query -W -f='Installed package: ${Package} ${Version}\n' octovault
+    [[ $(dpkg-query -W -f='${Version}' octovault) == "$(cat VERSION)" ]]
     [[ -x /usr/bin/octovault && -x /usr/libexec/octovault/restore-target ]]
 else
     make build/octovaultd build/octovault build/restore-target

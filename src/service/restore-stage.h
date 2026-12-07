@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Finalize a Restic restore made in a private sibling of a new destination.
 // All data operations use the restore account and pinned directory handles.
+#include <limits.h>
 #include <linux/fs.h>
 #include <linux/openat2.h>
 
@@ -26,8 +27,11 @@ static bool stage_entry_matches(int parent, const char *name, int pinned)
 // Walk only entries reached from the private stage descriptor. NO_XDEV rejects
 // both ordinary mounts and same-device bind mounts. A symlink is itself an
 // entry to unlink, never a path to descend into. Leave ambiguous data in place.
-static bool stage_clear(int dir)
+static bool stage_clear(int dir, unsigned depth)
 {
+    // Entries are restored using Linux pathnames. Bound recursive cleanup even
+    // if the stage was subsequently modified using relative directory handles.
+    if (depth > PATH_MAX / 2) return false;
     struct stat st;
     if (fstat(dir, &st) != 0) return false;
     if ((st.st_mode & 0700) != 0700) {
@@ -53,14 +57,13 @@ static bool stage_clear(int dir)
         struct stat attr;
         bool ok = fstat(child, &attr) == 0;
         bool directory = ok && S_ISDIR(attr.st_mode);
-        if (ok && directory) ok = stage_clear(child);
+        if (ok && directory) ok = stage_clear(child, depth + 1);
         if (ok) ok = stage_entry_matches(dir, name, child) &&
                      unlinkat(dir, name, directory ? AT_REMOVEDIR : 0) == 0;
         if (!ok) clean = false;
         close(child);
     }
-    closedir(stream);
-    return clean;
+    return closedir(stream) == 0 && clean;
 }
 
 static int restore_stage_finish(int container, const char *stage_name, int stage,
@@ -97,7 +100,7 @@ static int restore_stage_finish(int container, const char *stage_name, int stage
     if (committed) return 0;
 
     fprintf(stderr, "OctoVault: unpublished staged restore\n");
-    if (!stage_entry_matches(container, stage_name, stage) || !stage_clear(stage) ||
+    if (!stage_entry_matches(container, stage_name, stage) || !stage_clear(stage, 0) ||
         !stage_entry_matches(container, stage_name, stage) ||
         unlinkat(container, stage_name, AT_REMOVEDIR) != 0)
         fprintf(stderr, "OctoVault: private restore stage retained\n");
