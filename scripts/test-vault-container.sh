@@ -25,7 +25,7 @@ install -d /usr/lib/octovault /usr/libexec/octovault /usr/share/octovault/cloak-
 install -m 0755 build/pinentry-octovault /usr/bin/pinentry-octovault
 install -m 0755 build/steghide /usr/libexec/octovault/steghide
 install -m 0755 build/text-carrier build/tomb-mount /usr/libexec/octovault/
-install -m 0644 lib/octovault/*.sh lib/octovault/*.zsh /usr/lib/octovault/
+install -m 0644 lib/octovault/*.{sh,zsh,jq} /usr/lib/octovault/
 install -m 0644 data/cloak-ciphers/words /usr/share/octovault/cloak-ciphers/words
 test -c /dev/mapper/control || mknod /dev/mapper/control c 10 236
 bash scripts/test-tomb-capabilities.sh

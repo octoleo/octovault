@@ -13,9 +13,9 @@ ov_vault_temporary() {
 }
 
 ov_vault_cleanup() {
+    ov_vault_finish_fido
     if [[ -n ${OV_VAULT_PIN_RECORD:-} ]]; then ov_vault_unpin "$OV_VAULT_PIN_RECORD" || true; fi
     [[ -z ${OV_VAULT_TEMP_DIR:-} ]] || rm -rf -- "$OV_VAULT_TEMP_DIR"
-    ov_vault_finish_fido
     unset OV_VAULT_TEMP_DIR OV_VAULT_PASSWORD OV_VAULT_OLD_PASSWORD OV_VAULT_TOKEN_KEY
 }
 
@@ -620,7 +620,7 @@ ov_vault_verify_luks_key() {
     # preserves NUL bytes and discards trailing newlines. Apply that same
     # transformation when testing a LUKS keyslot without activating a mapping.
     /usr/bin/zsh -f -c 'typeset key; key=$(cat) || exit; print -rn -- "$key"; unset key' |
-        timeout --signal=TERM --kill-after=2 45 cryptsetup open --type luks --test-passphrase --key-file - "$1"
+        timeout --foreground --signal=TERM --kill-after=2 45 cryptsetup open --type luks --test-passphrase --key-file - "$1"
 }
 
 ov_vault_verify_recovery_passphrase() {
@@ -648,7 +648,7 @@ ov_vault_verify_recovery_passphrase() {
     ov_vault_temporary
     status="$OV_VAULT_TEMP_DIR/verify-gpg.status"
     install -d -m 0700 "$OV_VAULT_TEMP_DIR/verify-gpg"
-    local -a decrypt=(timeout --signal=TERM --kill-after=2 30 gpg --no-options --homedir "$OV_VAULT_TEMP_DIR/verify-gpg"
+    local -a decrypt=(timeout --foreground --signal=TERM --kill-after=2 30 gpg --no-options --homedir "$OV_VAULT_TEMP_DIR/verify-gpg"
         --no-symkey-cache --batch --no-tty --pinentry-mode loopback --passphrase-fd "$OV_SECRET_FD"
         --status-fd 3 --output - --decrypt "$key")
     local luks_rc=0

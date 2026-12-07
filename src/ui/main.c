@@ -128,7 +128,7 @@ static Operation *start_operation(App *app, const char *op, JsonObject *params, 
 static void result_window(App *app, const char *title, JsonNode *node, gboolean reveal, gboolean acknowledge);
 static gboolean recovery_snapshot(const char *id);
 static void snapshots_window(App *app, const char *repository, JsonNode *node);
-static void request_snapshot_page(App *app,const char *repository,guint offset);
+static Operation *request_snapshot_page(App *app,const char *repository,guint offset);
 static void import_destination_saved(Operation *operation,JsonNode *payload);
 static void recover_imported_repository(App *app,JsonObject *repository);
 static void import_destinations_loaded(App *app,JsonArray *records);
@@ -2333,13 +2333,13 @@ static GtkWidget *action_button(App*app,const char*title,const char*operation,Js
   g_signal_connect_data(b,"clicked",G_CALLBACK(action_clicked),a,action_free,0);return b;
 }
 #define SNAPSHOTS_PER_PAGE 50
-static void request_snapshot_page(App *app,const char *repository,guint offset){
-  if(!dashboard_allowed(app)||!*repository)return;
+static Operation *request_snapshot_page(App *app,const char *repository,guint offset){
+  if(!dashboard_allowed(app)||!*repository)return NULL;
   g_autoptr(JsonObject) params=json_object_new();
   json_object_set_string_member(params,"id",repository);
   json_object_set_int_member(params,"page_size",SNAPSHOTS_PER_PAGE);
   json_object_set_int_member(params,"offset",offset);
-  start_operation(app,"repository.snapshots",params,"Load backup snapshots",-1,FALSE);
+  return start_operation(app,"repository.snapshots",params,"Load backup snapshots",-1,FALSE);
 }
 static void recover_imported_repository(App *app,JsonObject *repository){
   const char *id=str(repository,"id");
@@ -2363,8 +2363,18 @@ static void recover_imported_repository(App *app,JsonObject *repository){
   request_snapshot_page(app,id,0);
 }
 static void snapshot_page_clicked(GtkButton *button,gpointer data){
-  request_snapshot_page(data,g_object_get_data(G_OBJECT(button),"repository"),
+  Operation *job=request_snapshot_page(data,g_object_get_data(G_OBJECT(button),"repository"),
       GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button),"offset")));
+  if(job){
+    job->recovery_action=TRUE;
+    job->recovery_window=GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(button)));
+    g_object_add_weak_pointer(G_OBJECT(job->recovery_window),(gpointer *)&job->recovery_window);
+  }
+}
+static gboolean snapshot_close_requested(GtkWindow *window,gpointer data){
+  App *app=data;
+  if(app->active&&app->active->recovery_window==window)g_atomic_int_set(&app->active->cancelled,TRUE);
+  return FALSE;
 }
 static void snapshot_page_button(GtkBox *box,App *app,const char *label_text,const char *repository,guint offset){
   GtkWidget *button=gtk_button_new_with_label(label_text);
@@ -2382,6 +2392,7 @@ static void snapshots_window(App*app,const char*repository,JsonNode*node){
   }
   GtkWindow *w=dialog_window(app,"Backup snapshots",780,650);app->snapshot_window=w;
   g_object_add_weak_pointer(G_OBJECT(w),(gpointer *)&app->snapshot_window);
+  g_signal_connect(w,"close-request",G_CALLBACK(snapshot_close_requested),app);
   GtkBox *root=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,14));margin(GTK_WIDGET(root),24);
   append_text(root,"Backup snapshots","title-2");
   g_autoptr(JsonObject) repository_ref=json_object_new();json_object_set_string_member(repository_ref,"id",repository);
@@ -2423,7 +2434,7 @@ static void snapshots_window(App*app,const char*repository,JsonNode*node){
       snapshot_page_button(footer,app,"Older snapshots",repository,(guint)json_node_get_int(next));
   }
   GtkWidget *close=gtk_button_new_with_mnemonic("_Close");gtk_widget_set_hexpand(close,TRUE);gtk_widget_set_halign(close,GTK_ALIGN_END);
-  gtk_box_append(footer,close);g_signal_connect(close,"clicked",G_CALLBACK(close_window),w);
+  gtk_box_append(footer,close);g_signal_connect_swapped(close,"clicked",G_CALLBACK(gtk_window_close),w);
   gtk_window_set_child(w,GTK_WIDGET(root));gtk_window_present(w);
 }
 #include "recovery-browser.c"

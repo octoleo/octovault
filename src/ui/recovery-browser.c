@@ -796,6 +796,7 @@ static gboolean recovery_result(Operation *o,JsonNode *payload,JsonObject *failu
         restore_outcome(o,result,str(failure,"code"),error);return TRUE;
     }
     if(!o->recovery_window||!gtk_widget_get_visible(GTK_WIDGET(o->recovery_window)))return TRUE;
+    if(!strcmp(o->op,"repository.snapshots"))return FALSE;
     RecoveryBrowser *v=g_object_get_data(G_OBJECT(o->recovery_window),"recovery-browser");
     if(v){
         v->loading=FALSE;gtk_widget_set_sensitive(GTK_WIDGET(v->list),TRUE);

@@ -768,15 +768,21 @@ static void test_native_connect_existing_backup(void)
 {
     if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) { g_test_skip("Native GTK test requires a display."); return; }
     if (!g_test_subprocess()) { g_test_trap_subprocess(NULL, 20*G_USEC_PER_SEC, 0); g_test_trap_assert_passed(); return; }
+    g_assert_true(g_setenv("DBUS_SYSTEM_BUS_ADDRESS","unix:path=/dev/null",TRUE));
     gtk_init(); adw_init();
     App app = {.preview_instance=TRUE};
     app.window = GTK_WINDOW(gtk_window_new());
     app.body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
     gtk_window_set_child(app.window, GTK_WIDGET(app.body));
+    app.jobs = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,4));
+    g_object_ref_sink(app.jobs);
     app.page = g_strdup("Backups");
     g_autoptr(GtkWidget) title = g_object_ref_sink(gtk_label_new(NULL));
     app.title = GTK_LABEL(title);
     g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"personal\",\"capabilities\":[\"repository.import\",\"repository.snapshots\",\"destination.save\"]}", NULL);
+    render_page(&app);
+    g_assert_null(test_action_label(GTK_WIDGET(app.body),"Connect existing backup…"));
+    g_assert_null(open_form(&app,"repository.import","Connect existing backup…",NULL));
     access_apply(&app, json_node_get_object(grant));
     render_page(&app);
     GtkWidget *connect = test_action_label(GTK_WIDGET(app.body), "Connect existing backup…");
@@ -817,17 +823,40 @@ static void test_native_connect_existing_backup(void)
     g_assert_false(access_record_requires_system(&app,"repository.snapshots",reference));
     g_autoptr(JsonNode) plan = parse_json("{\"id\":\"plan\",\"repository_id\":\"old-repository\"}", NULL);
     show_record(&app,json_node_get_object(plan),3);
-    g_assert_nonnull(test_action_label(GTK_WIDGET(app.body),"Restore files…"));
+    GtkWidget *restore_plan=test_action_label(GTK_WIDGET(app.body),"Restore files…");
+    g_assert_nonnull(restore_plan);
+    /* A stale list reply arrives just before the plan click. Assert the real
+     * operation selects the repository rather than the plan or a new backup. */
+    g_clear_pointer(&app.collections[2],json_node_free);
+    app.preview_instance=FALSE;
+    g_signal_emit_by_name(restore_plan,"clicked");
+    app.preview_instance=TRUE;
+    g_assert_nonnull(app.active);
+    g_assert_cmpstr(app.active->op,==,"repository.snapshots");
+    g_assert_cmpstr(app.active->record_id,==,"old-repository");
+    while(app.active)g_main_context_iteration(NULL,TRUE);
+
     g_autoptr(JsonNode) page = parse_json("{\"items\":[{\"id\":\"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\",\"time\":\"2024-01-01T01:00:00Z\",\"hostname\":\"previous-machine\",\"paths\":[\"/previous/home\"]}],\"offset\":50,\"next_offset\":100}",NULL);
     snapshots_window(&app,"old-repository",page);
     GtkWidget *history = GTK_WIDGET(app.snapshot_window);
     g_assert_nonnull(history);
     const char *actions[] = {"Browse files…","Find a file…","Restore entire snapshot…","Search across snapshots…","Newer snapshots","Older snapshots"};
     for (guint i=0; i<G_N_ELEMENTS(actions); i++) g_assert_nonnull(test_action_label(history,actions[i]));
-    gtk_window_destroy(app.snapshot_window);
+    /* Closing history during a page request cancels it and consumes its late
+     * response. Keeping the window open still allows the normal page update. */
+    Operation paging={.app=&app,.op="repository.snapshots",.recovery_action=TRUE,.recovery_window=app.snapshot_window};
+    app.active=&paging;
+    g_assert_false(recovery_result(&paging,page,NULL,NULL));
+    gtk_window_close(app.snapshot_window);
+    g_assert_cmpint(g_atomic_int_get(&paging.cancelled),==,1);
+    paging.recovery_window=NULL;
+    g_assert_true(recovery_result(&paging,page,NULL,NULL));
+    app.active=NULL;
+
     gtk_window_destroy(app.window);
     g_free(app.page);
-    json_node_free(app.collections[2]);
+    g_clear_pointer(&app.collections[2],json_node_free);
+    g_object_unref(app.jobs);
     json_object_unref(app.access_state);
 }
 
