@@ -2,6 +2,11 @@
 # OctoVault's Restic adapter. Sourced only by the privileged, authorized worker.
 # Credentials never enter command arguments, persistent logs or configuration.
 
+# shellcheck source=lib/octovault/restore.sh
+source "${BASH_SOURCE[0]%/*}/restore.sh"
+# shellcheck source=lib/octovault/recovery-list.sh
+source "${BASH_SOURCE[0]%/*}/recovery-list.sh"
+
 ov_backup_cleanup() {
     [[ -z ${OV_BACKUP_TMP:-} ]] || rm -rf -- "$OV_BACKUP_TMP"
     [[ -z ${OV_BACKUP_IO:-} || ${OV_BACKUP_IO:-} == "${OV_BACKUP_TMP:-}" ]] || rm -rf -- "$OV_BACKUP_IO"
@@ -231,7 +236,12 @@ ov_backup_prepare_repository() {
 # env arguments are populated by the shell, and would otherwise expose secrets
 # in /proc/.../cmdline. Export only inside this short-lived subshell instead.
 ov_backup_restic_process() (
-    ov_backup_process restic --json --no-cache --repo "$OV_RESTIC_REPOSITORY" "${OV_RESTIC_OPTIONS[@]}" "$@"
+    local -a cmd=(restic --json --no-cache --repo "$OV_RESTIC_REPOSITORY" "${OV_RESTIC_OPTIONS[@]}" "$@")
+    if [[ -n ${OV_RESTORE_EMPTY_TARGET:-} ]]; then
+        ov_backup_process /bin/bash -p "$OV_BACKUP_IO/restore-empty.sh" "$OV_RESTORE_EMPTY_TARGET" "${cmd[@]}"
+    else
+        ov_backup_process "${cmd[@]}"
+    fi
 )
 
 ov_backup_execute() {
@@ -270,7 +280,20 @@ ov_backup_check_result() {
         11) ov_fail repository_locked 'The backup repository is locked.' ;;
         12) ov_fail incorrect_password 'The repository password is incorrect.' ;;
         130|143) ov_fail cancelled 'The backup operation was cancelled.' ;;
-        *) ov_fail restic_failed "Restic failed (exit code ${OV_RESTIC_STATUS:-1})." ;;
+        *)
+            # Older Restic uses exit 1 for all of these. Never forward raw
+            # stderr, which may contain repository URLs or remote credentials.
+            if grep -Eiq 'unable to create lock|repository (is )?(already |exclusively )?locked' "$OV_BACKUP_TMP/errors"; then
+                ov_fail repository_locked 'The backup repository is locked by another operation.'
+            elif grep -Eiq 'wrong password|no key found' "$OV_BACKUP_TMP/errors"; then
+                ov_fail incorrect_password 'The repository credentials were not accepted.'
+            elif grep -Eiq 'permission denied|access is denied|operation not permitted' "$OV_BACKUP_TMP/errors"; then
+                ov_fail permission_denied 'The backup account lacks permission to read or write a required path.'
+            elif grep -Eiq 'is there a repository|does not exist.*repository' "$OV_BACKUP_TMP/errors"; then
+                ov_fail repository_missing 'No existing repository was found at this location.'
+            fi
+            ov_fail restic_failed "Restic failed (exit code ${OV_RESTIC_STATUS:-1})." ;;
+
     esac
 }
 
@@ -432,15 +455,26 @@ ov_repository_create() {
     repository=$(ov_backup_url "$destination" "$relative")
     if [[ $action == import ]]; then password=$(ov_require password); else password=$(head -c 48 /dev/urandom | base64 -w 0); fi
     credential="repository-$id"
-    ov_credential_set "$credential" "$password"
     record=$(jq -n --arg id "$id" --arg name "$name" --arg did "$destination_id" --arg path "$relative" --arg repository "$repository" --arg cid "$credential" --arg scope "$OV_BACKUP_SCOPE" '{id:$id,name:$name,destination_id:$did,path:$path,repository:$repository,credential_id:$cid,execution_scope:$scope}')
-    ov_backup_prepare_repository "$record"
-    if [[ $action == create ]]; then ov_backup_execute initialize init || :; else ov_backup_execute import cat config || :; fi
-    ov_backup_check_result
-    # cat config returns the repository ID without exposing cryptographic keys.
-    if [[ $action == create ]]; then ov_backup_execute inspect cat config || :; ov_backup_check_result; fi
+    if [[ $action == import ]]; then
+        # A recovery connection must open an existing repository before saving
+        # credentials or publishing a record. This path never calls Restic init.
+        ov_backup_require_tools
+        ov_backup_prepare_destination "$destination"
+        OV_RESTIC_REPOSITORY=$repository
+        OV_RESTIC_PASSWORD_FILE="$OV_BACKUP_IO/connect.password"
+        printf '%s' "$password" >"$OV_RESTIC_PASSWORD_FILE"
+        ov_backup_execute import cat config || ov_backup_check_result
+    else
+        ov_credential_set "$credential" "$password"
+        ov_backup_prepare_repository "$record"
+        ov_backup_execute initialize init || ov_backup_check_result
+        ov_backup_execute inspect cat config || ov_backup_check_result
+    fi
     rid=$(jq -r .id <<<"$OV_RESTIC_OUTPUT")
     [[ $rid =~ ^[a-fA-F0-9]{64}$ ]] || ov_fail invalid_repository 'The repository did not provide a valid identity.'
+    if [[ $action == import ]]; then ov_credential_set "$credential" "$password"; fi
+    unset password
     record=$(jq --arg rid "$rid" '.repository_id=$rid' <<<"$record")
     ov_backup_save_record repositories "$id" "$record"
     ov_load repositories "$id"
@@ -467,9 +501,19 @@ ov_repository_recovery() {
 }
 
 ov_repository_action() {
-    local action=$1 record=$2 snapshot path target overwrite value key new_password new_credential id result dry_run restore_help
+    local action=$1 record=$2 snapshot path value key new_password new_credential id result dry_run
     local -a args=()
+    if [[ $action == restore-options ]]; then
+        ov_backup_require_tools
+        ov_ok "$(ov_restore_options)"
+        return
+    fi
     ov_backup_prepare_repository "$record"
+    if [[ $action == files || $action == find || $action == snapshots ]] &&
+        jq -e 'has("page_size") or has("offset")' >/dev/null <<<"$OV_PARAMS"; then
+        ov_recovery_list "$action"
+        return
+    fi
     case $action in
         snapshots) args=(snapshots) ;;
         stats) args=(stats --mode raw-data) ;;
@@ -496,47 +540,7 @@ ov_repository_action() {
             value=$(ov_require snapshot_b); ov_backup_snapshot "$value"
             args=(diff --metadata "$snapshot" "$value")
             ;;
-        restore)
-            snapshot=$(ov_param snapshot latest); ov_backup_snapshot "$snapshot"
-            target=$(ov_require target); ov_backup_absolute "$target"
-            overwrite=$(ov_param overwrite never)
-            case $overwrite in never|if-newer|if-changed|always) ;; *) ov_fail invalid_overwrite 'Choose never, if-newer, if-changed or always.' ;; esac
-            args=(restore "$snapshot" --target "$target" --verify)
-            restore_help=$(restic restore --help 2>/dev/null)
-            if [[ $restore_help == *--overwrite* ]]; then
-                args+=(--overwrite "$overwrite")
-            else
-                case $overwrite in
-                    never)
-                        if ov_backup_process test -e "$target" && { ! ov_backup_process test -d "$target" || [[ -n $(ov_backup_process find "$target" -mindepth 1 -maxdepth 1 -print -quit) ]]; }; then
-                            ov_fail restic_upgrade_required 'This backup engine version can safely restore without overwriting only into a new or empty folder. Choose another destination or update the backup engine.'
-                        fi
-                        ;;
-                    always) ;;
-                    *) ov_fail restic_upgrade_required 'Conditional overwrite requires a newer backup engine version. Choose a new destination or update the backup engine.' ;;
-                esac
-            fi
-            if jq -e 'has("literal_path")' >/dev/null <<<"$OV_PARAMS"; then
-                # Restic takes patterns even for --include. Anchor the clicked
-                # node at the snapshot root and quote every Go glob metacharacter.
-                # A matched directory includes its descendants automatically.
-                jq -e '(.include // []) == [] and (.literal_path |
-                    type == "string" and startswith("/") and index("\u0000") == null and
-                    (split("/")[1:] | all(. != "" and . != "." and . != "..")))' \
-                    >/dev/null <<<"$OV_PARAMS" || ov_fail invalid_selection 'Select one absolute snapshot path, or use Advanced include patterns.'
-                IFS= read -r -d '' path < <(jq -j '.literal_path, "\u0000"' <<<"$OV_PARAMS") ||
-                    ov_fail invalid_selection 'The selected snapshot path could not be read.'
-                path=${path//\\/\\\\}
-                path=${path//\[/\\[}
-                path=${path//\]/\\]}
-                path=${path//\*/\\*}
-                path=${path//\?/\\?}
-                args+=(--include "$path")
-            else
-                jq -e '(.include // []) | type == "array" and all(.[]; type == "string")' >/dev/null <<<"$OV_PARAMS" || ov_fail invalid_include 'Include must be an array of file patterns.'
-                while IFS= read -r -d '' value; do args+=(--include "$value"); done < <(jq -j '(.include // [])[] | ., "\u0000"' <<<"$OV_PARAMS")
-            fi
-            ;;
+        restore) ov_repository_restore; return ;;
         forget)
             args=(forget)
             result=0
@@ -573,7 +577,6 @@ ov_repository_action() {
     elif [[ $action == check ]]; then
         ov_ok "$(jq .last_check <<<"$record")"
     elif [[ $action == prune ]]; then ov_backup_json_result text
-    elif [[ $action == restore ]] && ! jq -e . >/dev/null 2>&1 <<<"$OV_RESTIC_OUTPUT"; then ov_backup_json_result text
     elif [[ $action == files || $action == find || $action == diff ]]; then
         result=$(jq -sc 'if length == 1 and (.[0] | type == "array") then .[0] else . end' <<<"$OV_RESTIC_OUTPUT") || ov_fail invalid_output 'The backup engine returned an unexpected response.'
         ov_ok "$result"

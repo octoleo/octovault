@@ -14,7 +14,7 @@ test_vault_fido_removal() {
         runuser -u "$user" -- "$work/fido-device" enroll)
     query "$user" "$(printf '%s' "$vault_secret" | jq -Rsc --arg id "$id" --slurpfile wrapped <(printf '%s' "$enrolled") \
         '{op:"vault.update",params:{id:$id,password:.,fido2:$wrapped[0].enrollment}}')"
-    check '.response.ok'
+    check '.response.ok and (.response.data|has("fido2")|not)'
     jq -e --slurpfile wrapped <(printf '%s' "$enrolled") '.fido2 == $wrapped[0].enrollment' "$record" >/dev/null
     ciphertext=$(jq -er '.fido2.ciphertext | select(length > 0)' "$record")
     credential=$(jq -er .fido2.credential "$record")
@@ -83,7 +83,10 @@ test_vault_fido_removal() {
     rm -f -- "$request_file"
     check '.response.ok'
     jq -e 'has("fido2")==false and has("fido2_generation")==false' "$record" >/dev/null
-    if grep -qFf <(printf '%s\n' "$ciphertext") "$record"; then return 1; fi
+    if grep -rqFf <(printf '%s\n' "$ciphertext") "/var/lib/octovault/users/$(id -u "$user")"; then
+        printf 'The removed ciphertext is still present in saved OctoVault state.\n' >&2
+        return 1
+    fi
     [[ $(sha256sum "$key_file" "$container") == "$before" ]]
 
     step 'rejecting the old token and its outstanding ticket after removal'

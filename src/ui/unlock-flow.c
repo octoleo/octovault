@@ -1,7 +1,12 @@
 /* Desktop unlock sequence and unprivileged FIDO2 interaction. */
+static const char *vault_fido_credential(JsonObject *record){
+  const char *credential=str(record,"fido2_credential");
+  if(*credential)return credential;
+  JsonNode *legacy=record?json_object_get_member(record,"fido2"):NULL;
+  return legacy&&JSON_NODE_HOLDS_OBJECT(legacy)?str(json_node_get_object(legacy),"credential"):"";
+}
 static gboolean has_fido(JsonObject *record){
-  JsonNode *node=record&&json_object_has_member(record,"fido2")?json_object_get_member(record,"fido2"):NULL;
-  return node&&JSON_NODE_HOLDS_OBJECT(node);
+  return *vault_fido_credential(record)!='\0';
 }
 static gboolean same_vault_key(JsonObject *a,JsonObject *b){
   return *str(a,"key_file")&&!strcmp(str(a,"key_file"),str(b,"key_file"))&&!strcmp(str(a,"auth"),str(b,"auth"))&&
@@ -29,11 +34,11 @@ static void remember_shared_unlock(Form *form,JsonObject *params){
 }
 static void run_form_operation(Form *form,JsonObject *params,const char *operation){
   form->submitted=TRUE;gtk_label_set_text(form->error,"");
-  if(!strcmp(operation,"vault.open"))remember_shared_unlock(form,params);
+  if(!strcmp(operation,"vault.open")&&!json_object_has_member(params,"fido2_pin"))remember_shared_unlock(form,params);
   Operation *job=start_operation(form->app,operation,params,!strcmp(operation,"vault.update")&&!strcmp(form->operation,"ui.fido-enroll")?"Register FIDO2 security key":gtk_window_get_title(form->window),-1,form->acknowledge);
   if(job){
     job->setup_window=g_object_ref(form->window);clear_form_secrets(form);gtk_widget_set_visible(GTK_WIDGET(form->window),FALSE);
-  }else gtk_window_destroy(form->window);
+  }else{clear_form_secrets(form);gtk_window_destroy(form->window);}
 }
 static const char *fido_error_message(const char *code){
   if(!strcmp(code,"pin_invalid"))return "The security key PIN is incorrect. Check it before trying again; repeated failures can block the key.";
@@ -47,55 +52,90 @@ static const char *fido_error_message(const char *code){
   if(!strcmp(code,"invalid_enrollment"))return "The saved security key registration could not be read or verified. Use your recovery passphrase.";
   return "The FIDO2 operation did not finish. Check the key, PIN and touch prompt, then try again. Your vault and recovery passphrase are unchanged.";
 }
-typedef struct {Form *form;GtkWindow *window;JsonObject *params;gboolean enrolling;guint timeout,generation;char *input;} FidoCall;
+static const char *vault_fido_generation(JsonObject *vault){
+  const char *generation=str(vault,"fido2_generation");
+  return *generation?generation:vault_fido_credential(vault);
+}
+static gboolean prepare_token_open(Form *form,JsonObject *params){
+  const char *credential=vault_fido_credential(form->original);
+  const char *generation=vault_fido_generation(form->original);
+  const char *id=str(form->original,"id");
+  App *app=form->app;
+  JsonObject *current=registered_vault(app,id);
+  if(!*credential||!*generation||(app->collections[0]&&
+      (strcmp(vault_fido_generation(current),generation)||strcmp(vault_fido_credential(current),credential)))){
+    clear_form_secrets(form);
+    gtk_label_set_text(form->error,"The security key registration changed. Close this prompt and reopen the vault from its current record.");
+    return FALSE;
+  }
+  Field *pin=find_field(form,"_fido_pin");
+  const char *value=gtk_editable_get_text(GTK_EDITABLE(pin->widget));
+  if(!*value){
+    gtk_label_set_text(form->error,"Enter the PIN for the registered security key.");
+    gtk_widget_grab_focus(pin->widget);return FALSE;
+  }
+  json_object_set_string_member(params,"fido2_pin",value);
+  json_object_set_string_member(params,"fido2_credential",credential);
+  json_object_set_string_member(params,"fido2_generation",generation);
+  return TRUE;
+}
+typedef struct {Form *form;GtkWindow *window;JsonObject *params;guint timeout,generation;} FidoCall;
 static gboolean fido_timeout(gpointer data){
   FidoCall *call=data;call->timeout=0;if(call->form->fido_process)g_subprocess_force_exit(call->form->fido_process);return G_SOURCE_REMOVE;
 }
+static void free_fido_input(gpointer data){wipe(data);g_free(data);}
 static void fido_finished(GObject *source,GAsyncResult *result,gpointer data){
-  FidoCall *call=data;Form *form=call->form;char *output=NULL,*errors=NULL;GError *error=NULL;
-  gboolean ok=g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source),result,&output,&errors,&error)&&g_subprocess_get_successful(G_SUBPROCESS(source));
+  FidoCall *call=data;Form *form=call->form;
+  g_autoptr(GBytes) output=NULL;
+  g_autoptr(GError) error=NULL;
+  gboolean ok=g_subprocess_communicate_finish(G_SUBPROCESS(source),result,&output,NULL,&error)&&g_subprocess_get_successful(G_SUBPROCESS(source));
   if(call->timeout)g_source_remove(call->timeout);
-  g_clear_object(&form->fido_process);wipe(call->input);g_free(call->input);
-  if(!form->dismissed&&call->generation==form->app->access_generation&&access_can(form->app,call->enrolling?"vault.update":"vault.open")){
-    gtk_widget_set_sensitive(form->submit,TRUE);JsonNode *response=output?parse_json(output,NULL):NULL;
-    if(response&&JSON_NODE_HOLDS_OBJECT(response)){
-      JsonObject *object=json_node_get_object(response);
-      if(!ok||*str(object,"error"))gtk_label_set_text(form->error,fido_error_message(str(object,"error")));
-      else if(call->enrolling&&json_object_has_member(object,"enrollment")&&JSON_NODE_HOLDS_OBJECT(json_object_get_member(object,"enrollment"))){
-        json_object_set_member(call->params,"fido2",json_node_copy(json_object_get_member(object,"enrollment")));run_form_operation(form,call->params,"vault.update");
-      }else if(!call->enrolling&&*str(object,"password")){
-        json_object_set_string_member(call->params,"password",str(object,"password"));run_form_operation(form,call->params,"vault.open");
-      }else gtk_label_set_text(form->error,"The security key returned an invalid result. Use your recovery passphrase or try again.");
-      if(json_object_has_member(object,"password"))wipe((char *)str(object,"password"));
-    }else gtk_label_set_text(form->error,"The FIDO2 operation did not finish. Check the key, PIN and touch prompt, then try again. Your vault and recovery passphrase are unchanged.");
-    if(response)json_node_free(response);
-  }else if(!form->dismissed){gtk_widget_set_sensitive(form->submit,TRUE);gtk_label_set_text(form->error,"Authorization ended during the security key operation. Authorize again, then retry.");}
-  wipe(output);g_free(output);wipe(errors);g_free(errors);g_clear_error(&error);
-  if(json_object_has_member(call->params,"password"))wipe((char *)str(call->params,"password"));
-  json_object_unref(call->params);g_object_unref(call->window);g_free(call);
+  g_clear_object(&form->fido_process);
+  if(!form->dismissed&&call->generation==form->app->access_generation&&access_can(form->app,"vault.update")){
+    gtk_widget_set_sensitive(form->submit,TRUE);
+    gsize size=0;
+    const char *bytes=output?g_bytes_get_data(output,&size):NULL;
+    g_autoptr(JsonParser) parser=json_parser_new();
+    JsonNode *node=bytes&&json_parser_load_from_data(parser,bytes,size,NULL)?json_parser_get_root(parser):NULL;
+    JsonObject *object=node&&JSON_NODE_HOLDS_OBJECT(node)?json_node_get_object(node):NULL;
+    if(ok&&object&&json_object_has_member(object,"enrollment")&&JSON_NODE_HOLDS_OBJECT(json_object_get_member(object,"enrollment"))){
+      json_object_set_member(call->params,"fido2",json_node_copy(json_object_get_member(object,"enrollment")));
+      run_form_operation(form,call->params,"vault.update");
+    }else gtk_label_set_text(form->error,fido_error_message(str(object,"error")));
+  }else if(!form->dismissed){
+    gtk_widget_set_sensitive(form->submit,TRUE);gtk_label_set_text(form->error,"Authorization ended during registration. Authorize again, then retry.");
+  }
+  wipe((char *)str(call->params,"password"));json_object_unref(call->params);g_object_unref(call->window);g_free(call);
 }
-static void fido_submit(Form *form,JsonObject *params,gboolean enrolling){
+static void fido_enroll_submit(Form *form,JsonObject *params){
   if(form->fido_process)return;
-  Field *pin=find_field(form,"_fido_pin");const char *value=pin?gtk_editable_get_text(GTK_EDITABLE(pin->widget)):"";
-  if(!*value){gtk_label_set_text(form->error,"Enter your security key's FIDO2 PIN.");if(pin)gtk_widget_grab_focus(pin->widget);return;}
-  JsonObject *request=json_object_new();json_object_set_string_member(request,"pin",value);
-  if(enrolling){json_object_set_string_member(request,"password",str(params,"password"));json_object_set_string_member(request,"id",str(form->original,"id"));}
-  else json_object_set_member(request,"enrollment",json_node_copy(json_object_get_member(form->original,"fido2")));
-  JsonNode *node=json_node_new(JSON_NODE_OBJECT);json_node_take_object(node,request);JsonGenerator *generator=json_generator_new();json_generator_set_root(generator,node);char *input=json_generator_to_data(generator,NULL);g_object_unref(generator);
-  wipe((char *)str(request,"pin"));if(enrolling)wipe((char *)str(request,"password"));json_node_free(node);
-  GError *error=NULL;form->fido_process=g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE|G_SUBPROCESS_FLAGS_STDOUT_PIPE|G_SUBPROCESS_FLAGS_STDERR_PIPE,&error,"/usr/libexec/octovault/fido2",enrolling?"enroll":"unlock",NULL);
-  if(!form->fido_process){gtk_label_set_text(form->error,"FIDO2 support is unavailable. Install the complete OctoVault package or use your recovery passphrase.");g_clear_error(&error);wipe(input);g_free(input);return;}
-  FidoCall *call=g_new0(FidoCall,1);call->form=form;call->window=g_object_ref(form->window);call->params=json_object_new();json_object_set_string_member(call->params,"id",str(params,"id"));if(enrolling)json_object_set_string_member(call->params,"password",str(params,"password"));call->enrolling=enrolling;call->input=input;call->generation=form->app->access_generation;
-  if(!enrolling&&json_object_has_member(params,"swap_policy"))
-    json_object_set_string_member(call->params,"swap_policy",str(params,"swap_policy"));
-  clear_form_secrets(form);gtk_widget_set_sensitive(form->submit,FALSE);gtk_label_set_text(form->error,"Touch your security key when it flashes…");
-  call->timeout=g_timeout_add_seconds(120,fido_timeout,call);g_subprocess_communicate_utf8_async(form->fido_process,input,NULL,fido_finished,call);
+  Field *pin=find_field(form,"_fido_pin");
+  const char *value=gtk_editable_get_text(GTK_EDITABLE(pin->widget));
+  if(!*value){gtk_label_set_text(form->error,"Enter your security key’s FIDO2 PIN.");gtk_widget_grab_focus(pin->widget);return;}
+  JsonObject *request=json_object_new();
+  json_object_set_string_member(request,"pin",value);
+  json_object_set_string_member(request,"password",str(params,"password"));
+  json_object_set_string_member(request,"id",str(form->original,"id"));
+  g_autoptr(JsonNode) node=json_node_new(JSON_NODE_OBJECT);json_node_take_object(node,request);
+  char *encoded=json_to_string(node,FALSE);
+  g_autoptr(GBytes) input=g_bytes_new_with_free_func(encoded,strlen(encoded),free_fido_input,encoded);
+  wipe((char *)str(request,"pin"));wipe((char *)str(request,"password"));clear_form_secrets(form);
+  g_autoptr(GError) error=NULL;
+  form->fido_process=g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE|G_SUBPROCESS_FLAGS_STDOUT_PIPE|G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+      &error,"/usr/libexec/octovault/fido2","enroll",NULL);
+  if(!form->fido_process){gtk_label_set_text(form->error,"Could not start FIDO2 registration. Check that OctoVault is installed completely.");return;}
+  FidoCall *call=g_new0(FidoCall,1);call->form=form;call->window=g_object_ref(form->window);call->generation=form->app->access_generation;
+  call->params=json_object_new();json_object_set_string_member(call->params,"id",str(params,"id"));
+  json_object_set_string_member(call->params,"password",str(params,"password"));
+  gtk_widget_set_sensitive(form->submit,FALSE);gtk_label_set_text(form->error,"Touch your security key when it flashes…");
+  call->timeout=g_timeout_add_seconds(120,fido_timeout,call);
+  g_subprocess_communicate_async(form->fido_process,input,NULL,fido_finished,call);
 }
 static void cancel_remaining_unlocks(GtkButton *button,gpointer data){
   Form *form=data;g_queue_clear_full(form->app->pending_unlocks,g_free);clear_shared_unlock(form->app);close_window(button,form->window);
 }
 static gboolean form_close_requested(GtkWindow *window,gpointer data){
-  (void)window;Form *form=data;form->dismissed=TRUE;if(!form->submitted)clear_shared_unlock(form->app);if(form->fido_process)g_subprocess_force_exit(form->fido_process);return FALSE;
+  (void)window;Form *form=data;form->dismissed=TRUE;clear_form_secrets(form);if(!form->submitted)clear_shared_unlock(form->app);if(form->fido_process)g_subprocess_force_exit(form->fido_process);return FALSE;
 }
 static void shared_key_selected(GObject *object,GParamSpec *pspec,gpointer data){
   (void)object;(void)pspec;Form *form=data;const char *id=selected_value(form,"_shared_key");JsonNode *collection=form->app->collections[0];if(!*id||!collection||!JSON_NODE_HOLDS_ARRAY(collection))return;

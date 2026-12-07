@@ -156,7 +156,7 @@ install -Dm 0755 build/tomb-mount /usr/libexec/octovault/tomb-mount
 install -Dm 0755 lib/octovault/backend /usr/libexec/octovault/backend
 install -Dm 0755 lib/octovault/priority-backend /usr/libexec/octovault/priority-backend
 install -d /usr/lib/octovault
-install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh /usr/lib/octovault/
+install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh lib/octovault/*.jq /usr/lib/octovault/
 install -Dm 0644 data/io.vdm.octovault.policy /usr/share/polkit-1/actions/io.vdm.octovault.policy
 install -Dm 0644 data/io.vdm.OctoVault1.conf /usr/share/dbus-1/system.d/io.vdm.OctoVault1.conf
 install -Dm 0644 data/io.vdm.OctoVault1.service /usr/share/dbus-1/system-services/io.vdm.OctoVault1.service

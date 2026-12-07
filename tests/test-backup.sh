@@ -99,7 +99,7 @@ assert_json "$files" '.ok and any(.data[]; .name == "document.txt") and (any(.da
 assert_json "$(request repository.find "{\"id\":\"$repository_id\",\"pattern\":\"document.txt\"}")" '.ok'
 assert_json "$(request repository.diff "{\"id\":\"$repository_id\",\"snapshot_a\":\"$snapshot_id\",\"snapshot_b\":\"$snapshot_id\"}")" '.ok'
 restore="$TEST_ROOT/restored"
-assert_json "$(request repository.restore "$(jq -n --arg id "$repository_id" --arg target "$restore" '{id:$id,target:$target,snapshot:"latest",overwrite:"never"}')")" '.ok'
+assert_json "$(request repository.restore "$(jq -n --arg id "$repository_id" --arg target "$restore" --arg snap "$snapshot_id" '{id:$id,target:$target,snapshot:$snap,restore_scope:"entire",location:"alternate",overwrite:"never"}')")" '.ok'
 cmp "$TEST_ROOT/source dir/document.txt" "$restore$TEST_ROOT/source dir/document.txt"
 [[ $(stat -c %a "$restore$TEST_ROOT/source dir/document.txt") == 640 ]]
 [[ $(stat -c '%u:%g' "$restore$TEST_ROOT/source dir/document.txt") == "$(stat -c '%u:%g' "$TEST_ROOT/source dir/document.txt")" ]]
@@ -112,7 +112,7 @@ restore_snapshot_row() {
     local path=$1 target=$2 params
     params=$(jq -ec --arg path "$path" --arg id "$repository_id" --arg snapshot "$snapshot_id" --arg target "$target" '
         first(.data[] | select(.path == $path)) |
-        {id:$id,snapshot:$snapshot,target:$target,overwrite:"never",literal_path:.path}' <<<"$files")
+        {id:$id,snapshot:$snapshot,target:$target,location:"alternate",restore_scope:"selection",overwrite:"never",literal_paths:[.path]}' <<<"$files")
     assert_json "$(request repository.restore "$params")" '.ok'
 }
 if [[ ${CI:-false} == true || -n ${DISPLAY:-} ]]; then
@@ -144,17 +144,18 @@ cmp "$snapshot_source/$unusual_name" "$clicked/$unusual_name"
 
 advanced="$TEST_ROOT/advanced-restore"
 params=$(jq -n --arg id "$repository_id" --arg snapshot "$snapshot_id" --arg target "$advanced" \
-    --arg pattern "$snapshot_source/quote[1].txt" '{id:$id,snapshot:$snapshot,target:$target,overwrite:"never",include:[$pattern]}')
+    --arg pattern "$snapshot_source/quote[1].txt" '{id:$id,snapshot:$snapshot,target:$target,location:"alternate",restore_scope:"patterns",overwrite:"never",include:[$pattern]}')
 assert_json "$(request repository.restore "$params")" '.ok'
 cmp "$snapshot_source/quote1.txt" "$advanced$snapshot_source/quote1.txt"
 [[ ! -e "$advanced$snapshot_source/quote[1].txt" && ! -e "$advanced$snapshot_source/document.txt" ]]
 
 invalid_target="$TEST_ROOT/invalid-selection"
 params=$(jq -n --arg id "$repository_id" --arg snapshot "$snapshot_id" --arg target "$invalid_target" \
-    '{id:$id,snapshot:$snapshot,target:$target,literal_path:""}')
+    '{id:$id,snapshot:$snapshot,target:$target,location:"alternate",restore_scope:"selection",literal_paths:[]}')
 expect_error invalid_selection repository.restore "$params"
 expect_error invalid_selection repository.restore "$(jq --arg path "$snapshot_source/quote[1].txt" \
-    '.literal_path = $path | .include = ["*.txt"]' <<<"$params")"
+    '.literal_paths = [$path] | .include = ["*.txt"]' <<<"$params")"
+expect_error selection_required repository.restore "$(jq 'del(.restore_scope,.literal_paths)' <<<"$params")"
 [[ ! -e "$invalid_target" ]]
 
 assert_json "$(request repository.check "{\"id\":\"$repository_id\",\"read_data\":true}")" '.ok and .data.successful and .data.read_data'
@@ -164,6 +165,10 @@ expect_error retention_required repository.forget "{\"id\":\"$repository_id\",\"
 expect_error invalid_snapshot repository.restore "{\"id\":\"$repository_id\",\"snapshot\":\"--delete\",\"target\":\"$restore\"}"
 expect_error in_use destination.remove "{\"id\":\"$destination_id\"}"
 expect_error in_use repository.remove "{\"id\":\"$repository_id\"}"
+
+# shellcheck source=tests/recovery-snapshots.sh
+source "$PROJECT_ROOT/tests/recovery-snapshots.sh"
+test_fresh_recovery
 
 printf 'Testing repository copy and password changes with portable recovery...\n'
 copy_repository=$(request repository.create "$(jq -n --arg id "$destination_id" '{name:"Copy",destination_id:$id,path:"copy"}')")

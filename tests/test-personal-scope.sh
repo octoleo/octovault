@@ -136,9 +136,26 @@ mv "$OV_HOME/original-source" "$OV_HOME/source"
 
 stage owner-restore
 restore="$OV_HOME/restored"
-assert_json "$(request repository.restore "$(jq -nc --arg id "$repository_id" --arg target "$restore" '{id:$id,target:$target,snapshot:"latest",overwrite:"never"}')")" '.ok'
+assert_json "$(request repository.restore "$(jq -nc --arg id "$repository_id" --arg target "$restore" '{id:$id,target:$target,restore_scope:"entire",snapshot:"latest",overwrite:"never"}')")" '.ok'
 cmp "$OV_HOME/source/document.txt" "$restore$OV_HOME/source/document.txt"
 [[ $(stat -c %u "$restore$OV_HOME/source/document.txt") == "$OV_UID" ]]
+
+# The saved scope still governs an explicit restore to the original filename.
+stage original-location-permissions
+original="$OV_HOME/source/document.txt"
+selection=$(jq -nc --arg id "$repository_id" --arg path "$original" \
+    '{id:$id,restore_scope:"selection",literal_paths:[$path],location:"original",snapshot:"latest",overwrite:"always"}')
+rm "$original"
+assert_json "$(request repository.restore "$selection")" '.ok'
+cmp "$original" "$restore$OV_HOME/source/document.txt"
+chown -R root:root "$OV_HOME/source"; chmod 0700 "$OV_HOME/source"
+printf 'protected original contents\n' > "$original"
+status=0
+result=$(request repository.restore "$selection") || status=$?
+[[ $status != 0 && $(<"$original") == 'protected original contents' ]]
+assert_json "$result" '.ok == false'
+chown -R "$OV_UID:$(id -g "$OV_USER")" "$OV_HOME/source"
+printf 'ordinary-user-data\n' > "$original"
 
 # Direct protected targets and an intermediate symlink to them are inaccessible
 # to the actual restore process; neither can be replaced by an ordinary UID.
@@ -146,7 +163,7 @@ stage protected-restore-targets
 ln -s "$work/root-private" "$OV_HOME/restore-parent"
 for target in "$work/root-private" "$OV_HOME/restore-parent/blocked-restore"; do
     result=''; status=0
-    result=$(request repository.restore "$(jq -nc --arg id "$repository_id" --arg target "$target" '{id:$id,target:$target,snapshot:"latest",overwrite:"always"}')") || status=$?
+    result=$(request repository.restore "$(jq -nc --arg id "$repository_id" --arg target "$target" '{id:$id,target:$target,restore_scope:"entire",snapshot:"latest",overwrite:"always"}')") || status=$?
     [[ $status != 0 ]]
     assert_json "$result" '.ok == false'
 done
@@ -159,7 +176,7 @@ stage final-symlink-restore
 target="$OV_HOME/restore-link"
 ln -s "$work/root-private" "$target"
 result=''; status=0
-result=$(request repository.restore "$(jq -nc --arg id "$repository_id" --arg target "$target" '{id:$id,target:$target,snapshot:"latest",overwrite:"always"}')") || status=$?
+result=$(request repository.restore "$(jq -nc --arg id "$repository_id" --arg target "$target" '{id:$id,target:$target,restore_scope:"entire",snapshot:"latest",overwrite:"always"}')") || status=$?
 if [[ $status == 0 ]]; then
     assert_json "$result" '.ok == true'
     [[ ! -L $target && -d $target ]]

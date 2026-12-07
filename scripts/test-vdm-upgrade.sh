@@ -103,7 +103,7 @@ mountpoint=$(task_request task.vault-open vaults "$open" | jq -er .mountpoint)
 cmp "$work/before-upgrade" "$mountpoint/record"
 request vault.close "$close" >/dev/null
 request repository.restore "$(jq -cn --arg id "$repository" --arg target "$work/restored" \
-    '{id:$id,target:$target,snapshot:"latest",overwrite:"never"}')" >/dev/null
+    '{id:$id,target:$target,restore_scope:"entire",snapshot:"latest",overwrite:"never"}')" >/dev/null
 # The system-scope worker creates private, root-owned restore directories.
 # Verify the restored file as that worker and check its original ownership and mode.
 restored="$work/restored$work/before-upgrade"

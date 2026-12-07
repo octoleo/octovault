@@ -187,6 +187,9 @@ FIDO2 enrollment retains the existing Tomb key and its passphrase. Use that
 passphrase if the hardware is unavailable or reset. After changing the
 passphrase, enroll FIDO2 again. The desktop vault menu offers Add FIDO2
 security key or Replace FIDO2 security key for enrollment.
+Remove FIDO2 security key checks the original vault passphrase and deletes
+the enrolled credential and encrypted passphrase from the current record.
+The Tomb key and passphrase still work. Earlier backups may retain the enrollment.
 .PP
 Inside the authorized dashboard, Use the key from another vault selects an existing
 compatible encrypted key. Also unlock other vaults using this key applies
@@ -194,6 +197,14 @@ one passphrase entry to the listed matching vaults during the current unlock
 sequence only. For different keys with the same passphrase, explicitly select
 Use this passphrase for the remaining vaults. A failed unlock returns to its
 own prompt. The entry is not a saved group password.
+.SH BACKUP RECOVERY
+Choose Restore files on a backup plan, or Connect existing backup to open a
+Restic repository using its existing credentials. No backup plan or original
+hostname is required. Select a dated snapshot and individual files or folders,
+or explicitly request the entire snapshot. Original location uses recorded
+absolute paths. Another folder preserves the snapshot hierarchy beneath it.
+Keep existing files is the default. Restic 0.16.4 requires explicit overwrite
+approval for original locations and occupied targets.
 .SH FILES
 .TP
 .B /var/lib/octovault/access.json

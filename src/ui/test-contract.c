@@ -61,17 +61,12 @@ static void test_nested_policies(void)
 
 static void test_restore_and_retention_contract(void)
 {
-    const Spec *spec = specifications("repository.restore");
-    gboolean found = FALSE;
-    for (guint i = 0; spec[i].key; i++) {
-        if (!strcmp(spec[i].key, "overwrite")) {
-            g_assert_cmpstr(spec[i].kind, ==, "choice");
-            g_assert_cmpstr(spec[i].options, ==, "never|if-newer|if-changed|always");
-            found = TRUE;
-        }
-    }
-    g_assert_true(found);
-    spec = specifications("backup.save");
+    g_assert_cmpstr(recovery_mode_label("never"), ==, "Keep existing files");
+    g_assert_null(recovery_mode_label("unknown"));
+    g_assert_true(recovery_path("/old home/quote[1]*?.txt\n"));
+    g_assert_false(recovery_path("/home/../etc"));
+    g_assert_false(recovery_snapshot("latest"));
+    const Spec *spec = specifications("backup.save");
     for (guint i = 0; spec[i].key; i++) {
         if (g_str_has_prefix(spec[i].key, "retention."))
             g_assert_cmpstr(spec[i].options, ==, "0");
@@ -648,30 +643,198 @@ static void test_managed_script_monitor(void)
     json_object_unref(app.access_state);
 }
 
+static GtkWidget *test_action_label(GtkWidget *widget, const char *label)
+{
+    if (GTK_IS_BUTTON(widget) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(widget)), label)) return widget;
+    for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
+        GtkWidget *found = test_action_label(child, label);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+static GtkWindow *test_named_window(const char *title)
+{
+    GListModel *windows = gtk_window_get_toplevels();
+    for (guint i = 0; i < g_list_model_get_n_items(windows); i++) {
+        GtkWindow *window = g_list_model_get_item(windows, i);
+        if (!g_strcmp0(gtk_window_get_title(window), title)) return window;
+        g_object_unref(window);
+    }
+    return NULL;
+}
+
+static void test_native_vault_credential_removal(void)
+{
+    if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) { g_test_skip("Native GTK test requires a display."); return; }
+    if (!g_test_subprocess()) { g_test_trap_subprocess(NULL, 20*G_USEC_PER_SEC, 0); g_test_trap_assert_passed(); return; }
+    gtk_init(); adw_init();
+    App app = {.preview_instance=TRUE};
+    app.window = GTK_WINDOW(gtk_window_new());
+    app.body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
+    gtk_window_set_child(app.window, GTK_WIDGET(app.body));
+    app.pending_unlocks = g_queue_new();
+    g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"system\",\"capabilities\":[\"vault.update\",\"vault.open\"]}", NULL);
+    access_apply(&app, json_node_get_object(grant));
+    app.collections[0] = parse_json("[{\"id\":\"v\",\"name\":\"Vault\",\"auth\":\"key\",\"status\":\"closed\"}]", NULL);
+    JsonObject *vault = json_array_get_object_element(json_node_get_array(app.collections[0]), 0);
+    show_record(&app, vault, 0);
+    g_assert_null(test_action_label(GTK_WIDGET(app.body), "Remove FIDO2 security key…"));
+    json_object_set_string_member(vault, "fido2_credential", "enrolled-credential");
+    g_assert_cmpstr(vault_fido_generation(vault), ==, "enrolled-credential");
+    json_object_set_string_member(vault, "fido2_generation", "first-registration");
+    show_record(&app, vault, 0);
+    GtkWidget *remove = test_action_label(GTK_WIDGET(app.body), "Remove FIDO2 security key…");
+    g_assert_nonnull(remove);
+    g_signal_emit_by_name(remove, "clicked");
+    g_autoptr(GtkWindow) confirm = test_named_window("Remove FIDO2 security key…");
+    g_assert_nonnull(confirm);
+    Form *form = g_object_get_data(G_OBJECT(confirm), "form");
+    g_assert_cmpstr(form_permission(form->operation), ==, "vault.update");
+    g_assert_null(find_field(form, "_fido_pin"));
+    g_assert_cmpuint(form->fields->len, ==, 1);
+    gboolean accepted;
+    g_autoptr(JsonObject) missing = form_parameters(form, &accepted);
+    g_assert_false(accepted);
+    g_autoptr(GtkWidget) entry = g_object_ref(find_field(form, "password")->widget);
+    gtk_editable_set_text(GTK_EDITABLE(entry), "original-test-passphrase");
+    g_autoptr(JsonObject) removal = form_parameters(form, &accepted);
+    g_assert_true(accepted);
+    g_assert_cmpuint(json_object_get_size(removal), ==, 4);
+    g_assert_cmpstr(str(removal, "id"), ==, "v");
+    g_assert_cmpstr(str(removal, "password"), ==, "original-test-passphrase");
+    g_assert_cmpstr(str(removal, "fido2_generation"), ==, "first-registration");
+    g_assert_true(JSON_NODE_HOLDS_NULL(json_object_get_member(removal, "fido2")));
+    close_window(NULL, confirm);
+    g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(entry)), ==, "");
+    g_assert_true(has_fido(vault));
+
+    Form *open = open_form(&app, "vault.open", "Unlock encrypted vault", vault);
+    g_assert_nonnull(open);
+    GtkEditable *pin = GTK_EDITABLE(find_field(open, "_fido_pin")->widget);
+    gtk_editable_set_text(pin, "1234");
+    g_autoptr(JsonObject) token = form_parameters(open, &accepted);
+    g_assert_true(accepted);
+    g_assert_cmpstr(str(token, "id"), ==, "v");
+    g_assert_cmpstr(str(token, "fido2_pin"), ==, "1234");
+    g_assert_cmpstr(str(token, "fido2_credential"), ==, "enrolled-credential");
+    g_assert_cmpstr(str(token, "fido2_generation"), ==, "first-registration");
+    g_assert_false(json_object_has_member(token, "password"));
+    g_assert_false(json_object_has_member(token, "fido2"));
+    g_assert_false(gtk_widget_get_visible(find_field(open, "_unlock_shared")->row));
+    /* A second app removed this registration while the PIN prompt was open. */
+    json_object_remove_member(vault, "fido2_credential");
+    json_object_remove_member(vault, "fido2_generation");
+    g_autoptr(JsonObject) stale = form_parameters(open, &accepted);
+    g_assert_false(accepted);
+    g_assert_false(json_object_has_member(stale, "fido2_pin"));
+    g_assert_cmpstr(gtk_editable_get_text(pin), ==, "");
+    g_assert_null(app.shared_password);
+    gtk_window_destroy(open->window);
+    gtk_window_destroy(app.window);
+    g_queue_free(app.pending_unlocks);
+    g_free(app.current_unlock);
+    json_node_free(app.collections[0]);
+    json_object_unref(app.access_state);
+}
+
+static void test_native_connect_existing_backup(void)
+{
+    if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) { g_test_skip("Native GTK test requires a display."); return; }
+    if (!g_test_subprocess()) { g_test_trap_subprocess(NULL, 20*G_USEC_PER_SEC, 0); g_test_trap_assert_passed(); return; }
+    gtk_init(); adw_init();
+    App app = {.preview_instance=TRUE};
+    app.window = GTK_WINDOW(gtk_window_new());
+    app.body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
+    gtk_window_set_child(app.window, GTK_WIDGET(app.body));
+    app.page = g_strdup("Backups");
+    g_autoptr(GtkWidget) title = g_object_ref_sink(gtk_label_new(NULL));
+    app.title = GTK_LABEL(title);
+    g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"personal\",\"capabilities\":[\"repository.import\",\"repository.snapshots\",\"destination.save\"]}", NULL);
+    access_apply(&app, json_node_get_object(grant));
+    render_page(&app);
+    GtkWidget *connect = test_action_label(GTK_WIDGET(app.body), "Connect existing backup…");
+    g_assert_nonnull(connect);
+    g_signal_emit_by_name(connect, "clicked");
+    g_autoptr(GtkWindow) connection = test_named_window("Connect existing backup…");
+    g_assert_nonnull(connection);
+    Form *form = g_object_get_data(G_OBJECT(connection), "form");
+    g_assert_cmpstr(form->operation, ==, "repository.import");
+    g_assert_true(gtk_widget_get_visible(find_field(form,"path")->row));
+    GtkWidget *add = test_action_label(GTK_WIDGET(connection), "Add destination…");
+    g_assert_nonnull(add);
+    g_signal_emit_by_name(add, "clicked");
+    g_autoptr(GtkWindow) destination = test_named_window("Add recovery destination");
+    g_assert_nonnull(destination);
+    g_assert_true(gtk_window_get_transient_for(destination) == connection);
+    Form *child = g_object_get_data(G_OBJECT(destination), "form");
+    g_assert_cmpstr(child->operation, ==, "destination.save");
+    g_autoptr(JsonNode) saved = parse_json("{\"id\":\"new-destination\",\"name\":\"Previous USB backup\"}",NULL);
+    Operation save = {.setup_window=destination};
+    import_destination_saved(&save, saved);
+    gtk_window_destroy(destination);
+    g_assert_cmpstr(selected_value(form,"destination_id"), ==, "new-destination");
+    gtk_editable_set_text(GTK_EDITABLE(find_field(form,"name")->widget), "Previous backup");
+    gtk_editable_set_text(GTK_EDITABLE(find_field(form,"password")->widget), "previous-test-password");
+    gboolean accepted;
+    g_autoptr(JsonObject) params = form_parameters(form, &accepted);
+    g_assert_true(accepted);
+    g_assert_cmpstr(str(params,"destination_id"), ==, "new-destination");
+    g_assert_cmpstr(str(params,"path"), ==, "");
+    g_assert_cmpstr(str(params,"password"), ==, "previous-test-password");
+    g_assert_false(json_object_has_member(params,"trigger"));
+    close_window(NULL,connection);
+    g_autoptr(JsonNode) registered = parse_json("{\"id\":\"old-repository\",\"execution_scope\":\"personal\",\"name\":\"Previous backup\"}", NULL);
+    recover_imported_repository(&app, json_node_get_object(registered));
+    g_autoptr(JsonObject) reference = json_object_new();
+    json_object_set_string_member(reference,"id","old-repository");
+    g_assert_false(access_record_requires_system(&app,"repository.snapshots",reference));
+    g_autoptr(JsonNode) plan = parse_json("{\"id\":\"plan\",\"repository_id\":\"old-repository\"}", NULL);
+    show_record(&app,json_node_get_object(plan),3);
+    g_assert_nonnull(test_action_label(GTK_WIDGET(app.body),"Restore files…"));
+    g_autoptr(JsonNode) page = parse_json("{\"items\":[{\"id\":\"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\",\"time\":\"2024-01-01T01:00:00Z\",\"hostname\":\"previous-machine\",\"paths\":[\"/previous/home\"]}],\"offset\":50,\"next_offset\":100}",NULL);
+    snapshots_window(&app,"old-repository",page);
+    GtkWidget *history = GTK_WIDGET(app.snapshot_window);
+    g_assert_nonnull(history);
+    const char *actions[] = {"Browse files…","Find a file…","Restore entire snapshot…","Search across snapshots…","Newer snapshots","Older snapshots"};
+    for (guint i=0; i<G_N_ELEMENTS(actions); i++) g_assert_nonnull(test_action_label(history,actions[i]));
+    gtk_window_destroy(app.snapshot_window);
+    gtk_window_destroy(app.window);
+    g_free(app.page);
+    json_node_free(app.collections[2]);
+    json_object_unref(app.access_state);
+}
+
 static void test_fido_and_shared_key_contract(void)
 {
     JsonObject *a=json_object_new(),*b=json_object_new();json_object_set_string_member(a,"key_file","/home/person/a.key");json_object_set_string_member(b,"key_file","/home/person/a.key");json_object_set_string_member(a,"auth","key");json_object_set_string_member(b,"auth","key");g_assert_true(same_vault_key(a,b));
     json_object_set_string_member(b,"auth","gpg");g_assert_false(same_vault_key(a,b));json_object_set_string_member(b,"auth","key");json_object_set_string_member(b,"key_file","/home/person/b.key");g_assert_false(same_vault_key(a,b));
-    g_assert_false(has_fido(a));json_object_set_object_member(a,"fido2",json_object_new());g_assert_true(has_fido(a));
+    g_assert_false(has_fido(a));
+    JsonObject *legacy=json_object_new();json_object_set_string_member(legacy,"credential","legacy-credential");
+    json_object_set_object_member(a,"fido2",legacy);g_assert_true(has_fido(a));
+    g_assert_cmpstr(vault_fido_generation(a),==,"legacy-credential");
+    json_object_set_string_member(a,"fido2_credential","projected-credential");
+    json_object_set_string_member(a,"fido2_generation","new-registration");
+    g_assert_cmpstr(vault_fido_credential(a),==,"projected-credential");
+    g_assert_cmpstr(vault_fido_generation(a),==,"new-registration");
     const Spec *spec=specifications("ui.fido-enroll");g_assert_true(find_spec(spec,"password")->required);g_assert_true(find_spec(spec,"_fido_pin")->required);
     g_assert_nonnull(strstr(fido_error_message("pin_invalid"),"incorrect"));g_assert_nonnull(strstr(fido_error_message("wrong_key"),"registered"));
     App app={0};app.shared_password=g_strdup("test-only-secret");app.shared_key=g_strdup("/home/person/a.key");app.shared_vaults=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,NULL);g_hash_table_add(app.shared_vaults,g_strdup("test-only-id"));clear_shared_unlock(&app);g_assert_null(app.shared_password);g_assert_null(app.shared_key);g_assert_null(app.shared_vaults);
     json_object_unref(a);json_object_unref(b);
 }
-static GtkListBox *restore_test_list(GtkWidget *widget)
+static RestoreReview *restore_test_review(void)
 {
-    if (GTK_IS_LIST_BOX(widget)) return GTK_LIST_BOX(widget);
-    for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
-        GtkListBox *list = restore_test_list(child);
-        if (list) return list;
-    }
-    return NULL;
+    GListModel *windows = gtk_window_get_toplevels();
+    g_autoptr(GtkWindow) window = g_list_model_get_item(windows, g_list_model_get_n_items(windows) - 1);
+    RestoreReview *r = g_object_get_data(G_OBJECT(window), "restore-review");
+    g_assert_nonnull(r);
+    return r;
 }
 
 static void test_native_snapshot_item_restore(void)
 {
     if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) {
-        g_test_skip("Run under Xvfb for the native snapshot restore form.");
+        g_test_skip("Run under Xvfb for the native snapshot restore workflow.");
         return;
     }
     if (!g_test_subprocess()) {
@@ -680,92 +843,126 @@ static void test_native_snapshot_item_restore(void)
         return;
     }
     gtk_init(); adw_init();
-    App app = {0};
+    App app = {.preview_instance=TRUE};
     app.window = GTK_WINDOW(gtk_window_new());
-    g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"system\",\"capabilities\":[\"repository.restore\"]}", NULL);
+    g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"system\",\"capabilities\":[\"repository.files\",\"repository.find\",\"repository.restore-options\",\"repository.restore\"]}", NULL);
     access_apply(&app, json_node_get_object(grant));
     const char *id = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
-    const char *paths[] = {"/old home/quote[1]*?.txt\n", "/old home/report[2]"};
-    g_autoptr(JsonNode) listing = parse_json(
-        "[{\"struct_type\":\"snapshot\",\"id\":\"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\"},"
-        "{\"type\":\"file\",\"path\":\"/old home/quote[1]*?.txt\\n\"},"
-        "{\"type\":\"dir\",\"path\":\"/old home/report[2]\"}]", NULL);
-    const char *repository = "repository-id", *target = "/tmp/restore";
+    const char *paths[] = {"/old home/quote[1]*?.txt\n", "/another folder/report[2]"};
+    const char *repository = "repository-id", *target = "/tmp/octovault-restore";
     const char *fixture = g_getenv("OCTOVAULT_RESTORE_FIXTURE");
     const char *request = g_getenv("OCTOVAULT_RESTORE_REQUEST");
     guint path_count = G_N_ELEMENTS(paths);
-    g_autoptr(JsonNode) external = NULL;
+    g_autoptr(JsonNode) input = NULL;
     if (fixture || request) {
         g_assert_nonnull(fixture); g_assert_nonnull(request);
         g_autofree char *contents = NULL;
         g_assert_true(g_file_get_contents(fixture, &contents, NULL, NULL));
-        external = parse_json(contents, NULL);
-        g_assert_nonnull(external); g_assert_true(JSON_NODE_HOLDS_OBJECT(external));
-        JsonObject *input = json_node_get_object(external);
-        repository = str(input, "repository"); id = str(input, "snapshot");
-        target = str(input, "target"); paths[0] = str(input, "path"); path_count = 1;
-        g_assert_true(*repository && *target && *paths[0] && *id);
-        json_node_free(listing); listing = json_node_copy(json_object_get_member(input, "files"));
-        g_assert_true(JSON_NODE_HOLDS_ARRAY(listing));
+        input = parse_json(contents, NULL);
+        JsonObject *external = json_node_get_object(input);
+        repository = str(external, "repository"); id = str(external, "snapshot");
+        target = str(external, "target"); paths[0] = str(external, "path"); path_count = 1;
+        g_assert_true(*repository && *target && *paths[0] && recovery_snapshot(id));
     }
-    files_window(&app, repository, "latest", listing);
-    GListModel *windows = gtk_window_get_toplevels();
-    g_autoptr(GtkWindow) browser = g_list_model_get_item(windows, g_list_model_get_n_items(windows) - 1);
-    GtkListBox *list = restore_test_list(GTK_WIDGET(browser));
-    g_assert_nonnull(list);
-    for (guint i = 0; i < path_count; i++) {
-        GtkListBoxRow *row = NULL;
-        for (gint j = 0; (row = gtk_list_box_get_row_at_index(list, j)) != NULL; j++)
-            if (!g_strcmp0(g_object_get_data(G_OBJECT(row), "path"), paths[i])) break;
-        g_assert_nonnull(row);
-        GtkWidget *restore = gtk_widget_get_last_child(gtk_list_box_row_get_child(row));
-        g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(restore)), ==, "Restore…");
-        g_signal_emit_by_name(restore, "clicked");
-        g_autoptr(GtkWindow) window = g_list_model_get_item(windows, g_list_model_get_n_items(windows) - 1);
-        Form *form = g_object_get_data(G_OBJECT(window), "form");
-        g_assert_nonnull(form);
-        g_assert_null(find_field(form, "snapshot")); g_assert_null(find_field(form, "include"));
-        gtk_editable_set_text(GTK_EDITABLE(find_field(form, "target")->widget), target);
-        gboolean accepted = FALSE;
-        g_autoptr(JsonObject) params = form_parameters(form, &accepted);
-        g_assert_true(accepted);
-        g_assert_cmpstr(str(params, "id"), ==, repository);
-        g_assert_cmpstr(str(params, "snapshot"), ==, id);
-        g_assert_cmpstr(str(params, "literal_path"), ==, paths[i]);
-        g_assert_false(json_object_has_member(params, "include"));
-        g_assert_cmpstr(str(params, "target"), ==, target);
-        g_assert_cmpstr(str(params, "overwrite"), ==, "never");
-        if (request) {
-            g_autoptr(JsonNode) captured = json_node_new(JSON_NODE_OBJECT);
-            json_node_set_object(captured, params);
-            g_autofree char *serialized = json_to_string(captured, FALSE);
-            g_assert_true(g_file_set_contents(request, serialized, -1, NULL));
+    g_autoptr(JsonObject) context = json_object_new();
+    json_object_set_string_member(context, "id", repository);
+    json_object_set_string_member(context, "snapshot", id);
+    RecoveryBrowser *v = recovery_browser_open(&app, context, FALSE);
+    g_assert_nonnull(v); g_assert_cmpstr(v->path, ==, "/");
+    g_assert_false(gtk_widget_get_sensitive(v->selected_button));
+    for (guint i=0; i<path_count; i++) {
+        g_autoptr(JsonObject) page = json_object_new();
+        json_object_set_string_member(page, "snapshot", id);
+        JsonArray *items = json_array_new();
+        if (input) {
+            JsonArray *raw = recovery_array(json_node_get_object(input),"files");
+            g_assert_nonnull(raw);
+            for (guint j=0; j<json_array_get_length(raw); j++) {
+                JsonObject *file=json_array_get_object_element(raw,j);
+                if (!strcmp(str(file,"path"),paths[i])) json_array_add_object_element(items,json_object_ref(file));
+            }
+        } else {
+            JsonObject *item=json_object_new();
+            json_object_set_string_member(item,"path",paths[i]);
+            json_object_set_string_member(item,"type",i?"dir":"file");
+            json_array_add_object_element(items,item);
         }
-        gtk_window_destroy(window);
+        json_object_set_array_member(page,"items",items);
+        g_autofree char *parent=g_path_get_dirname(paths[i]);
+        recovery_folder(v,parent);
+        recovery_list(v,page);
+        GtkListBoxRow *row=gtk_list_box_get_row_at_index(v->list,0); g_assert_nonnull(row);
+        GtkCheckButton *check=GTK_CHECK_BUTTON(gtk_widget_get_first_child(gtk_list_box_row_get_child(row)));
+        g_assert_cmpstr(g_object_get_data(G_OBJECT(check),"recovery-path"),==,paths[i]);
+        gtk_check_button_set_active(check,TRUE);
+        g_assert_cmpuint(g_hash_table_size(v->selection),==,i+1);
     }
-    gtk_window_destroy(browser);
+    g_signal_emit_by_name(v->selected_button,"clicked");
+    RestoreReview *r=restore_test_review();
+    g_autoptr(JsonNode) native = parse_json("{\"native_overwrite\":true,\"overwrite\":[\"always\",\"never\",\"if-newer\",\"if-changed\"]}",NULL);
+    restore_render_options(r,json_node_get_object(native));
+    gtk_editable_set_text(GTK_EDITABLE(r->entry),target);
+    g_assert_true(gtk_widget_get_sensitive(r->start));
+    const char *problem=NULL;
+    g_autoptr(JsonObject) params=restore_parameters(r,&problem);
+    g_assert_nonnull(params);
+    g_assert_cmpstr(str(params,"id"),==,repository);
+    g_assert_cmpstr(str(params,"snapshot"),==,id);
+    g_assert_cmpstr(str(params,"restore_scope"),==,"selection");
+    g_assert_cmpstr(str(params,"location"),==,"alternate");
+    g_assert_cmpstr(str(params,"target"),==,target);
+    g_assert_cmpstr(str(params,"overwrite"),==,"never");
+    JsonArray *selected=recovery_array(params,"literal_paths");
+    g_assert_cmpuint(json_array_get_length(selected),==,path_count);
+    for(guint i=0;i<path_count;i++){
+        gboolean found=FALSE;
+        for(guint j=0;j<path_count;j++)if(!strcmp(json_array_get_string_element(selected,j),paths[i]))found=TRUE;
+        g_assert_true(found);
+        g_autofree char *output=g_strconcat(target,paths[i],NULL);
+        g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(r->preview)),output));
+    }
+    if(request){
+        g_autoptr(JsonNode) captured=json_node_new(JSON_NODE_OBJECT);
+        json_node_set_object(captured,params);
+        g_autofree char *encoded=json_to_string(captured,FALSE);
+        g_assert_true(g_file_set_contents(request,encoded,-1,NULL));
+    }
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(r->original),TRUE);
+    g_autoptr(JsonObject) original=restore_parameters(r,&problem);
+    g_assert_cmpstr(str(original,"location"),==,"original");
+    g_assert_false(json_object_has_member(original,"target"));
+    for(guint i=0;i<path_count;i++)g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(r->preview)),paths[i]));
+    gtk_window_destroy(r->window);
+    gtk_window_destroy(v->window);
 
-    g_autoptr(JsonObject) record = json_object_new();
-    json_object_set_string_member(record, "id", "repository-id");
-    open_form(&app, "repository.restore", "Restore snapshot", record);
-    g_autoptr(GtkWindow) window = g_list_model_get_item(windows, g_list_model_get_n_items(windows) - 1);
-    Form *general = g_object_get_data(G_OBJECT(window), "form");
-    g_assert_nonnull(general);
-    gtk_editable_set_text(GTK_EDITABLE(find_field(general, "target")->widget), "/tmp/restore");
-    gboolean accepted = FALSE;
-    g_autoptr(JsonObject) whole = form_parameters(general, &accepted);
-    g_assert_true(accepted); g_assert_false(json_object_has_member(whole, "literal_path"));
-    g_assert_cmpuint(json_array_get_length(json_object_get_array_member(whole, "include")), ==, 0);
-    gtk_check_button_set_active(general->advanced, TRUE);
-    GtkTextView *include = GTK_TEXT_VIEW(find_field(general, "include")->widget);
-    gtk_text_buffer_set_text(gtk_text_view_get_buffer(include), "*.pdf\n/old home/report[12]", -1);
-    g_autoptr(JsonObject) filtered = form_parameters(general, &accepted);
-    g_assert_true(accepted); g_assert_false(json_object_has_member(filtered, "literal_path"));
-    JsonArray *patterns = json_object_get_array_member(filtered, "include");
-    g_assert_cmpuint(json_array_get_length(patterns), ==, 2);
-    g_assert_cmpstr(json_array_get_string_element(patterns, 0), ==, "*.pdf");
-    g_assert_cmpstr(json_array_get_string_element(patterns, 1), ==, "/old home/report[12]");
-    gtk_window_destroy(window); gtk_window_destroy(app.window); json_object_unref(app.access_state);
+    g_assert_true(recovery_action(&app,"ui.restore-entire",context));
+    r=restore_test_review();
+    g_autoptr(JsonNode) legacy=parse_json("{\"native_overwrite\":false,\"overwrite\":[\"never\",\"always\"]}",NULL);
+    restore_render_options(r,json_node_get_object(legacy));
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(r->original),TRUE);
+    g_assert_false(gtk_widget_get_sensitive(r->start));
+    g_assert_null(restore_parameters(r,&problem));g_assert_nonnull(strstr(problem,"overwrite"));
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(r->overwrite),1);
+    g_autoptr(JsonObject) entire=restore_parameters(r,&problem);
+    g_assert_cmpstr(str(entire,"restore_scope"),==,"entire");
+    g_assert_cmpstr(str(entire,"overwrite"),==,"always");
+    g_assert_false(json_object_has_member(entire,"literal_paths"));
+    gtk_window_destroy(r->window);
+
+    json_object_remove_member(context,"snapshot");
+    RecoveryBrowser *find=recovery_browser_open(&app,context,TRUE);
+    g_autoptr(JsonObject) hits=json_object_new();
+    JsonObject *hit=json_object_new();json_object_set_string_member(hit,"path",paths[0]);
+    json_object_set_string_member(hit,"snapshot",id);json_object_set_string_member(hit,"time","2025-01-01T00:00:00Z");
+    JsonArray *rows=json_array_new();json_array_add_object_element(rows,hit);json_object_set_array_member(hits,"items",rows);
+    recovery_list(find,hits);
+    GtkWidget *row=gtk_list_box_row_get_child(gtk_list_box_get_row_at_index(find->list,0));
+    g_signal_emit_by_name(gtk_widget_get_last_child(row),"clicked");
+    r=restore_test_review();
+    g_assert_cmpstr(str(r->context,"snapshot"),==,id);
+    g_assert_cmpstr(json_array_get_string_element(recovery_array(r->context,"literal_paths"),0),==,paths[0]);
+    gtk_window_destroy(r->window);gtk_window_destroy(find->window);
+    gtk_window_destroy(app.window); json_object_unref(app.access_state);
 }
 
 static void test_native_dashboard_lock(void)
@@ -963,6 +1160,8 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/inventory-refresh-coalescing",test_inventory_refresh_coalescing);
     g_test_add_func("/ui/unknown-vault-keeps-registration",test_unknown_vault_status_keeps_registration);
     g_test_add_func("/ui/fido-shared-key-contract",test_fido_and_shared_key_contract);
+    g_test_add_func("/ui/native-vault-credential-removal",test_native_vault_credential_removal);
+    g_test_add_func("/ui/native-connect-existing-backup",test_native_connect_existing_backup);
     g_test_add_func("/ui/native-snapshot-item-restore",test_native_snapshot_item_restore);
     g_test_add_func("/ui/native-dashboard-lock",test_native_dashboard_lock);
     g_test_add_func("/ui/old-job-preserves-new-lease",test_old_job_does_not_revoke_new_lease);

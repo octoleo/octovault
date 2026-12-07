@@ -4,6 +4,7 @@
 #include <glib/gstdio.h>
 #include <poll.h>
 static gchar *test_directory, *test_access_path, *test_passwd_path, *test_defs_path;
+#define OV_ACCESS_STATE_ROOT test_directory
 #define OV_ACCESS_PATH test_access_path
 #define OV_ACCESS_PASSWD_PATH test_passwd_path
 #define OV_ACCESS_LOGIN_DEFS_PATH test_defs_path
@@ -46,6 +47,47 @@ static void valid_request(void)
     g_assert_true(config_read("diagnostic.list"));
     g_assert_true(config_read("diagnostic.get"));
     g_assert_false(config_read("diagnostic.delete"));
+}
+
+static void cancelled_removal_commit_boundary(void)
+{
+    if (geteuid() != 0) { g_test_skip("The saved vault records must be owned by root."); return; }
+    g_autofree gchar *owner = g_build_filename(test_directory, "1000", NULL);
+    g_autofree gchar *directory = g_build_filename(owner, "vaults", NULL);
+    g_autofree gchar *path = g_build_filename(directory, "sample.json", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(directory, 0700), ==, 0);
+    const gchar *enrolled = "{\"schema_version\":1,\"id\":\"sample\",\"fido2\":{\"credential\":\"key\",\"ciphertext\":\"old\"},\"fido2_generation\":\"one\"}";
+    const gchar *removed = "{\"schema_version\":1,\"id\":\"sample\"}";
+    Job job = { .removal_id = "sample", .scope = "system", .uid = 1000 };
+    g_assert_true(g_file_set_contents(path, enrolled, -1, NULL));
+    g_assert_cmpint(g_chmod(path, 0600), ==, 0);
+    job.previous_enrollment = removal_enrollment(&job);
+    g_assert_nonnull(job.previous_enrollment); g_assert_cmpstr(job.previous_enrollment, !=, "");
+    /* Worker interrupted before its atomic replacement. */
+    job.cancelled = TRUE; job.result = failure("CANCELLED", "Cancelled");
+    reconcile_removal(&job);
+    g_assert_true(job.cancelled); json_node_unref(job.result);
+
+    /* The save won the race but SIGTERM prevented stdout acknowledgement. */
+    g_assert_true(g_file_set_contents(path, removed, -1, NULL));
+    g_assert_cmpint(g_chmod(path, 0600), ==, 0);
+    job.cancelled = TRUE; job.result = failure("CANCELLED", "Cancelled");
+    reconcile_removal(&job);
+    g_assert_false(job.cancelled);
+    JsonObject *result = json_node_get_object(job.result);
+    g_assert_true(json_object_get_boolean_member(result, "ok"));
+    g_assert_true(json_object_get_boolean_member(json_object_get_object_member(result, "data"), "removed"));
+    json_node_unref(job.result);
+
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    job.cancelled = TRUE; job.result = failure("CANCELLED", "Cancelled");
+    reconcile_removal(&job);
+    g_assert_false(job.cancelled);
+    JsonObject *err = json_object_get_object_member(json_node_get_object(job.result), "error");
+    g_assert_cmpstr(json_object_get_string_member(err, "code"), ==, "REMOVAL_STATE_UNKNOWN");
+    json_node_unref(job.result); g_free(job.previous_enrollment);
+    g_assert_cmpint(g_rmdir(directory), ==, 0);
+    g_assert_cmpint(g_rmdir(owner), ==, 0);
 }
 
 static void private_credential_packet(void)
@@ -623,6 +665,7 @@ int main(int argc, char **argv)
     test_access_path = g_build_filename(test_directory, "access.json", NULL);
     test_passwd_path = g_build_filename(test_directory, "passwd", NULL);
     test_defs_path = g_build_filename(test_directory, "login.defs", NULL);
+    g_test_add_func("/daemon/removal-cancel-commit-boundary", cancelled_removal_commit_boundary);
     g_test_add_func("/daemon/private-credential-dbus", private_credential_dbus);
     g_test_add_func("/daemon/private-vault-credential", private_credential_packet);
     g_test_add_func("/daemon/identity-overrides", identity_overrides);

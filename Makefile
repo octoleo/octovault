@@ -31,7 +31,7 @@ build/octovaultd: src/service/daemon.c src/service/access.c src/service/access-s
 build/octovault: VERSION src/service/cli.c src/service/client.c src/service/client.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(CORE_CFLAGS) src/service/cli.c src/service/client.c -o $@ $(LDFLAGS) $(CORE_LIBS)
 
-build/octovault-gtk: VERSION src/ui/main.c src/ui/file-picker.c src/ui/folder-launcher.c src/ui/backup-setup.c src/ui/unlock-flow.c src/ui/application-security.c src/service/client.c src/service/client.h | build
+build/octovault-gtk: VERSION src/ui/main.c src/ui/file-picker.c src/ui/folder-launcher.c src/ui/backup-setup.c src/ui/recovery-browser.c src/ui/unlock-flow.c src/ui/application-security.c src/service/client.c src/service/client.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(GUI_CFLAGS) src/ui/main.c src/service/client.c -o $@ $(LDFLAGS) $(GUI_LIBS)
 
 build/octovault-session: src/session/main.c src/service/client.c src/service/client.h | build
@@ -81,7 +81,7 @@ install: all
 	install -m 0755 build/app-key build/unlock-prompt build/text-carrier build/tomb-mount $(DESTDIR)$(PREFIX)/libexec/octovault/
 	install -m 0755 lib/octovault/backend $(DESTDIR)$(PREFIX)/libexec/octovault/backend
 	install -m 0755 lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend $(DESTDIR)$(PREFIX)/libexec/octovault/
-	install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh $(DESTDIR)$(PREFIX)/lib/octovault/
+	install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh lib/octovault/*.jq $(DESTDIR)$(PREFIX)/lib/octovault/
 	install -d $(DESTDIR)$(PREFIX)/share/octovault/cloak-ciphers
 	install -m 0644 data/cloak-ciphers/words $(DESTDIR)$(PREFIX)/share/octovault/cloak-ciphers/
 	install -d $(DESTDIR)$(PREFIX)/share/applications $(DESTDIR)$(PREFIX)/share/metainfo

@@ -74,6 +74,30 @@ static gboolean is_secret(const gchar *key)
     return in_list(key, keys);
 }
 
+static void clear_command_secrets(JsonObject *params)
+{
+    if (!params) return;
+    JsonObjectIter iter;
+    const gchar *key;
+    JsonNode *node;
+    json_object_iter_init(&iter, params);
+    while (json_object_iter_next(&iter, &key, &node))
+        if (is_secret(key) && JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_STRING)
+            wipe((gchar *)json_node_get_string(node));
+}
+
+typedef JsonParser CommandParser;
+static void clear_command_parser(CommandParser *parser)
+{
+    JsonNode *root = json_parser_get_root(parser);
+    if (root && JSON_NODE_HOLDS_OBJECT(root)) {
+        JsonNode *params = json_object_get_member(json_node_get_object(root), "params");
+        if (params && JSON_NODE_HOLDS_OBJECT(params)) clear_command_secrets(json_node_get_object(params));
+    }
+    g_object_unref(parser);
+}
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(CommandParser, clear_command_parser)
+
 static gchar *prompt_secret(const gchar *name, GError **error)
 {
     FILE *tty = fopen("/dev/tty", "r+");
@@ -109,22 +133,36 @@ static gchar *prompt_secret(const gchar *name, GError **error)
 
 static gchar *read_request(const gchar *path, GError **error)
 {
-    FILE *file = !path || g_str_equal(path, "-") ? stdin : fopen(path, "r");
-    if (!file) { g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "Cannot read request: %s", g_strerror(errno)); return NULL; }
-    GString *text = g_string_new(NULL); gchar buffer[4096]; size_t n;
-    while ((n = fread(buffer, 1, sizeof(buffer), file)) > 0) {
-        if (text->len + n > OV_REQUEST_LIMIT) { g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Request exceeds 1 MiB."); break; }
-        g_string_append_len(text, buffer, n);
+    gboolean standard_input = !path || g_str_equal(path, "-");
+    int fd = standard_input ? STDIN_FILENO : open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "Cannot read request: %s", g_strerror(errno));
+        return NULL;
     }
-    if (ferror(file) && !*error) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Cannot read request data.");
-    if (file != stdin) fclose(file);
-    if (*error) { wipe(text->str); g_string_free(text, TRUE); return NULL; }
-    JsonParser *parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, text->str, text->len, error) || !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
-        if (!*error) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Request must be a JSON object.");
-        wipe(text->str); g_string_free(text, TRUE); g_object_unref(parser); return NULL;
+    gsize used = 0;
+    char *text = g_malloc(OV_REQUEST_LIMIT + 2);
+    while (!interrupted && used <= OV_REQUEST_LIMIT) {
+        ssize_t n = read(fd, text + used, OV_REQUEST_LIMIT + 1 - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Cannot read request data.");
+        if (n <= 0) break;
+        used += (gsize)n;
     }
-    g_object_unref(parser); return g_string_free(text, FALSE);
+    if (!standard_input) close(fd);
+    text[used] = 0;
+    if (interrupted && !*error) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Request cancelled.");
+    if (used > OV_REQUEST_LIMIT) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Request exceeds 1 MiB.");
+    g_autoptr(CommandParser) parser = json_parser_new();
+    if (!*error && (memchr(text, 0, used) || !json_parser_load_from_data(parser, text, used, NULL) ||
+                    !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))))
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Request must be a valid JSON object.");
+    if (*error) {
+        volatile gchar *bytes = (volatile gchar *)text;
+        for (gsize i = 0; i < used; i++) bytes[i] = 0;
+        g_free(text);
+        return NULL;
+    }
+    return text;
 }
 
 static gchar *make_request(int argc, char **argv, GError **error)
@@ -197,13 +235,13 @@ static gchar *make_request(int argc, char **argv, GError **error)
         g_free(key);
         if (*error) break;
     }
-    if (*error) { json_object_unref(params); return NULL; }
+    if (*error) { clear_command_secrets(params); json_object_unref(params); return NULL; }
     gchar *op = g_strdup_printf("%s.%s", argv[0], argv[1]);
     JsonObject *request = json_object_new();
     json_object_set_string_member(request, "op", op); json_object_set_object_member(request, "params", params);
     JsonNode *root = json_node_new(JSON_NODE_OBJECT); json_node_take_object(root, request);
     gchar *encoded = ov_json_encode(root, FALSE);
-    json_node_unref(root); g_free(op); return encoded;
+    clear_command_secrets(params); json_node_unref(root); g_free(op); return encoded;
 }
 
 static GPid start_agent(void)
@@ -388,7 +426,7 @@ static const gchar *string_field(JsonObject *object, const gchar *key)
  * Requests that change how the vault is configured still use management. */
 static gboolean route_saved_task(gchar **request, gboolean system)
 {
-    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autoptr(CommandParser) parser = json_parser_new();
     if (!json_parser_load_from_data(parser, *request, -1, NULL)) return FALSE;
     JsonObject *body = json_node_get_object(json_parser_get_root(parser));
     const gchar *op = string_field(body, "op");
@@ -503,7 +541,7 @@ static gboolean dashboard_read(const gchar *request)
     const gchar * const reads[] = { "vault.list", "vault.get", "destination.list", "destination.get",
         "repository.list", "repository.get", "backup.list", "backup.get", "backup.history", "migration.list",
         "diagnostic.list", "diagnostic.get", "system.info", "system.secure-swap-status", NULL };
-    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autoptr(CommandParser) parser = json_parser_new();
     return json_parser_load_from_data(parser, request, -1, NULL) &&
         in_list(string_field(json_node_get_object(json_parser_get_root(parser)), "op"), reads);
 }

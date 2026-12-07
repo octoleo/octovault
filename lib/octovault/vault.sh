@@ -877,7 +877,7 @@ ov_vault_hardware_open() {
     # Never place the PIN or decrypted passphrase in argv or the environment.
     if ! printf '%s\n%s\n' "$OV_PARAMS" "$record" |
          jq -cs '{id:.[1].id,enrollment:.[1].fido2,pin:.[0].fido2_pin}' |
-         timeout --signal=TERM --kill-after=2 120 /usr/libexec/octovault/fido2 open "$OV_UID" 2>"$OV_VAULT_TEMP_DIR/fido-result" |
+         timeout --foreground --signal=TERM --kill-after=2 120 /usr/libexec/octovault/fido2 open "$OV_UID" 2>"$OV_VAULT_TEMP_DIR/fido-result" |
          head -c 4097 >"/proc/self/fd/$OV_FIDO_FD"; then
         ov_vault_finish_fido
         code=$(jq -er '.error' "$OV_VAULT_TEMP_DIR/fido-result" 2>/dev/null) || code=authentication_failed
@@ -1306,7 +1306,7 @@ ov_vault_update() {
         ov_vault_verify_recovery_passphrase "$record" true
         record=$(jq 'del(.fido2,.fido2_generation)' <<< "$record")
         ov_save vaults "$id" "$record"
-        ov_ok "$(ov_vault_status "$record")"
+        printf '%s\n' '{"ok":true,"data":{"removed":true}}'
         return
     fi
     jq -e 'has("file") or has("mountpoint")' <<< "$OV_PARAMS" >/dev/null &&

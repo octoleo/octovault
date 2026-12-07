@@ -53,6 +53,9 @@ ov_fail() {
     done
     response=$(jq -cn --arg code "$1" --arg message "$2" --arg stage "${OV_STAGE:-validation}" --argjson retained "$retained" \
         '{ok:false,error:{code:($code[:128]),message:($message[:2048]),stage:($stage[:128]),retained_paths:$retained}}')
+    if [[ -n ${3:-} ]]; then
+        response=$(jq -c --argjson report "$3" '.error.restore=$report' <<<"$response")
+    fi
     if [[ -n ${OV_ERROR_FILE:-} && -n ${OV_ROOT:-} ]] && saved=$(ov_error_publish "$response" 2>/dev/null); then
         response=$saved
     fi

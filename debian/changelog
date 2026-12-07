@@ -7,6 +7,10 @@ octovault (1.5.0) unstable; urgency=medium
     of dashboard access.
   * Restore a file or folder selected in the snapshot browser by its exact
     path, including names containing Restic pattern characters.
+  * Add recovery from existing repositories, dated snapshots, multiple paths
+    and original locations, with version-aware overwrite choices.
+  * Allow authorized removal of a vault FIDO2 registration using its original
+    Tomb passphrase. Bind each hardware unlock to its current enrollment.
 
  -- Vast Development Method <octoleo@users.noreply.github.com>  Tue, 08 Dec 2026 00:10:00 +0200
 

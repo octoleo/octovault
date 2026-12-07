@@ -46,10 +46,15 @@ gboolean ov_session_valid(JsonNode *session)
 /* Envelope changes and hardware-assisted opens transmit their one secret on
  * an anonymous Unix socket. A D-Bus message contains only its file descriptor
  * and a request with an empty secret field. */
-const gchar *ov_vault_secret_field(const gchar *operation, JsonObject *params)
+const gchar *ov_vault_secret_field(const gchar *operation, JsonObject *params, gboolean private_submission)
 {
     if (!operation || !params) return NULL;
-    if (!strcmp(operation, "vault.update") && json_object_has_member(params, "fido2")) return "password";
+    if (!strcmp(operation, "vault.update")) {
+        JsonNode *password = json_object_get_member(params, "password");
+        if (json_object_has_member(params, "fido2") || (password && JSON_NODE_HOLDS_VALUE(password) &&
+            json_node_get_value_type(password) == G_TYPE_STRING && (private_submission || *json_node_get_string(password))))
+            return "password";
+    }
     if ((!strcmp(operation, "vault.open") || !strcmp(operation, "task.open")) &&
         (json_object_has_member(params, "fido2_pin") || json_object_has_member(params, "fido2_credential") ||
          json_object_has_member(params, "fido2_generation"))) return "fido2_pin";
@@ -144,14 +149,14 @@ gchar *ov_client_submit(GDBusConnection *bus, const gchar *request, GError **err
     return ov_client_submit_cancellable(bus, request, NULL, error);
 }
 
-static GVariant *submit_prepared(GDBusConnection *bus, const gchar *prepared, GCancellable *cancellable, GError **error)
+static GVariant *submit_prepared(GDBusConnection *bus, gchar *prepared, GCancellable *cancellable, GError **error)
 {
     g_autoptr(JsonParser) parser = json_parser_new();
     if (!json_parser_load_from_data(parser, prepared, -1, error)) return NULL;
     JsonNode *root = json_parser_get_root(parser);
     JsonObject *object = json_node_get_object(root), *params = request_params(object);
     const gchar *op = json_object_get_string_member_with_default(object, "op", "");
-    const gchar *field = ov_vault_secret_field(op, params);
+    const gchar *field = ov_vault_secret_field(op, params, FALSE);
     if (!field) {
         ov_clear_vault_secrets(params);
         return g_dbus_connection_call_sync(bus, OV_BUS_NAME, OV_OBJECT_PATH, OV_INTERFACE,
@@ -175,6 +180,8 @@ static GVariant *submit_prepared(GDBusConnection *bus, const gchar *prepared, GC
         return NULL;
     }
     gchar *private_value = g_strdup(secret);
+    volatile gchar *original = (volatile gchar *)prepared;
+    for (gsize left = strlen(prepared); left; left--) *original++ = 0;
     ov_clear_vault_secrets(params);
     json_object_set_string_member(params, field, "");
     g_autoptr(GUnixFDList) descriptors = g_unix_fd_list_new();

@@ -43,6 +43,8 @@ typedef struct {
     gboolean requires_session, one_shot, auth_invalidated, inventory, can_share_backup, task_execution;
     int secret_handle; /* Descriptor + 1, zero when absent. */
     const gchar *secret_field;
+    GPtrArray *cancel_waiters;
+    gchar *removal_id, *previous_enrollment;
     gboolean credential_checked;
     guint credential_ready, credential_timeout, kill_timer;
     GPid pid;
@@ -64,6 +66,7 @@ typedef struct {
     gboolean counted, task_execution;
     int secret_handle;
     const gchar *secret_field;
+    gchar *removal_id;
 } Pending;
 
 static GHashTable *jobs;
@@ -78,6 +81,8 @@ static gboolean access_job_valid(Job *j);
 static gboolean access_result_visible(Job *j, Pending *p);
 static void access_protect_result(Job *j);
 static void task_event_result(Job *j);
+static gchar *removal_enrollment(Job *j);
+static void reconcile_removal(Job *j);
 static const gchar introspection[] =
     "<node><interface name='io.vdm.OctoVault1'>"
     "<method name='Submit'><arg type='s' direction='in'/><arg type='s' direction='out'/></method>"
@@ -111,6 +116,7 @@ static void close_job_credential(Job *j)
 static void pending_free(Pending *p)
 {
     close_credential(&p->secret_handle);
+    g_free(p->removal_id);
     access_unwatch_request(p);
     if (p->counted) pending_count--;
     g_object_unref(p->invocation);
@@ -126,6 +132,8 @@ static void job_free(gpointer pointer)
 {
     Job *j = pointer;
     close_job_credential(j);
+    g_free(j->removal_id); g_free(j->previous_enrollment);
+    g_clear_pointer(&j->cancel_waiters, g_ptr_array_unref);
     if (j->kill_timer) g_source_remove(j->kill_timer);
     wipe(j->request); g_free(j->request);
     if (j->output) { wipe(j->output->str); g_string_free(j->output, TRUE); }
@@ -185,6 +193,7 @@ static void complete(Job *j)
             j->result = failure("BACKEND_FAILURE", "The operation exited unsuccessfully.");
         }
     }
+    if (j->removal_id && j->process && j->cancelled) reconcile_removal(j);
     task_event_result(j);
     access_protect_result(j);
     gboolean ok = json_object_get_boolean_member(json_node_get_object(j->result), "ok");
@@ -192,6 +201,16 @@ static void complete(Job *j)
     j->finished = g_get_real_time() / G_USEC_PER_SEC;
     j->expires = g_get_monotonic_time() + RESULT_TTL * G_USEC_PER_SEC;
     if (ok) j->percent = 100;
+    if (j->cancel_waiters) {
+        for (guint i = 0; i < j->cancel_waiters->len; i++) {
+            Pending *p = g_ptr_array_index(j->cancel_waiters, i);
+            if (access_result_visible(j, p))
+                g_dbus_method_invocation_return_value(p->invocation, g_variant_new("(b)", j->cancelled));
+            else
+                g_dbus_method_invocation_return_dbus_error(p->invocation, OV_INTERFACE ".NotAuthorized", "Authorization ended.");
+        }
+        g_clear_pointer(&j->cancel_waiters, g_ptr_array_unref);
+    }
     wipe(j->output->str); g_string_truncate(j->output, 0);
     wipe(j->errors->str); g_string_truncate(j->errors, 0);
     start_next(j->uid);
@@ -354,6 +373,7 @@ static void start_job(Job *j)
         j->credential_timeout = g_timeout_add_seconds(5, credential_timeout, j);
         return;
     }
+    if (j->removal_id) j->previous_enrollment = removal_enrollment(j);
     if (!job_read_credential(j)) {
         g_string_assign(j->output, "{\"ok\":false,\"error\":{\"code\":\"CREDENTIAL_UNAVAILABLE\",\"message\":\"The private vault credential is unavailable. Start a new request.\"}}");
         j->stdin_done = j->process_done = j->stdout_done = j->stderr_done = TRUE;
@@ -521,6 +541,7 @@ static void submit_authorized(Pending *p)
     j->one_shot = p->one_shot;
     j->task_execution = p->task_execution;
     if (!p->immediate_result) {
+        j->removal_id = g_steal_pointer(&p->removal_id);
         j->secret_field = p->secret_field; j->secret_handle = p->secret_handle;
         p->secret_handle = 0;
     }
@@ -563,6 +584,40 @@ static void submit_authorized(Pending *p)
 }
 
 #include "access.c"
+
+/* Read the authoritative owner namespace immediately before the worker runs
+ * and after its process and output have finished. An empty value is a
+ * verified absence. NULL means the state could not be established. */
+static gchar *removal_enrollment(Job *j)
+{
+    g_autoptr(JsonObject) record = task_record(j->uid, "vaults", j->removal_id, NULL);
+    if (!record || (g_strcmp0(j->scope, "system") && strcmp(access_string(record, "execution_scope"), "personal"))) return NULL;
+    JsonNode *enrollment = json_object_get_member(record, "fido2");
+    if (!enrollment || JSON_NODE_HOLDS_NULL(enrollment)) return g_strdup("");
+    if (!JSON_NODE_HOLDS_OBJECT(enrollment)) return NULL;
+    g_autofree gchar *encoded = json_to_string(enrollment, FALSE);
+    g_autoptr(GChecksum) checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    const gchar *generation = access_string(record, "fido2_generation");
+    g_checksum_update(checksum, (const guchar *)generation, strlen(generation) + 1);
+    g_checksum_update(checksum, (const guchar *)encoded, strlen(encoded));
+    return g_strdup(g_checksum_get_string(checksum));
+}
+
+static void reconcile_removal(Job *j)
+{
+    g_autofree gchar *current = removal_enrollment(j);
+    if (current && j->previous_enrollment && !strcmp(current, j->previous_enrollment)) return;
+    j->cancelled = FALSE;
+    json_node_unref(j->result);
+    if (current && !*current && j->previous_enrollment && *j->previous_enrollment) {
+        JsonObject *data = json_object_new();
+        json_object_set_boolean_member(data, "removed", TRUE);
+        j->result = access_success(data);
+    } else {
+        j->result = failure("REMOVAL_STATE_UNKNOWN", "The final security key enrollment could not be confirmed. Refresh the vault settings.");
+    }
+}
+
 
 static void authorize(Pending *p)
 {
@@ -631,6 +686,14 @@ static void uid_done(GObject *bus, GAsyncResult *result, gpointer data)
         wipe(json); g_free(json);
     } else {
         gboolean cancelled = !terminal(j);
+        if (cancelled && j->removal_id && j->process) {
+            /* The worker might already have atomically saved the removal.
+             * Answer only once its durable state can be reconciled. */
+            if (!j->cancel_waiters) j->cancel_waiters = g_ptr_array_new_with_free_func((GDestroyNotify)pending_free);
+            g_ptr_array_add(j->cancel_waiters, p);
+            if (!j->cancelled) { j->cancelled = TRUE; stop_process(j); }
+            return;
+        }
         if (cancelled) {
             j->cancelled = TRUE;
             if (j->process) stop_process(j);
@@ -660,14 +723,20 @@ static gboolean parse_request(Pending *p)
                         JsonNode *force = json_object_get_member(par, "force");
                         valid = valid && JSON_NODE_HOLDS_VALUE(force) && json_node_get_value_type(force) == G_TYPE_BOOLEAN;
                     }
-                    p->secret_field = ov_vault_secret_field(name, par);
+                    p->secret_field = ov_vault_secret_field(name, par, p->secret_handle != 0);
                     if (p->secret_field) {
                         JsonNode *input = json_object_get_member(par, p->secret_field);
                         valid = valid && p->secret_handle && input && JSON_NODE_HOLDS_VALUE(input) &&
                             json_node_get_value_type(input) == G_TYPE_STRING && !*json_node_get_string(input) &&
                             (strcmp(p->secret_field, "fido2_pin") || !json_object_has_member(par, "password"));
                     } else if (p->secret_handle) valid = FALSE;
-                    if (valid) p->op = g_strdup(name);
+                    if (valid) {
+                        p->op = g_strdup(name);
+                        JsonNode *enrollment = json_object_get_member(par, "fido2");
+                        if (!strcmp(name, "vault.update") && enrollment && JSON_NODE_HOLDS_NULL(enrollment) &&
+                            access_recovery_id(access_string(par, "id")))
+                            p->removal_id = g_strdup(access_string(par, "id"));
+                    }
                     ov_clear_vault_secrets(par);
                     if (!strcmp(name, "access.verify") || !strcmp(name, "access.configure-finish"))
                         app_factor_wipe_params(par);

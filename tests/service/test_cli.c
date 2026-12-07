@@ -55,11 +55,14 @@ static void restore_policy(void)
 
 static void invalid_secret_argument(void)
 {
-    gchar *args[] = { "vault", "open", "--password", "never-print-this" };
-    GError *error = NULL;
-    gchar *encoded = make_request(G_N_ELEMENTS(args), args, &error);
-    g_assert_null(encoded); g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
-    g_assert_null(strstr(error->message, "never-print-this")); g_clear_error(&error);
+    const gchar *options[] = { "--password", "--fido2-pin", "--fido2_pin", "--fido2-pin=never-print-this" };
+    for (guint i = 0; i < G_N_ELEMENTS(options); i++) {
+        gchar *args[] = { "vault", "open", (gchar *)options[i], "never-print-this" };
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *encoded = make_request(G_N_ELEMENTS(args), args, &error);
+        g_assert_null(encoded); g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+        g_assert_null(strstr(error->message, "never-print-this"));
+    }
 }
 
 static void numeric_rejection(void)
