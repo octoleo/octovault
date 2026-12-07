@@ -32,6 +32,9 @@ static gchar *issue(Pending *p, JsonObject *store, const char *new_mode)
     if (new_mode) json_object_set_string_member(params, "mode", new_mode);
     g_autoptr(JsonNode) response = new_mode ? app_factor_configure_begin(p, store, params) : app_factor_begin(p, store, "system");
     g_assert_nonnull(data_of(response));
+    g_assert_cmpint(json_object_get_int_member(data_of(response), "expires_in_seconds"), ==, APP_FACTOR_LIFETIME / G_USEC_PER_SEC);
+    g_assert_cmpint(json_object_get_int_member(data_of(response), "expires_monotonic_usec"), >, g_get_monotonic_time());
+    g_assert_true(app_factor_has_challenge(p->sender));
     return g_strdup(app_key_string(data_of(response), "challenge"));
 }
 

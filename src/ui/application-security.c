@@ -65,12 +65,9 @@ static void security_form_free(gpointer data) {
 
 static void security_unmap(GtkWidget *widget, gpointer data) {
   (void)widget;
-  SecurityForm *form = data;
-  security_abort_key(form);
-  if (form->expiry) { g_source_remove(form->expiry); form->expiry = 0; }
-  security_clear_secrets(form->reply);
-  if (form->secret) gtk_editable_set_text(GTK_EDITABLE(form->secret), "");
-  if (form->confirm) gtk_editable_set_text(GTK_EDITABLE(form->confirm), "");
+  /* Minimising can unmap a still-live window. Keep the service deadline in
+   * effect; revocation destroys the window and releases its pending proof. */
+  security_abort_key(data);
 }
 
 static void security_notice(SecurityForm *form, const char *message) {
@@ -86,6 +83,7 @@ static gboolean security_expire(gpointer data) {
   SecurityForm *form = data;
   form->expiry = 0;
   App *app = form->app;
+  security_clear_secrets(form->reply);
   if (form->generation == app->access_generation) {
     g_free(app->access_notice);
     app->access_notice = g_strdup(form->step == SECURITY_LOGIN ?
