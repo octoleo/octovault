@@ -111,13 +111,13 @@ if grep -q 'private diagnostic' "$work/invalid"; then printf 'Raw backend diagno
 stage='binding jobs to the requesting connection'
 mkfifo "$work/input" "$work/output"
 "$work/job-client" <"$work/input" >"$work/output" & owner=$!
-exec {writer}>"$work/input"
-exec {reader}<"$work/output"
+exec {job_input_fd}>"$work/input"
+exec {job_output_fd}<"$work/output"
 trap 'touch "$work/release-cancel-worker"; kill "$owner" "$daemon" 2>/dev/null || true; wait "$owner" "$daemon" 2>/dev/null || true' EXIT
 job() {
     local result payload
-    printf '%s\t%s\n' "$1" "$2" >&"$writer"
-    IFS=$'\t' read -r -t 10 result payload <&"$reader" || return 1
+    printf '%s\t%s\n' "$1" "$2" >&"$job_input_fd"
+    IFS=$'\t' read -r -t 10 result payload <&"$job_output_fd" || return 1
     if [[ $result == ok ]]; then printf '%s\n' "$payload"; return; fi
     printf '%s\n' "$payload" >&2
     return 1

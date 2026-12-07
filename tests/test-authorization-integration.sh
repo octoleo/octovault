@@ -28,6 +28,10 @@ last='{}'
 cleanup() {
     local user unit
     for unit in "${units[@]}"; do systemctl stop "$unit" >/dev/null 2>&1 || true; done
+    if [[ -n ${ticket_vault:-} && -n ${ticket_mount:-} ]] && findmnt -rn --mountpoint "$ticket_mount" >/dev/null; then
+        jq -cn --arg id "$ticket_vault" '{op:"vault.close",params:{id:$id}}' |
+            /usr/libexec/octovault/backend "$(id -u "$other")" >/dev/null || true
+    fi
     for user in "${created_users[@]}"; do userdel -r "$user" >/dev/null 2>&1 || true; done
     rm -f /etc/polkit-1/rules.d/00-octovault-authorization-ci.rules
     rm -f /etc/pam.d/octovault-authorization-ci
@@ -134,7 +138,14 @@ cc -std=c11 -Wall -Wextra -Werror -Isrc/service "${cflags[@]}" \
 chmod 0755 "$work/agent"
 install -Dm 0755 build/octovaultd /usr/libexec/octovault/daemon
 install -Dm 0755 build/octovault /usr/bin/octovault
-make build/tomb-mount
+make build/pinentry-octovault build/tomb-mount
+install -Dm 0755 build/pinentry-octovault /usr/bin/pinentry-octovault
+# Docker supplies a private /dev. The runner has loaded loop and the device-mapper crypto target.
+if [[ $(systemd-detect-virt --container || true) == docker ]]; then
+    install -d -m 0755 /dev/mapper
+    [[ -c /dev/mapper/control ]] || mknod -m 0600 /dev/mapper/control c 10 236
+fi
+[[ -c /dev/loop-control && -c /dev/mapper/control ]]
 install -Dm 0755 build/tomb-mount /usr/libexec/octovault/tomb-mount
 install -Dm 0755 lib/octovault/backend /usr/libexec/octovault/backend
 install -Dm 0755 lib/octovault/priority-backend /usr/libexec/octovault/priority-backend
@@ -355,6 +366,25 @@ prompts=$(jq -r .challenges <<< "$last")
 query "$other" "$(jq -cn --arg path "/home/$other/backups" '{test:"cli",arguments:["--json","destination","save","--name","CLI personal destination","--type","local","--path",$path]}')"
 check ".response.ok and .challenges == ($prompts + 1)"
 
+step 'creating a genuine personal vault and writing a file before locking it'
+vault_secret=$(cat /proc/sys/kernel/random/uuid)
+query "$other" "$(jq -cn --arg dir "/home/$other" --arg password "$vault_secret" \
+    '{op:"vault.create",params:{name:"Private.tomb",directory:$dir,size_gb:"0.05",swap_policy:"ignore",password:$password}}')"
+check '.response.ok'
+ticket_vault=$(jq -er .response.data.id <<< "$last")
+query "$other" "$(jq -cn --arg id "$ticket_vault" --arg password "$vault_secret" '{op:"vault.open",params:{id:$id,password:$password}}')"
+check '.response.ok'
+ticket_mount=$(jq -er .response.data.mountpoint <<< "$last")
+[[ $ticket_mount == "/home/$other/"* ]]
+findmnt -rn --mountpoint "$ticket_mount" >/dev/null
+printf 'Data inside a registered OctoVault tomb.\n' > "$work/expected-vault-file"
+chmod 0644 "$work/expected-vault-file"
+runuser -u "$other" -- cp "$work/expected-vault-file" "$ticket_mount/fixture"
+query "$other" "$(jq -cn --arg id "$ticket_vault" '{op:"vault.close",params:{id:$id}}')"
+check '.response.ok'
+if findmnt -rn --mountpoint "$ticket_mount" >/dev/null; then exit 1; fi
+[[ ! -e $ticket_mount/fixture ]]
+
 step 'running a saved personal backup with the dashboard locked and an application PIN enrolled'
 source_file="/home/$other/authorization-backup-input"
 runuser -u "$other" -- touch "$source_file"
@@ -383,6 +413,22 @@ query "$other" "$(jq -cn --arg id "$plan" '{op:"task.backup",params:{id:$id,sour
 check '(.response.ok|not)'
 expect_locked_inventory "$other"
 
+step 'mounting that vault through its single-use D-Bus ticket while the dashboard remains locked'
+query "$other" "$(jq -cn --arg id "$ticket_vault" '{op:"task.prompt",params:{id:$id}}')"
+check ".response.ok and (.response.data.ticket|length == 32) and .response.data.auth == \"passphrase\" and (.response.data|has(\"mountpoint\")|not) and .challenges == $prompts"
+ticket=$(jq -er .response.data.ticket <<< "$last")
+open_task=$(jq -cn --arg ticket "$ticket" --arg password "$vault_secret" '{op:"task.open",params:{ticket:$ticket,password:$password}}')
+query "$other" "$open_task"
+check ".response.ok and .response.data == {} and .challenges == $prompts"
+findmnt -rn --mountpoint "$ticket_mount" >/dev/null
+runuser -u "$other" -- cmp "$work/expected-vault-file" "$ticket_mount/fixture"
+query "$other" "$open_task"
+check '(.response.ok|not) and .response.error.code == "TASK_UNAVAILABLE"'
+unset ticket open_task vault_secret
+query "$other" '{"op":"access.status","params":{}}'
+check '(.response.data.authorized|not) and .response.data.app_mode == "pin"'
+expect_locked_inventory "$other"
+
 step 'verifying both application credentials before revealing inventory'
 query "$other" '{"op":"access.unlock","params":{"scope":"personal"}}'
 check '.response.ok and .response.data.factor_required == "pin" and (.response.data.authorized|not)'
@@ -392,6 +438,10 @@ query "$other" "$(jq -cn --arg challenge "$challenge" --arg pin "$pin" '{op:"acc
 check '.response.ok and .response.data.authorized and .response.data.scope == "personal"'
 query "$other" "$(jq -cn --arg id "$plan" '{op:"backup.history",params:{id:$id}}')"
 check '.response.ok and .response.data[-1].status == "success"'
+
+query "$other" "$(jq -cn --arg id "$ticket_vault" '{op:"vault.close",params:{id:$id}}')"
+check '.response.ok'
+if findmnt -rn --mountpoint "$ticket_mount" >/dev/null; then exit 1; fi
 
 step 'recovering application access requires fresh administrator approval and the recovery code'
 query "$other" '{"op":"access.lock","params":{}}'

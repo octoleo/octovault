@@ -182,7 +182,10 @@ jobs:
         env:
           OCTOVAULT_DISPOSABLE_TEST: '1'
           UBUNTU_VERSION: ${{ matrix.ubuntu }}
-        run: bash scripts/test-authorization-container.sh
+        run: |
+          sudo modprobe dm_crypt
+          sudo modprobe loop
+          bash scripts/test-authorization-container.sh
 
   distribution:
     name: Verify GitHub release and APT repository
