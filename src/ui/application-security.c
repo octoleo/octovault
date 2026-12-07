@@ -160,7 +160,7 @@ static void security_settings_open(App *app) {
   gint current = security_mode_index(str(app->access_state, "app_mode"));
   gtk_drop_down_set_selected(choices, current >= 0 ? (guint)current : 0);
   gtk_box_append(root, GTK_WIDGET(choices));
-  append_text(root, "An administrator must approve each change. These settings apply to this account. Vault credentials and scheduled backups are managed separately.", NULL);
+  append_text(root, "An administrator must approve changes for this account. Saving locks OctoVault. Vault credentials and scheduled backups are managed separately.", NULL);
   GtkBox *buttons = security_buttons(window, root);
   GtkWidget *next = gtk_button_new_with_mnemonic("_Continue");
   gtk_widget_add_css_class(next, "suggested-action");

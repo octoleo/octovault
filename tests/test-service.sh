@@ -16,7 +16,10 @@ request=$(cat)
 case $(jq -r .op <<<"$request") in
     backup.run)
         printf '{"stage":"backup","message":"Backing up","percent":10}\n' >&2
-        if jq -e '.params.hold == true' <<<"$request" >/dev/null; then
+        if jq -e '.params.await_cancel == true' <<<"$request" >/dev/null; then
+            : > "$work/cancel-worker-started"
+            until [[ -e $work/release-cancel-worker ]]; do sleep .05; done
+        elif jq -e '.params.hold == true' <<<"$request" >/dev/null; then
             : > "$work/backup-started"
             until [[ -e $work/release-backup ]]; do sleep .05; done
         else sleep 20; fi
@@ -110,7 +113,7 @@ mkfifo "$work/input" "$work/output"
 "$work/job-client" <"$work/input" >"$work/output" & owner=$!
 exec {writer}>"$work/input"
 exec {reader}<"$work/output"
-trap 'kill "$owner" "$daemon" 2>/dev/null || true; wait "$owner" "$daemon" 2>/dev/null || true' EXIT
+trap 'touch "$work/release-cancel-worker"; kill "$owner" "$daemon" 2>/dev/null || true; wait "$owner" "$daemon" 2>/dev/null || true' EXIT
 job() {
     local result payload
     printf '%s\t%s\n' "$1" "$2" >&"$writer"
@@ -120,13 +123,17 @@ job() {
     return 1
 }
 submit() { job submit "$1"; }
-id=$(submit '{"op":"backup.run","params":{}}')
+id=$(submit '{"op":"backup.run","params":{"await_cancel":true}}')
 [[ -n $id ]]
-# These processes have the same UID and a different D-Bus connection.
+for _ in {1..50}; do [[ ! -e $work/cancel-worker-started ]] || break; sleep .05; done
+[[ -e $work/cancel-worker-started ]]
+# Use bare D-Bus calls from another connection. The management CLI requests
+# authorization first, which tests a different path from direct job isolation.
 for operation in get cancel; do
-    if "$work/cli" --json job "$operation" "$id" >"$work/other-client"; then exit 1; fi
-    jq -e '.ok == false and (has("progress")|not) and (has("result")|not)' "$work/other-client" >/dev/null
+    response=$(printf '%s\t%s\n' "$operation" "$id" | "$work/job-client")
+    [[ $response == $'error\tio.vdm.OctoVault1.NotFound' ]]
 done
+job get "$id" | jq -e '.state == "running"' >/dev/null
 stage='cancelling an asynchronous job'
 job cancel "$id" | jq -e '.cancelled' >/dev/null
 for _ in {1..40}; do

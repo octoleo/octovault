@@ -65,6 +65,8 @@ struct App {
   const char *unlock_requested_scope; /* A literal, valid for the current batch. */
   JsonObject *priority_lock;
   Operation *active, *backup;
+  Operation *policy_save;
+  gboolean policy_saved;
   BackupSetup *backup_setup;
   gboolean smoke;
   gboolean show_notifications;
@@ -483,6 +485,7 @@ static void access_update_header(App *app){
   if(app->lock_message){
     gtk_label_set_text(app->lock_message,app->access_notice?app->access_notice:
         app->access_busy?"Waiting for authentication…":
+        app->policy_saved?"Application access settings saved. Unlock OctoVault to continue.":
         app->access_state&&!boolean(app->access_state,"available")?access_unavailable_reason(app):
         "Unlock OctoVault to view vaults and backups.");
     gtk_widget_set_sensitive(app->unlock_button,!app->access_busy);
@@ -759,11 +762,6 @@ static gboolean access_handle_result(Operation *operation,JsonNode *payload,Json
     g_free(remote);if(!status)access_request_status(app,FALSE);
   }else if(payload&&JSON_NODE_HOLDS_OBJECT(payload)){
     JsonObject *data=json_node_get_object(payload);
-    if(!strcmp(operation->op,"access.configure-finish")){
-      access_revoked(app);
-      app->access_notice=g_strdup("Application access settings saved. Unlock OctoVault to continue.");
-      access_update_header(app);access_request_status(app,FALSE);return TRUE;
-    }
     if(!strcmp(operation->op,"access.configure")){security_configure_result(app,data);return TRUE;}
     if(!strcmp(operation->op,"access.unlock")&&!boolean(data,"authorized")&&*str(data,"factor_required")){
       access_update_header(app);security_prompt_open(app,data);return TRUE;
@@ -1049,6 +1047,19 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
     }else if(json_object_has_member(root,"data"))payload=json_object_get_member(root,"data");
   }else if(response)g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_INVALID_DATA,"The service returned an invalid operation response.");
   gboolean auth_operation=g_str_has_prefix(o->op,"access.");
+  if(!strcmp(o->op,"access.configure-finish")){
+    /* Saving revokes the lease before the receipt arrives. Only acknowledge
+     * the outstanding save; a newer sign-in owns its own UI and authority. */
+    if(app->policy_save!=o)goto discard;
+    app->policy_save=NULL;
+    if(!error&&payload&&JSON_NODE_HOLDS_OBJECT(payload)){
+      if(o->access_generation==app->access_generation)access_revoked(app);
+      if(!access_authorized(app)&&!app->access_busy){
+        app->policy_saved=TRUE;access_update_header(app);access_request_status(app,FALSE);
+      }
+      goto discard;
+    }
+  }
   if(auth_operation ? o->access_generation!=app->access_generation :
       (!dashboard_allowed(app)||o->content_generation!=app->content_generation))
     goto discard;
@@ -1174,6 +1185,10 @@ static Operation *start_operation(App *app,const char *op,JsonObject *params,con
   if(app->preview_instance)return NULL;
   Operation *o=g_new0(Operation,1);o->app=app;o->op=g_strdup(op);o->title=g_strdup(title);o->collection=collection;
   o->access_generation=app->access_generation;o->content_generation=app->content_generation;
+  if(auth_operation&&strcmp(op,"access.status")){
+    app->policy_save=!strcmp(op,"access.configure-finish")?o:NULL;
+    app->policy_saved=FALSE;
+  }
   o->background=background;o->record_id=g_strdup(str(params,"id"));o->snapshot=g_strdup(*str(params,"snapshot")?str(params,"snapshot"):"latest");o->request=serialize_request(op,params);o->acknowledge=acknowledge;
   o->reveal=!strcmp(op,"repository.recovery");g_mutex_init(&o->mutex);
   if(!o->background){
