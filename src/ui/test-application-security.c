@@ -92,13 +92,32 @@ static void test_application_security(void)
     form = g_object_get_data(G_OBJECT(window), "security-form");
     g_assert_cmpint(form->step, ==, SECURITY_CURRENT);
     g_assert_true(gtk_check_button_get_active(form->alternative));
-    gtk_editable_set_text(GTK_EDITABLE(form->secret), "test-offline-recovery-code");
+    gtk_editable_set_text(GTK_EDITABLE(form->secret), "incomplete");
+    security_submit(NULL, form);
+    g_assert_cmpint(form->step, ==, SECURITY_CURRENT);
+    g_assert_null(json_object_get_member(form->reply, "recovery_code"));
+    const char *example = "0123-4567-89ab-cdef-0123-4567-89ab-cdef";
+    gtk_editable_set_text(GTK_EDITABLE(form->secret), example);
     security_submit(NULL, form);
     g_assert_cmpint(form->step, ==, SECURITY_CONFIRM);
-    g_assert_cmpstr(str(form->reply, "recovery_code"), ==, "test-offline-recovery-code");
+    g_assert_cmpstr(str(form->reply, "recovery_code"), ==, example);
     g_assert_false(access_authorized(&app));
     gtk_window_destroy(window);
     g_object_unref(window);
+    json_object_set_int_member(challenge, "expires_monotonic_usec", g_get_monotonic_time() - 1000);
+    security_prompt_open(&app, challenge);
+    window = security_test_window(app.window);
+    g_assert_nonnull(window);
+    g_assert_true(gtk_widget_get_visible(GTK_WIDGET(window)));
+    gint64 limit = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
+    while (gtk_widget_get_visible(GTK_WIDGET(window)) && g_get_monotonic_time() < limit) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_false(gtk_widget_get_visible(GTK_WIDGET(window)));
+    g_assert_nonnull(g_strstr_len(app.access_notice, -1, "expired"));
+    g_object_unref(window);
     gtk_window_destroy(app.window);
+    g_free(app.access_notice);
     json_object_unref(app.access_state);
 }

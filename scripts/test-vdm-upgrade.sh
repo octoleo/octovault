@@ -89,8 +89,17 @@ fi
 test "$(octovault --version)" = "OctoVault $version"
 systemctl is-active --quiet octovault.service
 test -f /usr/share/applications/io.vdm.OctoVault.desktop
-request backup.run "$plan" | jq -e '.status == "success"'
-mountpoint=$(request vault.open "$open" | jq -er .mountpoint)
+# Exercise the packaged workers invoked by operation-only requests, using the
+# unchanged records created by the old package. The real PAM integration
+# separately exercises how the daemon issues and verifies these requests.
+task_request() {
+    local op=$1 collection=$2 params=$3 id digest
+    id=$(jq -er .id <<<"$params")
+    digest=$(sudo sha256sum "/var/lib/octovault/users/$(id -u)/$collection/$id.json")
+    request "$op" "$(jq -c --arg sha "${digest%% *}" '. + {task_record_sha256:$sha}' <<<"$params")"
+}
+task_request task.backup-run plans "$plan" | jq -e '.status == "success"'
+mountpoint=$(task_request task.vault-open vaults "$open" | jq -er .mountpoint)
 cmp "$work/before-upgrade" "$mountpoint/record"
 request vault.close "$close" >/dev/null
 request repository.restore "$(jq -cn --arg id "$repository" --arg target "$work/restored" \

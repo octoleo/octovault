@@ -240,6 +240,8 @@ static JsonNode *app_factor_issue(Pending *p, JsonObject *store, const gchar *sc
     JsonObject *data = json_object_new();
     json_object_set_boolean_member(data, "authorized", FALSE);
     json_object_set_string_member(data, "challenge", c->nonce);
+    json_object_set_int_member(data, "expires_in_seconds", APP_FACTOR_LIFETIME / G_USEC_PER_SEC);
+    json_object_set_int_member(data, "expires_monotonic_usec", c->expires);
     if (target) {
         json_object_set_string_member(data, "current_mode", mode);
         json_object_set_string_member(data, "mode", target);

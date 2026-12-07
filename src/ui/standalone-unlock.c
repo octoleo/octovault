@@ -19,7 +19,7 @@ typedef struct {
     JsonObject *details;
     const gchar *ref;
     gchar *login_path;
-    gboolean automatic, busy;
+    gboolean automatic, busy, renew;
 } Prompt;
 
 typedef struct {
@@ -73,7 +73,9 @@ static JsonObject *perform(Prompt *p, const gchar *op, JsonObject *params, GErro
             }
             JsonObject *problem = json_object_get_object_member(result, "error");
             const gchar *message = field(problem, "message");
-            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, *message ? message : "The unlock did not complete.");
+            GIOErrorEnum err = g_str_equal(field(problem, "code"), "TASK_CREDENTIAL_DENIED") ?
+                G_IO_ERROR_PERMISSION_DENIED : G_IO_ERROR_FAILED;
+            g_set_error_literal(error, G_IO_ERROR, err, *message ? message : "The unlock did not complete.");
             return NULL;
         }
         g_usleep(125000);
@@ -189,14 +191,19 @@ static void completed(GObject *source, GAsyncResult *async, gpointer data)
     if (!result) {
         gtk_label_set_text(p->message, error->message);
         gboolean retry_key = r->submit && r->fido && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+        p->renew = r->submit && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
         g_error_free(error);
-        gtk_widget_set_sensitive(p->submit, retry_key);
+        if (p->renew) gtk_button_set_label(GTK_BUTTON(p->submit), "Try again");
+        gtk_widget_set_sensitive(p->submit, retry_key || p->renew);
         gtk_widget_set_sensitive(p->secret, retry_key);
         gtk_widget_set_sensitive(p->recovery, retry_key);
         return;
     }
     if (r->submit) { json_object_unref(result); g_main_loop_quit(p->loop); return; }
-    p->details = result;
+    g_clear_pointer(&p->details, json_object_unref); p->details = result;
+    gtk_button_set_label(GTK_BUTTON(p->submit), "_Unlock");
+    gtk_widget_set_sensitive(p->submit, TRUE); gtk_widget_set_sensitive(p->recovery, TRUE);
+    gtk_widget_set_sensitive(p->secret, TRUE);
     g_timeout_add_seconds(300, expire_prompt, p);
     const gchar *name = field(result, "name");
     gtk_label_set_text(p->name, *name ? name : "Unlock a vault");
@@ -209,6 +216,11 @@ static void completed(GObject *source, GAsyncResult *async, gpointer data)
 static void start(Prompt *p, gboolean submit)
 {
     if (p->busy) return;
+    if (p->renew) {
+        p->renew = FALSE; submit = FALSE;
+        gtk_widget_set_sensitive(p->submit, FALSE);
+        gtk_label_set_text(p->message, "Checking permission for another unlock attempt…");
+    }
     gboolean hardware = submit && json_object_has_member(p->details, "fido2") &&
         !gtk_check_button_get_active(GTK_CHECK_BUTTON(p->recovery));
     const gchar *value = submit ? gtk_editable_get_text(GTK_EDITABLE(p->secret)) : "";

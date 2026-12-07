@@ -6,7 +6,7 @@
 typedef struct {
     guint32 uid;
     guint64 policy_revision, session_revision, sender_revision, display_revision;
-    gchar *session, *display, *id, *sender, *fingerprint;
+    gchar *session, *display, *id, *sender, *offer_owner, *fingerprint;
     gint64 expires;
     gboolean system;
 } TaskTicket;
@@ -22,7 +22,7 @@ static void task_ticket_free(gpointer data)
 {
     TaskTicket *ticket = data;
     g_free(ticket->session); g_free(ticket->display); g_free(ticket->id); g_free(ticket->sender);
-    g_free(ticket->fingerprint); g_free(ticket);
+    g_free(ticket->offer_owner); g_free(ticket->fingerprint); g_free(ticket);
 }
 
 static gboolean task_ticket_expired(gpointer key, gpointer value, gpointer unused)
@@ -43,7 +43,7 @@ static void task_invalidate(const gchar *session, const gchar *sender)
     while (g_hash_table_iter_next(&iter, NULL, &value)) {
         TaskTicket *t = value;
         if ((!session && !sender) || (session && (!g_strcmp0(session, t->session) || !g_strcmp0(session, t->display))) ||
-            (sender && !g_strcmp0(sender, t->sender))) g_hash_table_iter_remove(&iter);
+            (sender && (!g_strcmp0(sender, t->sender) || !g_strcmp0(sender, t->offer_owner)))) g_hash_table_iter_remove(&iter);
     }
 }
 
@@ -77,7 +77,7 @@ static gchar *task_issue(guint32 uid, const gchar *session, guint64 revision, co
         if (t->uid != uid) continue;
         count++;
         if (!sender && !t->sender && g_str_equal(t->id, id) && g_str_equal(t->session, session))
-            return g_strdup(key);
+            return t->offer_owner ? NULL : g_strdup(key);
     }
     if (count >= 256 || g_hash_table_size(task_tickets) >= 4096) return NULL;
     gchar *token = task_ticket_id();
@@ -98,7 +98,8 @@ static TaskTicket *task_lookup(const gchar *ref, Pending *p, gboolean claimed)
     if (!task_tickets || !ref || strlen(ref) != 32 || !p->session_path) return NULL;
     TaskTicket *t = g_hash_table_lookup(task_tickets, ref);
     if (!t || t->uid != p->uid || g_strcmp0(t->session, p->session_path) ||
-        task_ticket_expired(NULL, t, NULL) || (claimed ? g_strcmp0(t->sender, p->sender) != 0 : t->sender != NULL))
+        task_ticket_expired(NULL, t, NULL) || (t->offer_owner && g_strcmp0(t->offer_owner, p->sender)) ||
+        (claimed ? g_strcmp0(t->sender, p->sender) != 0 : t->sender != NULL))
         return NULL;
     return t;
 }
@@ -211,7 +212,10 @@ static void task_prepare(Pending *p)
             access_error(p, "TASK_UNAVAILABLE", "The vault configuration changed. Request a new unlock."); return;
         }
         if (prompt) {
-            if (*offer) g_hash_table_remove(task_tickets, offer);
+            /* Re-presenting the same offer can request a fresh credential
+             * attempt on this connection. Every attempt rechecks policy and
+             * receives a different single-use mount ticket. */
+            if (*offer && !t->offer_owner) t->offer_owner = g_strdup(p->sender);
             g_autofree gchar *token = task_issue(p->uid, p->session_path, p->session_revision, p->display_user_path,
                 p->display_revision, id, p->sender, digest, system);
             if (!token) { access_error(p, "TASK_UNAVAILABLE", "Unlock requests are busy. Try again later."); return; }
@@ -247,7 +251,7 @@ static void task_event_result(Job *j)
             if (g_str_equal(code, "unlock_failed")) message = "The vault could not be unlocked. Check its credential and try again.";
             else if (g_str_equal(code, "swap_policy_required")) message = "Open OctoVault and choose this vault's swap policy before unlocking it.";
             else if (g_str_equal(code, "secure_swap_required")) message = "This vault requires verified secure swap. Check the system swap settings in OctoVault.";
-            replacement = failure("TASK_FAILED", message);
+            replacement = failure(g_str_equal(code, "unlock_failed") ? "TASK_CREDENTIAL_DENIED" : "TASK_FAILED", message);
         }
         json_node_unref(j->result); j->result = replacement;
     } else if (g_str_equal(j->op, "event.session")) {

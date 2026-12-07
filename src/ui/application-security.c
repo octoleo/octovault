@@ -18,7 +18,7 @@ typedef struct {
   JsonObject *challenge, *reply;
   GSubprocess *key_process;
   GCancellable *key_cancel;
-  guint generation;
+  guint generation, expiry;
   SecurityStep step;
 } SecurityForm;
 
@@ -54,6 +54,7 @@ static void security_abort_key(SecurityForm *form) {
 static void security_form_free(gpointer data) {
   SecurityForm *form = data;
   security_abort_key(form);
+  if (form->expiry) g_source_remove(form->expiry);
   g_clear_object(&form->key_process);
   g_clear_object(&form->key_cancel);
   security_clear_secrets(form->reply);
@@ -64,7 +65,36 @@ static void security_form_free(gpointer data) {
 
 static void security_unmap(GtkWidget *widget, gpointer data) {
   (void)widget;
-  security_abort_key(data);
+  SecurityForm *form = data;
+  security_abort_key(form);
+  if (form->expiry) { g_source_remove(form->expiry); form->expiry = 0; }
+  security_clear_secrets(form->reply);
+  if (form->secret) gtk_editable_set_text(GTK_EDITABLE(form->secret), "");
+  if (form->confirm) gtk_editable_set_text(GTK_EDITABLE(form->confirm), "");
+}
+
+static void security_notice(SecurityForm *form, const char *message) {
+  gtk_label_set_text(form->error, message);
+#if GTK_CHECK_VERSION(4, 14, 0)
+  if (*message)
+    gtk_accessible_announce(GTK_ACCESSIBLE(form->window), message,
+                            GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+#endif
+}
+
+static gboolean security_expire(gpointer data) {
+  SecurityForm *form = data;
+  form->expiry = 0;
+  App *app = form->app;
+  if (form->generation == app->access_generation) {
+    g_free(app->access_notice);
+    app->access_notice = g_strdup(form->step == SECURITY_LOGIN ?
+      "The authentication request expired. Unlock OctoVault to try again." :
+      "The application access change expired before saving. Your previous setting still applies.");
+    access_update_header(app);
+  }
+  gtk_window_destroy(form->window);
+  return G_SOURCE_REMOVE;
 }
 
 static void security_submit(GtkButton *button, gpointer data);
@@ -123,8 +153,12 @@ static void security_settings_open(App *app) {
   GtkWindow *window = dialog_window(app, "Application access", 480, 1);
   GtkBox *root = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 14));
   margin(GTK_WIDGET(root), 20);
-  append_text(root, "Open OctoVault with", "heading");
+  GtkWidget *label = gtk_label_new_with_mnemonic("_Open OctoVault with");
+  gtk_widget_add_css_class(label, "heading");
+  gtk_label_set_xalign(GTK_LABEL(label), 0);
+  gtk_box_append(root, label);
   GtkDropDown *choices = GTK_DROP_DOWN(gtk_drop_down_new_from_strings(security_titles));
+  gtk_label_set_mnemonic_widget(GTK_LABEL(label), GTK_WIDGET(choices));
   gint current = security_mode_index(str(app->access_state, "app_mode"));
   gtk_drop_down_set_selected(choices, current >= 0 ? (guint)current : 0);
   gtk_box_append(root, GTK_WIDGET(choices));
@@ -189,7 +223,7 @@ static void security_after_current(SecurityForm *form) {
 static void security_after_new(SecurityForm *form) {
   char code[33];
   if (!security_code_generate(code)) {
-    gtk_label_set_text(form->error, "Could not generate a recovery code. Cancel and try again.");
+    security_notice(form, "Could not generate a recovery code. Cancel and try again.");
     return;
   }
   json_object_set_string_member(form->reply, "new_recovery_code", code);
@@ -222,6 +256,11 @@ static void security_copy_code(GtkButton *button, gpointer data) {
   copy_recovery(button, &recovery);
 }
 
+static void security_focus_confirm(GtkPasswordEntry *entry, gpointer data) {
+  (void)entry;
+  gtk_widget_grab_focus(GTK_WIDGET(data));
+}
+
 static void security_render(SecurityForm *form) {
   if (form->secret) gtk_editable_set_text(GTK_EDITABLE(form->secret), "");
   if (form->confirm) gtk_editable_set_text(GTK_EDITABLE(form->confirm), "");
@@ -230,7 +269,7 @@ static void security_render(SecurityForm *form) {
     gtk_box_remove(form->fields, child);
   form->secret = form->confirm = NULL;
   form->alternative = form->saved = NULL;
-  gtk_label_set_text(form->error, "");
+  security_notice(form, "");
   const char *mode = security_step_mode(form);
   gboolean key = g_str_equal(mode, "key");
   const char *action = "_Continue";
@@ -259,7 +298,11 @@ static void security_render(SecurityForm *form) {
         "Connect the security key to enroll. Touch it when prompted for registration and verification." :
         "Choose an application PIN with 6 to 12 digits.", NULL);
       form->secret = security_input(form->fields, key ? "New security _key PIN" : "New OctoVault _PIN");
-      if (!key) form->confirm = security_input(form->fields, "_Confirm new PIN");
+      if (!key) {
+        form->confirm = security_input(form->fields, "_Confirm new PIN");
+        g_object_set(form->secret, "activates-default", FALSE, NULL);
+        g_signal_connect(form->secret, "activate", G_CALLBACK(security_focus_confirm), form->confirm);
+      }
       break;
     case SECURITY_SAVE_CODE: {
       append_text(form->fields, "Save your application recovery code", "heading");
@@ -289,7 +332,7 @@ static void security_render(SecurityForm *form) {
   }
   gtk_button_set_label(GTK_BUTTON(form->submit), action);
   gtk_button_set_use_underline(GTK_BUTTON(form->submit), TRUE);
-  if (form->secret) gtk_widget_grab_focus(form->secret);
+  gtk_widget_grab_focus(form->secret ? form->secret : form->saved ? GTK_WIDGET(form->saved) : form->submit);
 }
 
 typedef struct {
@@ -342,7 +385,7 @@ static void security_key_done(GObject *source, GAsyncResult *result, gpointer da
       else security_after_current(form);
     } else {
       const char *message = str(reply, "message");
-      gtk_label_set_text(form->error, *message ? message :
+      security_notice(form, *message ? message :
         "Security key verification failed or timed out. Check your key and try again.");
     }
   }
@@ -361,7 +404,7 @@ static void security_use_key(SecurityForm *form, const char *pin) {
   const char *challenge = str(form->challenge, enroll ? "new_key_challenge" : "challenge");
   const char *credential = str(form->challenge, "credential");
   if (!*challenge || (!enroll && !*credential)) {
-    gtk_label_set_text(form->error, "OctoVault could not verify this request. Cancel and try again.");
+    security_notice(form, "OctoVault could not verify this request. Cancel and try again.");
     return;
   }
   GError *error = NULL;
@@ -371,7 +414,7 @@ static void security_use_key(SecurityForm *form, const char *pin) {
                                        &error, "/usr/libexec/octovault/app-key",
                                        enroll ? "enroll" : "assert", NULL);
   if (!form->key_process) {
-    gtk_label_set_text(form->error, "The application security key helper is unavailable. Check the OctoVault installation.");
+    security_notice(form, "The application security key helper is unavailable. Check the OctoVault installation.");
     g_clear_error(&error);
     return;
   }
@@ -389,7 +432,7 @@ static void security_use_key(SecurityForm *form, const char *pin) {
   gtk_editable_set_text(GTK_EDITABLE(form->secret), "");
   gtk_widget_set_sensitive(GTK_WIDGET(form->fields), FALSE);
   gtk_widget_set_sensitive(form->submit, FALSE);
-  gtk_label_set_text(form->error, "Touch your security key when it flashes.");
+  security_notice(form, "Touch your security key when it flashes.");
   form->key_cancel = g_cancellable_new();
   call->timeout = g_timeout_add_seconds(120, security_key_timeout, call);
   g_subprocess_communicate_utf8_async(form->key_process, call->input, form->key_cancel,
@@ -406,7 +449,7 @@ static void security_submit(GtkButton *button, gpointer data) {
   }
   if (form->step == SECURITY_SAVE_CODE || form->step == SECURITY_CONFIRM) {
     if (form->saved && !gtk_check_button_get_active(form->saved)) {
-      gtk_label_set_text(form->error, "Save the recovery code and confirm before continuing.");
+      security_notice(form, "Save the recovery code and confirm before continuing.");
       return;
     }
     security_send_proof(form);
@@ -415,11 +458,21 @@ static void security_submit(GtkButton *button, gpointer data) {
 
   const char *value = gtk_editable_get_text(GTK_EDITABLE(form->secret));
   if (!*value) {
-    gtk_label_set_text(form->error, "Enter the requested credential to continue.");
+    security_notice(form, "Enter the requested credential to continue.");
     gtk_widget_grab_focus(form->secret);
     return;
   }
   if (form->alternative && gtk_check_button_get_active(form->alternative)) {
+    gsize digits = 0;
+    gboolean valid = strlen(value) <= 64;
+    for (const char *p = value; valid && *p; p++) {
+      if (g_ascii_isxdigit(*p)) digits++;
+      else if (*p != ' ' && *p != '-') valid = FALSE;
+    }
+    if (!valid || digits != 32) {
+      security_notice(form, "Enter the 32-character recovery code. Spaces and hyphens are accepted.");
+      return;
+    }
     json_object_set_string_member(form->reply, "recovery_code", value);
     security_after_current(form);
     return;
@@ -428,14 +481,14 @@ static void security_submit(GtkButton *button, gpointer data) {
     security_use_key(form, value);
     return;
   }
+  gsize len = strlen(value);
+  if (len < 6 || len > 12 || strspn(value, "0123456789") != len) {
+    security_notice(form, "Enter an OctoVault PIN of 6 to 12 digits.");
+    return;
+  }
   if (form->step == SECURITY_REPLACEMENT) {
-    gsize len = strlen(value);
-    if (len < 6 || len > 12 || strspn(value, "0123456789") != len) {
-      gtk_label_set_text(form->error, "Enter an OctoVault PIN of 6 to 12 digits.");
-      return;
-    }
     if (strcmp(value, gtk_editable_get_text(GTK_EDITABLE(form->confirm)))) {
-      gtk_label_set_text(form->error, "The new PIN entries differ. Enter the same PIN twice.");
+      security_notice(form, "The new PIN entries differ. Enter the same PIN twice.");
       return;
     }
     json_object_set_string_member(form->reply, "new_pin", value);
@@ -461,6 +514,11 @@ static void security_form_open(App *app, JsonObject *challenge, gboolean login) 
   SecurityForm *form = g_new0(SecurityForm, 1);
   form->app = app;
   form->generation = app->access_generation;
+  gint64 deadline = json_object_get_int_member_with_default(challenge, "expires_monotonic_usec", 0);
+  if (deadline > 0) {
+    gint64 left_ms = (deadline - g_get_monotonic_time()) / 1000;
+    form->expiry = g_timeout_add((guint)CLAMP(left_ms, 1, G_MAXUINT), security_expire, form);
+  }
   form->challenge = json_object_ref(challenge);
   form->reply = json_object_new();
   json_object_set_string_member(form->reply, "challenge", str(challenge, "challenge"));
