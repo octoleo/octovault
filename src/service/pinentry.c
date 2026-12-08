@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -35,11 +36,12 @@ static char *read_secret(const char *variable, size_t *length)
 int main(void)
 {
     struct rlimit limit = {0, 0};
-    (void)setrlimit(RLIMIT_CORE, &limit);
+    if (setrlimit(RLIMIT_CORE, &limit) || prctl(PR_SET_DUMPABLE, 0)) return 1;
+    setvbuf(stdout, NULL, _IONBF, 0);
     size_t length = 0, old_length = 0;
     char *secret = read_secret("OV_SECRET_FD", &length);
-    char *old_secret = read_secret("OV_OLD_SECRET_FD", &old_length);
     if (!secret) { puts("ERR 83886179 No secure password input"); return 1; }
+    char *old_secret = read_secret("OV_OLD_SECRET_FD", &old_length);
     const char *old_path = getenv("OV_OLD_KEY_PATH");
     int raw = getenv("OV_PINENTRY_RAW") && !strcmp(getenv("OV_PINENTRY_RAW"), "1");
     const char *old_name = old_path ? strrchr(old_path, '/') : NULL;

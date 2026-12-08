@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <gio/gunixfdlist.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -38,8 +40,13 @@ typedef struct {
     GString *output, *errors;
     JsonNode *result;
     gboolean stdin_done, stdout_done, stderr_done, process_done, success, cancelled, overflow, priority;
-    gboolean requires_session, one_shot, auth_invalidated, inventory, can_share_backup;
-    guint kill_timer;
+    gboolean requires_session, one_shot, auth_invalidated, inventory, can_share_backup, task_execution;
+    int secret_handle; /* Descriptor + 1, zero when absent. */
+    const gchar *secret_field;
+    GPtrArray *cancel_waiters;
+    gchar *removal_id, *previous_enrollment;
+    gboolean credential_checked;
+    guint credential_ready, credential_timeout, kill_timer;
     GPid pid;
 } Job;
 
@@ -56,7 +63,10 @@ typedef struct {
     JsonNode *immediate_result;
     gboolean session_active, session_remote, session_user_class, auth_completed, requires_session, one_shot, can_request_system;
     gboolean session_manager_class, resolving_display, watching_sessions, session_changed;
-    gboolean counted;
+    gboolean counted, task_execution;
+    int secret_handle;
+    const gchar *secret_field;
+    gchar *removal_id;
 } Pending;
 
 static GHashTable *jobs;
@@ -70,11 +80,16 @@ static void access_unwatch_request(Pending *p);
 static gboolean access_job_valid(Job *j);
 static gboolean access_result_visible(Job *j, Pending *p);
 static void access_protect_result(Job *j);
+static void task_event_result(Job *j);
+static gchar *removal_enrollment(Job *j);
+static void reconcile_removal(Job *j);
 static const gchar introspection[] =
     "<node><interface name='io.vdm.OctoVault1'>"
     "<method name='Submit'><arg type='s' direction='in'/><arg type='s' direction='out'/></method>"
+    "<method name='SubmitPrivate'><arg type='s' direction='in'/><arg type='h' direction='in'/><arg type='s' direction='out'/></method>"
     "<method name='GetJob'><arg type='s' direction='in'/><arg type='s' direction='out'/></method>"
     "<method name='Cancel'><arg type='s' direction='in'/><arg type='b' direction='out'/></method>"
+    "<signal name='AccessRevoked'/>"
     "</interface></node>";
 
 static void wipe(gchar *data)
@@ -85,8 +100,23 @@ static void wipe(gchar *data)
     while (n--) *p++ = 0;
 }
 
+static void close_credential(int *handle)
+{
+    if (*handle > 0) close(*handle - 1);
+    *handle = 0;
+}
+
+static void close_job_credential(Job *j)
+{
+    if (j->credential_ready) { g_source_remove(j->credential_ready); j->credential_ready = 0; }
+    if (j->credential_timeout) { g_source_remove(j->credential_timeout); j->credential_timeout = 0; }
+    close_credential(&j->secret_handle);
+}
+
 static void pending_free(Pending *p)
 {
+    close_credential(&p->secret_handle);
+    g_free(p->removal_id);
     access_unwatch_request(p);
     if (p->counted) pending_count--;
     g_object_unref(p->invocation);
@@ -101,6 +131,9 @@ static void pending_free(Pending *p)
 static void job_free(gpointer pointer)
 {
     Job *j = pointer;
+    close_job_credential(j);
+    g_free(j->removal_id); g_free(j->previous_enrollment);
+    g_clear_pointer(&j->cancel_waiters, g_ptr_array_unref);
     if (j->kill_timer) g_source_remove(j->kill_timer);
     wipe(j->request); g_free(j->request);
     if (j->output) { wipe(j->output->str); g_string_free(j->output, TRUE); }
@@ -133,38 +166,81 @@ static JsonNode *failure(const gchar *code, const gchar *message)
 static gboolean terminal(Job *j) { return j->finished != 0; }
 static void start_next(guint32 uid);
 
+static JsonNode *worker_result(GString *output)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!output || !json_parser_load_from_data(parser, output->str, output->len, NULL)) return NULL;
+    JsonNode *node = json_parser_get_root(parser);
+    if (!JSON_NODE_HOLDS_OBJECT(node)) return NULL;
+    JsonNode *ok = json_object_get_member(json_node_get_object(node), "ok");
+    return ok && json_node_get_value_type(ok) == G_TYPE_BOOLEAN ? json_node_copy(node) : NULL;
+}
+
+static gboolean verified_restore_result(JsonNode *result)
+{
+    if (!result) return FALSE;
+    JsonObject *reply = json_node_get_object(result);
+    if (!json_object_get_boolean_member(reply, "ok")) return FALSE;
+    JsonNode *data = json_object_get_member(reply, "data");
+    if (!data || !JSON_NODE_HOLDS_OBJECT(data)) return FALSE;
+    JsonObject *report = json_node_get_object(data);
+    JsonNode *verified = json_object_get_member(report, "verified");
+    JsonNode *restored = json_object_get_member(report, "restored");
+    JsonNode *failed = json_object_get_member(report, "failed");
+    JsonNode *status = json_object_get_member(report, "status");
+    JsonNode *location = json_object_get_member(report, "location");
+    return verified && json_node_get_value_type(verified) == G_TYPE_BOOLEAN && json_node_get_boolean(verified) &&
+           restored && json_node_get_value_type(restored) == G_TYPE_INT64 && json_node_get_int(restored) > 0 &&
+           failed && json_node_get_value_type(failed) == G_TYPE_INT64 && json_node_get_int(failed) == 0 &&
+           status && json_node_get_value_type(status) == G_TYPE_STRING && !strcmp(json_node_get_string(status), "restored") &&
+           location && json_node_get_value_type(location) == G_TYPE_STRING && g_path_is_absolute(json_node_get_string(location));
+}
+
 static void complete(Job *j)
 {
     if (!j->stdin_done || !j->process_done || !j->stdout_done || !j->stderr_done || terminal(j)) return;
+    close_job_credential(j);
     /* Queued cancellation or a spawn failure has no stdin callback to scrub it. */
     wipe(j->request); g_clear_pointer(&j->request, g_free);
     if (j->kill_timer) { g_source_remove(j->kill_timer); j->kill_timer = 0; }
-    if (j->cancelled) j->result = failure("CANCELLED", "Operation cancelled. Check its state before retrying.");
-    else if (j->overflow) j->result = failure("OUTPUT_LIMIT", "The operation exceeded the safe output limit. Narrow the request.");
-    else {
-        JsonParser *parser = json_parser_new();
-        if (json_parser_load_from_data(parser, j->output->str, j->output->len, NULL)) {
-            JsonNode *node = json_parser_get_root(parser);
-            if (JSON_NODE_HOLDS_OBJECT(node)) {
-                JsonObject *obj = json_node_get_object(node);
-                JsonNode *ok = json_object_get_member(obj, "ok");
-                if (ok && JSON_NODE_HOLDS_VALUE(ok) && json_node_get_value_type(ok) == G_TYPE_BOOLEAN)
-                    j->result = json_node_copy(node);
-            }
-        }
-        g_object_unref(parser);
-        if (!j->result) j->result = failure("BACKEND_FAILURE", "The operation did not return a valid result. Check the activity status.");
-        else if (!j->success && json_object_get_boolean_member(json_node_get_object(j->result), "ok")) {
-            json_node_unref(j->result);
-            j->result = failure("BACKEND_FAILURE", "The operation exited unsuccessfully.");
-        }
+    gboolean restore = g_strcmp0(j->op, "repository.restore") == 0;
+    if (!j->overflow && (!j->cancelled || (restore && j->success)))
+        j->result = worker_result(j->output);
+    /* A successful worker can finish publishing and verifying the destination
+     * just before a Cancel arrives. Keep its acknowledgement in that case. */
+    if (j->cancelled && restore && j->success && verified_restore_result(j->result))
+        j->cancelled = FALSE;
+    if (j->cancelled) {
+        g_clear_pointer(&j->result, json_node_unref);
+        j->result = failure("CANCELLED", restore ?
+            "Restore cancelled. Check the destination for partially or fully restored files before retrying." :
+            "Operation cancelled. Check its state before retrying.");
+    } else if (j->overflow) {
+        j->result = failure("OUTPUT_LIMIT", "The operation exceeded the safe output limit. Narrow the request.");
+    } else if (!j->result) {
+        j->result = failure("BACKEND_FAILURE", "The operation did not return a valid result. Check the activity status.");
+    } else if (!j->success && json_object_get_boolean_member(json_node_get_object(j->result), "ok")) {
+        json_node_unref(j->result);
+        j->result = failure("BACKEND_FAILURE", "The operation exited unsuccessfully.");
     }
+    if (j->removal_id && j->process && j->cancelled) reconcile_removal(j);
+    task_event_result(j);
     access_protect_result(j);
     gboolean ok = json_object_get_boolean_member(json_node_get_object(j->result), "ok");
     g_free(j->state); j->state = g_strdup(j->cancelled ? "cancelled" : ok ? "succeeded" : "failed");
     j->finished = g_get_real_time() / G_USEC_PER_SEC;
     j->expires = g_get_monotonic_time() + RESULT_TTL * G_USEC_PER_SEC;
     if (ok) j->percent = 100;
+    if (j->cancel_waiters) {
+        for (guint i = 0; i < j->cancel_waiters->len; i++) {
+            Pending *p = g_ptr_array_index(j->cancel_waiters, i);
+            if (access_result_visible(j, p))
+                g_dbus_method_invocation_return_value(p->invocation, g_variant_new("(b)", j->cancelled));
+            else
+                g_dbus_method_invocation_return_dbus_error(p->invocation, OV_INTERFACE ".NotAuthorized", "Authorization ended.");
+        }
+        g_clear_pointer(&j->cancel_waiters, g_ptr_array_unref);
+    }
     wipe(j->output->str); g_string_truncate(j->output, 0);
     wipe(j->errors->str); g_string_truncate(j->errors, 0);
     start_next(j->uid);
@@ -263,12 +339,73 @@ static void child_setup(gpointer data)
     umask(0077);
 }
 
+/* Only read a submitted credential after authorization and queue validation.
+ * MSG_DONTWAIT prevents a hostile peer from blocking the service main loop. */
+static gboolean job_read_credential(Job *j)
+{
+    if (!j->secret_field) return TRUE;
+    if (!j->secret_handle) return FALSE;
+    gchar secret[4097] = {0};
+    gsize limit = !strcmp(j->secret_field, "password") ? 4096 : 63;
+    ssize_t n;
+    do {
+        n = recv(j->secret_handle - 1, secret, limit, MSG_DONTWAIT | MSG_TRUNC);
+    } while (n < 0 && errno == EINTR);
+    close_credential(&j->secret_handle);
+    gboolean ok = n > 0 && (gsize)n <= limit && !memchr(secret, 0, n) && g_utf8_validate(secret, n, NULL);
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (ok && json_parser_load_from_data(parser, j->request, -1, NULL)) {
+        JsonNode *root = json_parser_get_root(parser);
+        JsonObject *params = json_object_get_object_member(json_node_get_object(root), "params");
+        json_object_set_string_member(params, j->secret_field, secret);
+        wipe(j->request); g_free(j->request);
+        j->request = ov_json_encode(root, FALSE);
+        ov_clear_vault_secrets(params);
+    } else ok = FALSE;
+    volatile gchar *bytes = secret;
+    for (gsize i = 0; i < sizeof(secret); i++) bytes[i] = 0;
+    return ok;
+}
+
+static void start_job(Job *j);
+static gboolean credential_arrived(gint fd, GIOCondition condition, gpointer data)
+{
+    (void)fd; (void)condition;
+    Job *j = data;
+    j->credential_ready = 0;
+    j->credential_checked = TRUE;
+    if (j->credential_timeout) { g_source_remove(j->credential_timeout); j->credential_timeout = 0; }
+    start_job(j);
+    return G_SOURCE_REMOVE;
+}
+static gboolean credential_timeout(gpointer data)
+{
+    Job *j = data;
+    j->credential_timeout = 0;
+    close_job_credential(j);
+    start_job(j);
+    return G_SOURCE_REMOVE;
+}
+
 static void start_job(Job *j)
 {
     if (!access_job_valid(j)) {
         JsonNode *denied = failure("AUTH_REVOKED", "Authorization ended before this queued operation could start. Unlock OctoVault and submit it again.");
         gchar *encoded = ov_json_encode(denied, FALSE);
         g_string_assign(j->output, encoded); g_free(encoded); json_node_unref(denied);
+        j->stdin_done = j->process_done = j->stdout_done = j->stderr_done = TRUE;
+        complete(j); return;
+    }
+    if (j->secret_handle && !j->credential_checked) {
+        g_free(j->state); j->state = g_strdup("running");
+        j->credential_ready = g_unix_fd_add(j->secret_handle - 1, G_IO_IN | G_IO_HUP | G_IO_ERR,
+            credential_arrived, j);
+        j->credential_timeout = g_timeout_add_seconds(5, credential_timeout, j);
+        return;
+    }
+    if (j->removal_id) j->previous_enrollment = removal_enrollment(j);
+    if (!job_read_credential(j)) {
+        g_string_assign(j->output, "{\"ok\":false,\"error\":{\"code\":\"CREDENTIAL_UNAVAILABLE\",\"message\":\"The private vault credential is unavailable. Start a new request.\"}}");
         j->stdin_done = j->process_done = j->stdout_done = j->stderr_done = TRUE;
         complete(j); return;
     }
@@ -281,7 +418,8 @@ static void start_job(Job *j)
     g_subprocess_launcher_set_cwd(launcher, "/");
     g_subprocess_launcher_set_child_setup(launcher, child_setup, NULL, NULL);
     j->process = g_subprocess_launcher_spawn(launcher, NULL,
-        j->priority ? OV_PRIORITY_BACKEND_PATH : OV_BACKEND_PATH, uid, j->scope, NULL);
+        j->priority ? OV_PRIORITY_BACKEND_PATH : OV_BACKEND_PATH, uid,
+        g_str_equal(j->scope, "view") ? "personal" : j->scope, NULL);
     g_object_unref(launcher);
     if (!j->process) {
         j->stdin_done = j->process_done = j->stdout_done = j->stderr_done = TRUE;
@@ -431,6 +569,12 @@ static void submit_authorized(Pending *p)
     j->session_path = g_strdup(p->session_path); j->requires_session = p->requires_session;
     j->display_user_path = g_strdup(p->display_user_path); j->display_revision = p->display_revision;
     j->one_shot = p->one_shot;
+    j->task_execution = p->task_execution;
+    if (!p->immediate_result) {
+        j->removal_id = g_steal_pointer(&p->removal_id);
+        j->secret_field = p->secret_field; j->secret_handle = p->secret_handle;
+        p->secret_handle = 0;
+    }
     j->policy_revision = p->policy_revision; j->sender_revision = p->sender_revision; j->session_revision = p->session_revision;
     j->request = g_steal_pointer(&p->request); j->state = g_strdup("queued"); j->inventory = inventory;
     classify_vault_job(j);
@@ -469,16 +613,41 @@ static void submit_authorized(Pending *p)
     pending_free(p);
 }
 
-static gboolean config_read(const gchar *op)
+#include "access.c"
+
+/* Read the authoritative owner namespace immediately before the worker runs
+ * and after its process and output have finished. An empty value is a
+ * verified absence. NULL means the state could not be established. */
+static gchar *removal_enrollment(Job *j)
 {
-    const gchar *allowed[] = { "vault.list", "vault.get", "destination.list", "destination.get",
-        "repository.list", "repository.get", "backup.list", "backup.get", "backup.history", "migration.list", "system.info", "system.secure-swap-status",
-        "diagnostic.list", "diagnostic.get", "vault.auth-check", NULL };
-    for (guint i = 0; allowed[i]; i++) if (g_str_equal(op, allowed[i])) return TRUE;
-    return FALSE;
+    g_autoptr(JsonObject) record = task_record(j->uid, "vaults", j->removal_id, NULL);
+    if (!record || (g_strcmp0(j->scope, "system") && strcmp(access_string(record, "execution_scope"), "personal"))) return NULL;
+    JsonNode *enrollment = json_object_get_member(record, "fido2");
+    if (!enrollment || JSON_NODE_HOLDS_NULL(enrollment)) return g_strdup("");
+    if (!JSON_NODE_HOLDS_OBJECT(enrollment)) return NULL;
+    g_autofree gchar *encoded = json_to_string(enrollment, FALSE);
+    g_autoptr(GChecksum) checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    const gchar *generation = access_string(record, "fido2_generation");
+    g_checksum_update(checksum, (const guchar *)generation, strlen(generation) + 1);
+    g_checksum_update(checksum, (const guchar *)encoded, strlen(encoded));
+    return g_strdup(g_checksum_get_string(checksum));
 }
 
-#include "access.c"
+static void reconcile_removal(Job *j)
+{
+    g_autofree gchar *current = removal_enrollment(j);
+    if (current && j->previous_enrollment && !strcmp(current, j->previous_enrollment)) return;
+    j->cancelled = FALSE;
+    json_node_unref(j->result);
+    if (current && !*current && j->previous_enrollment && *j->previous_enrollment) {
+        JsonObject *data = json_object_new();
+        json_object_set_boolean_member(data, "removed", TRUE);
+        j->result = access_success(data);
+    } else {
+        j->result = failure("REMOVAL_STATE_UNKNOWN", "The final security key enrollment could not be confirmed. Refresh the vault settings.");
+    }
+}
+
 
 static void authorize(Pending *p)
 {
@@ -492,6 +661,16 @@ static void authorize(Pending *p)
 
 static gchar *serialize_job(Job *j, gboolean reveal_result)
 {
+    if (!reveal_result) {
+        JsonObject *reply = json_object_new();
+        json_object_set_string_member(reply, "state", "failed");
+        json_object_set_member(reply, "result", failure("AUTH_REVOKED", "Authorization ended before this result could be viewed."));
+        JsonNode *node = json_node_new(JSON_NODE_OBJECT);
+        json_node_take_object(node, reply);
+        gchar *json = ov_json_encode(node, FALSE);
+        json_node_unref(node);
+        return json;
+    }
     JsonBuilder *b = json_builder_new();
     json_builder_begin_object(b);
 #define STRING_FIELD(key, val) json_builder_set_member_name(b, key); json_builder_add_string_value(b, val)
@@ -499,13 +678,14 @@ static gchar *serialize_job(Job *j, gboolean reveal_result)
     json_builder_set_member_name(b, "created_at"); json_builder_add_int_value(b, j->created_at);
     if (j->finished) { json_builder_set_member_name(b, "finished_at"); json_builder_add_int_value(b, j->finished); }
     json_builder_set_member_name(b, "progress"); json_builder_begin_object(b);
-    STRING_FIELD("stage", j->stage); STRING_FIELD("message", j->message);
+    gboolean restricted = j->task_execution || g_str_equal(j->op, "event.session");
+    STRING_FIELD("stage", restricted ? j->state : j->stage);
+    STRING_FIELD("message", restricted ? "Processing configured operation" : j->message);
     json_builder_set_member_name(b, "percent"); json_builder_add_int_value(b, j->percent);
     json_builder_end_object(b);
-    if (j->result || (terminal(j) && !reveal_result)) {
+    if (j->result) {
         json_builder_set_member_name(b, "result");
-        json_builder_add_value(b, reveal_result ? json_node_copy(j->result) :
-            failure("AUTH_REVOKED", "Authorization ended. Unlock OctoVault to view this result; request sensitive recovery information again."));
+        json_builder_add_value(b, json_node_copy(j->result));
     }
     json_builder_end_object(b);
 #undef STRING_FIELD
@@ -519,19 +699,31 @@ static void uid_done(GObject *bus, GAsyncResult *result, gpointer data)
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, NULL);
     if (!reply) { dbus_error(p, "NotAuthorized", "The calling identity could not be verified."); return; }
     g_variant_get(reply, "(u)", &p->uid); g_variant_unref(reply);
-    if (g_str_equal(p->method, "Submit")) { authorize(p); return; }
+    if (g_str_equal(p->method, "Submit") || g_str_equal(p->method, "SubmitPrivate")) { authorize(p); return; }
     Job *j = g_hash_table_lookup(jobs, p->id);
     if (j && terminal(j) && g_get_monotonic_time() >= j->expires) {
         g_hash_table_remove(jobs, p->id); j = NULL;
     }
-    if (!j || j->uid != p->uid) { dbus_error(p, "NotFound", "This job is not available or has expired."); return; }
-    if (g_str_equal(p->method, "GetJob")) {
+    gboolean poll = g_str_equal(p->method, "GetJob");
+    gboolean visible = j && j->uid == p->uid && access_result_visible(j, p);
+    if (!visible && (!j || j->uid != p->uid || !poll || g_strcmp0(j->sender, p->sender))) {
+        dbus_error(p, "NotFound", "This job is not available or has expired."); return;
+    }
+    if (poll) {
         access_protect_result(j);
-        gchar *json = serialize_job(j, access_result_visible(j, p));
+        gchar *json = serialize_job(j, visible);
         g_dbus_method_invocation_return_value(p->invocation, g_variant_new("(s)", json));
         wipe(json); g_free(json);
     } else {
         gboolean cancelled = !terminal(j);
+        if (cancelled && j->process && (j->removal_id || g_str_equal(j->op, "repository.restore"))) {
+            /* The worker might have committed the removal or verified restore
+             * before this request. Return the reconciled terminal state. */
+            if (!j->cancel_waiters) j->cancel_waiters = g_ptr_array_new_with_free_func((GDestroyNotify)pending_free);
+            g_ptr_array_add(j->cancel_waiters, p);
+            if (!j->cancelled) { j->cancelled = TRUE; stop_process(j); }
+            return;
+        }
         if (cancelled) {
             j->cancelled = TRUE;
             if (j->process) stop_process(j);
@@ -561,7 +753,23 @@ static gboolean parse_request(Pending *p)
                         JsonNode *force = json_object_get_member(par, "force");
                         valid = valid && JSON_NODE_HOLDS_VALUE(force) && json_node_get_value_type(force) == G_TYPE_BOOLEAN;
                     }
-                    if (valid) p->op = g_strdup(name);
+                    p->secret_field = ov_vault_secret_field(name, par, p->secret_handle != 0);
+                    if (p->secret_field) {
+                        JsonNode *input = json_object_get_member(par, p->secret_field);
+                        valid = valid && p->secret_handle && input && JSON_NODE_HOLDS_VALUE(input) &&
+                            json_node_get_value_type(input) == G_TYPE_STRING && !*json_node_get_string(input) &&
+                            (strcmp(p->secret_field, "fido2_pin") || !json_object_has_member(par, "password"));
+                    } else if (p->secret_handle) valid = FALSE;
+                    if (valid) {
+                        p->op = g_strdup(name);
+                        JsonNode *enrollment = json_object_get_member(par, "fido2");
+                        if (!strcmp(name, "vault.update") && enrollment && JSON_NODE_HOLDS_NULL(enrollment) &&
+                            access_recovery_id(access_string(par, "id")))
+                            p->removal_id = g_strdup(access_string(par, "id"));
+                    }
+                    ov_clear_vault_secrets(par);
+                    if (!strcmp(name, "access.verify") || !strcmp(name, "access.configure-finish"))
+                        app_factor_wipe_params(par);
                 }
             }
         }
@@ -581,8 +789,20 @@ static void method_call(GDBusConnection *bus, const gchar *sender, const gchar *
     Pending *p = g_new0(Pending, 1);
     pending_count++; p->counted = TRUE;
     p->invocation = g_object_ref(invocation); p->sender = g_strdup(sender); p->method = g_strdup(method);
-    if (g_str_equal(method, "Submit")) {
-        g_variant_get(parameters, "(s)", &p->request);
+    if (g_str_equal(method, "Submit") || g_str_equal(method, "SubmitPrivate")) {
+        if (!strcmp(method, "SubmitPrivate")) {
+            gint index;
+            g_variant_get(parameters, "(sh)", &p->request, &index);
+            GUnixFDList *list = g_dbus_message_get_unix_fd_list(g_dbus_method_invocation_get_message(invocation));
+            int fd = list && g_unix_fd_list_get_length(list) == 1 && index == 0 ? g_unix_fd_list_get(list, index, NULL) : -1;
+            int type, domain; socklen_t size = sizeof(type);
+            if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) < 0 || type != SOCK_SEQPACKET ||
+                getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &size) < 0 || domain != AF_UNIX) {
+                if (fd >= 0) close(fd);
+                dbus_error(p, "InvalidRequest", "A private local credential channel is required."); return;
+            }
+            p->secret_handle = fd + 1;
+        } else g_variant_get(parameters, "(s)", &p->request);
         if (!parse_request(p)) { dbus_error(p, "InvalidRequest", "Expected a bounded JSON operation and params object without identity overrides."); return; }
     } else if (g_str_equal(method, "GetJob") || g_str_equal(method, "Cancel")) {
         g_variant_get(parameters, "(s)", &p->id);

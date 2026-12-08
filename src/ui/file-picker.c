@@ -137,11 +137,12 @@ static void choose_file(GtkButton *button, gpointer data) {
   gboolean folder = !strcmp(kind, "folder") ||
       GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "choose-folder"));
   gboolean multiple = !strcmp(kind, "paths");
+  gboolean new_folder = !strcmp(kind, "new-folder");
   GtkFileChooserAction action = folder ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER :
-      !strcmp(kind, "save") ? GTK_FILE_CHOOSER_ACTION_SAVE : GTK_FILE_CHOOSER_ACTION_OPEN;
-  const char *title = folder ? (multiple ? "Choose folders" : "Choose a folder") :
+      (new_folder || !strcmp(kind, "save")) ? GTK_FILE_CHOOSER_ACTION_SAVE : GTK_FILE_CHOOSER_ACTION_OPEN;
+  const char *title = new_folder ? "Name a new restore folder" : folder ? (multiple ? "Choose folders" : "Choose a folder") :
       action == GTK_FILE_CHOOSER_ACTION_SAVE ? "Save file" : multiple ? "Choose files" : "Choose a file";
-  const char *accept = folder ? "_Select" : action == GTK_FILE_CHOOSER_ACTION_SAVE ? "_Save" : "_Open";
+  const char *accept = folder || new_folder ? "_Select" : action == GTK_FILE_CHOOSER_ACTION_SAVE ? "_Save" : "_Open";
   GtkWidget *dialog = gtk_file_chooser_dialog_new(title, parent, action,
       "_Cancel", GTK_RESPONSE_CANCEL, accept, GTK_RESPONSE_ACCEPT, NULL);
   GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
@@ -150,6 +151,7 @@ static void choose_file(GtkButton *button, gpointer data) {
   gtk_window_set_default_size(GTK_WINDOW(dialog), 820, 600);
   gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
   gtk_file_chooser_set_select_multiple(chooser, multiple);
+  if (new_folder) gtk_file_chooser_set_create_folders(chooser, FALSE);
 
   Picker *picker = g_new0(Picker, 1);
   picker->dialog = GTK_WINDOW(dialog);

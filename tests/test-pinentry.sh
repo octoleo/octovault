@@ -23,4 +23,16 @@ result3=$(printf 'GETPIN\nBYE\n' | OV_PINENTRY_RAW=1 "$task_tmp/pinentry")
 [[ $result3 == *'D new%password%0Asecond'* ]]
 exec {OV_SECRET_FD}<&-
 exec {OV_OLD_SECRET_FD}<&-
+if (( EUID == 0 )); then
+    # Exercise the production allocation path, including its seekable offset.
+    source lib/octovault/common.sh
+    ov_secret_fd 'test-current'
+    ov_old_secret_fd 'test-old'
+    for descriptor in "$OV_SECRET_FD" "$OV_OLD_SECRET_FD"; do
+        [[ $(stat -L -c %h "/proc/self/fd/$descriptor") == 0 ]]
+        [[ $(stat -L -f -c %t "/proc/self/fd/$descriptor") == 1021994 ]]
+    done
+    [[ $(cat <&"$OV_SECRET_FD") == test-current && $(cat <&"$OV_OLD_SECRET_FD") == test-old ]]
+    ov_secret_close
+fi
 echo 'pinentry: private anonymous descriptors, reusable reads, escaping and old/new passwords passed'

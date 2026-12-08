@@ -15,7 +15,7 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$work/lib" "$work/state/"{plans,repositories,destinations,vaults} "$work/mount" "$work/source"
-cp "$project/lib/octovault/"*.sh "$work/lib/"
+cp "$project/lib/octovault/"*.{sh,zsh,jq} "$work/lib/"
 sed -i "s|/run/octovault|$work/run|g" "$work/lib/common.sh"
 sed "s|readonly OV_LIB=/usr/lib/octovault|readonly OV_LIB=$work/lib|" "$project/lib/octovault/backend" > "$work/backend"
 export OV_TEST_DIR=$work OV_RUNTIME_ROOT="$work/run"

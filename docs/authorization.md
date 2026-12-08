@@ -4,13 +4,13 @@ OctoVault's desktop interface and command-line client run as the signed-in user.
 
 ## Management sessions
 
-An explicitly opened desktop application requests administrator authorization once for a working session. Cancelling leaves inspection and diagnostics available. A saved automatic-unlock policy can also start the required authorization flow when its configured vault prompts arrive. Ordinary background refreshes do not open administrator prompts. The native Polkit agent chooses eligible administrator identities according to the operating system's policy; OctoVault never reads or stores an administrator password.
+Application access defaults to a native administrator prompt for each account. Cancelling or losing the grant returns to the lock screen. The service protects inventory, diagnostic reports and job details. In Settings an administrator can require one additional credential (application PIN or FIDO2 key), or explicitly permit opening without a prompt. A prompt-free dashboard session confers only the resource permissions already granted to that account. OctoVault receives the Polkit decision and never handles the administrator password.
 
 A management grant belongs to the verified caller UID, its unique system-bus connection, and its actual local login session. The service verifies each operation against that grant and the operation's resource permissions. Grants end on explicit cancellation, connection loss, desktop lock or loss of the active session, logout, suspend, service restart, policy change, revocation, or expiry. The default maximum lifetime is eight hours. Desktop lock monitoring is distinct from merely checking whether any session of a user is active.
 
-Ending management authorization prevents new privileged work. It does not claim that an open vault has been closed. Already-running jobs finish safely; saved automation has an independent execution policy. The interface displays actual vault state separately from management authorization.
+Locking clears the visible inventory, forms and activity. Open vaults continue to follow their individual close policies. Existing backup jobs can finish. Saved automatic unlocks use a dedicated credential dialog scoped to one vault and the active desktop session. The service checks the resource permissions for that mount and returns a minimal operation result. Accessing the dashboard again requires its own authorization.
 
-The command-line client obtains authorization on the same connection as its operation. That authorization ends when the command exits; `access unlock` does not create a password cache shared with later commands. Enrolled users normally receive personal scope, and `--system` explicitly requests management scope. Headless or remote callers cannot obtain a reusable desktop grant: supported commands retain fresh per-operation administrator authentication.
+The CLI authorizes its own connection. Requests to inspect or change configuration follow the application policy. Known vault opens and saved backup runs can use a one-operation grant. Under enhanced application authentication a remote caller can still run a supported saved task with fresh administrator approval. Remote callers cannot obtain a reusable dashboard session.
 
 ## Administrator-approved personal access
 
@@ -26,7 +26,7 @@ Records retain their execution scope. Existing records without a scope retain ad
 
 Changing another account's access requires fresh administrator authorization. Recovery disclosure has its own authentication action; a personal session recovering a personal-scope repository authenticates the owner, while a management session requires administrator authentication. Forced closure and operations that affect protected system resources require administrator scope and explicit confirmation. OpenPGP and FIDO2 PIN/touch requirements remain independent of operating-system authorization. A login unlock offer does not bypass either boundary.
 
-The interface obtains its capabilities from the service. It explains unavailable actions before submission, preserves populated forms if permission expires, and distinguishes unavailable authorization infrastructure from an ordinary refusal as far as the operating system reports that distinction.
+The service reports the current capabilities for the authenticated connection. Changing application security requires fresh administrator authentication. A change involving an existing PIN or key additionally requires that credential or its saved application recovery code. Policy changes revoke active dashboard access.
 
 ## Verification requirements
 

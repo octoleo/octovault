@@ -2,7 +2,9 @@
 #define _GNU_SOURCE
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <poll.h>
 static gchar *test_directory, *test_access_path, *test_passwd_path, *test_defs_path;
+#define OV_ACCESS_STATE_ROOT test_directory
 #define OV_ACCESS_PATH test_access_path
 #define OV_ACCESS_PASSWD_PATH test_passwd_path
 #define OV_ACCESS_LOGIN_DEFS_PATH test_defs_path
@@ -33,6 +35,8 @@ static void valid_request(void)
     g_assert_true(parse_request(&pending)); g_assert_cmpstr(pending.op, ==, "vault.open"); g_free(pending.op);
     g_assert_false(config_read("repository.snapshots"));
     g_assert_false(config_read("repository.files"));
+    g_assert_false(config_read("repository.restore-options"));
+    g_assert_true(access_contains("repository.restore-options", access_managed_operations));
     g_assert_false(config_read("vault.search"));
     g_assert_true(config_read("repository.get"));
     g_assert_true(config_read("backup.history"));
@@ -43,6 +47,193 @@ static void valid_request(void)
     g_assert_true(config_read("diagnostic.list"));
     g_assert_true(config_read("diagnostic.get"));
     g_assert_false(config_read("diagnostic.delete"));
+}
+
+static void cancelled_restore_commit_boundary(void)
+{
+    const gchar *verified = "{\"ok\":true,\"data\":{\"verified\":true,\"status\":\"restored\",\"restored\":1,\"failed\":0,\"location\":\"/home/user/recovered\"}}";
+    const struct {
+        const gchar *operation, *reply;
+        gboolean exited_successfully, overflow, committed;
+    } cases[] = {
+        {"repository.restore", verified, TRUE, FALSE, TRUE},
+        {"repository.restore", verified, FALSE, FALSE, FALSE},
+        {"repository.restore", verified, TRUE, TRUE, FALSE},
+        {"backup.run", verified, TRUE, FALSE, FALSE},
+        {"repository.restore", "{\"ok\":true,\"data\":{\"verified\":true}}", TRUE, FALSE, FALSE},
+        {"repository.restore", "{\"ok\":false,\"error\":{\"code\":\"partial\"}}", TRUE, FALSE, FALSE},
+        {"repository.restore", "{", TRUE, FALSE, FALSE},
+    };
+    shutting_down = TRUE; /* The isolated completion fixture has no job queue. */
+    for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+        Job j = { .op = (gchar *)cases[i].operation, .success = cases[i].exited_successfully,
+                  .stdin_done = TRUE, .stdout_done = TRUE, .stderr_done = TRUE, .process_done = TRUE,
+                  .cancelled = TRUE, .overflow = cases[i].overflow,
+                  .output = g_string_new(cases[i].reply), .errors = g_string_new(NULL) };
+        complete(&j);
+        g_assert_cmpstr(j.state, ==, cases[i].committed ? "succeeded" : "cancelled");
+        JsonObject *reply = json_node_get_object(j.result);
+        if (cases[i].committed) {
+            g_assert_true(json_object_get_boolean_member(reply, "ok"));
+            g_assert_true(json_object_get_boolean_member(json_object_get_object_member(reply, "data"), "verified"));
+        } else {
+            JsonObject *error = json_object_get_object_member(reply, "error");
+            g_assert_cmpstr(json_object_get_string_member(error, "code"), ==, "CANCELLED");
+            if (!strcmp(j.op, "repository.restore"))
+                g_assert_nonnull(strstr(json_object_get_string_member(error, "message"), "destination"));
+        }
+        g_free(j.state);
+        json_node_unref(j.result);
+        g_string_free(j.output, TRUE);
+        g_string_free(j.errors, TRUE);
+    }
+    shutting_down = FALSE;
+}
+
+static void cancelled_removal_commit_boundary(void)
+{
+    if (geteuid() != 0) { g_test_skip("The saved vault records must be owned by root."); return; }
+    g_autofree gchar *owner = g_build_filename(test_directory, "1000", NULL);
+    g_autofree gchar *directory = g_build_filename(owner, "vaults", NULL);
+    g_autofree gchar *path = g_build_filename(directory, "sample.json", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(directory, 0700), ==, 0);
+    const gchar *enrolled = "{\"schema_version\":1,\"id\":\"sample\",\"fido2\":{\"credential\":\"key\",\"ciphertext\":\"old\"},\"fido2_generation\":\"one\"}";
+    const gchar *removed = "{\"schema_version\":1,\"id\":\"sample\"}";
+    Job job = { .removal_id = "sample", .scope = "system", .uid = 1000 };
+    g_assert_true(g_file_set_contents(path, enrolled, -1, NULL));
+    g_assert_cmpint(g_chmod(path, 0600), ==, 0);
+    job.previous_enrollment = removal_enrollment(&job);
+    g_assert_nonnull(job.previous_enrollment); g_assert_cmpstr(job.previous_enrollment, !=, "");
+    /* Worker interrupted before its atomic replacement. */
+    job.cancelled = TRUE; job.result = failure("CANCELLED", "Cancelled");
+    reconcile_removal(&job);
+    g_assert_true(job.cancelled); json_node_unref(job.result);
+
+    /* The save won the race but SIGTERM prevented stdout acknowledgement. */
+    g_assert_true(g_file_set_contents(path, removed, -1, NULL));
+    g_assert_cmpint(g_chmod(path, 0600), ==, 0);
+    job.cancelled = TRUE; job.result = failure("CANCELLED", "Cancelled");
+    reconcile_removal(&job);
+    g_assert_false(job.cancelled);
+    JsonObject *result = json_node_get_object(job.result);
+    g_assert_true(json_object_get_boolean_member(result, "ok"));
+    g_assert_true(json_object_get_boolean_member(json_object_get_object_member(result, "data"), "removed"));
+    json_node_unref(job.result);
+
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    job.cancelled = TRUE; job.result = failure("CANCELLED", "Cancelled");
+    reconcile_removal(&job);
+    g_assert_false(job.cancelled);
+    JsonObject *err = json_object_get_object_member(json_node_get_object(job.result), "error");
+    g_assert_cmpstr(json_object_get_string_member(err, "code"), ==, "REMOVAL_STATE_UNKNOWN");
+    json_node_unref(job.result); g_free(job.previous_enrollment);
+    g_assert_cmpint(g_rmdir(directory), ==, 0);
+    g_assert_cmpint(g_rmdir(owner), ==, 0);
+}
+
+static void private_credential_packet(void)
+{
+    const gchar *request = "{\"op\":\"vault.open\",\"params\":{\"fido2_pin\":\"\"}}";
+    int pair[2];
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), ==, 0);
+    Job j = { .request = g_strdup(request), .secret_field = "fido2_pin", .secret_handle = pair[1] + 1 };
+    g_assert_cmpint(send(pair[0], "example", 7, MSG_NOSIGNAL), ==, 7);
+    g_assert_true(job_read_credential(&j));
+    g_assert_cmpint(j.secret_handle, ==, 0);
+    g_assert_nonnull(strstr(j.request, "example"));
+    wipe(j.request); g_free(j.request); close(pair[0]);
+
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), ==, 0);
+    j.request = g_strdup(request); j.secret_handle = pair[1] + 1;
+    close(pair[0]); /* Client cancelled before its authorization succeeded. */
+    g_assert_false(job_read_credential(&j));
+    g_assert_cmpint(j.secret_handle, ==, 0);
+    g_assert_cmpstr(j.request, ==, request);
+    g_free(j.request);
+}
+
+typedef struct {
+    gint fd;
+    GMainLoop *loop;
+} PrivatePeer;
+
+static GIOStream *test_socket_stream(int fd)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocket) socket = g_socket_new_from_fd(fd, &error);
+    g_assert_no_error(error);
+    return G_IO_STREAM(g_socket_connection_factory_create_connection(socket));
+}
+
+static void private_peer_call(GDBusConnection *peer, const gchar *sender, const gchar *path, const gchar *interface,
+                              const gchar *method, GVariant *parameters, GDBusMethodInvocation *invocation, gpointer user_data)
+{
+    (void)sender; (void)path; (void)interface;
+    PrivatePeer *test = user_data;
+    const gchar *document; gint index;
+    g_assert_cmpstr(method, ==, "SubmitPrivate");
+    g_variant_get(parameters, "(&sh)", &document, &index);
+    g_assert_null(strstr(document, "private-test-pin"));
+    g_assert_nonnull(strstr(document, "fido2_credential"));
+    GUnixFDList *fds = g_dbus_message_get_unix_fd_list(g_dbus_method_invocation_get_message(invocation));
+    g_assert_cmpint(g_unix_fd_list_get_length(fds), ==, 1);
+    int fd = g_unix_fd_list_get(fds, index, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    char received[64] = {0};
+    g_assert_cmpint(recv(fd, received, sizeof(received), MSG_DONTWAIT), ==, -1);
+    g_assert_cmpint(errno, ==, EAGAIN);
+    g_dbus_method_invocation_return_value(invocation, g_variant_new("(s)", "authorized-job"));
+    g_assert_true(g_dbus_connection_flush_sync(peer, NULL, NULL));
+    struct pollfd event = { .fd = fd, .events = POLLIN };
+    g_assert_cmpint(poll(&event, 1, 5000), ==, 1);
+    g_assert_cmpint(recv(fd, received, sizeof(received), MSG_DONTWAIT), ==, (ssize_t)strlen("private-test-pin"));
+    g_assert_cmpstr(received, ==, "private-test-pin");
+    wipe(received); close(fd);
+    g_main_loop_quit(test->loop);
+}
+
+static gpointer private_peer_server(gpointer data)
+{
+    PrivatePeer *test = data;
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+    test->loop = g_main_loop_new(context, FALSE);
+    g_autofree gchar *guid = g_dbus_generate_guid();
+    g_autoptr(GIOStream) stream = test_socket_stream(test->fd);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GDBusConnection) peer = g_dbus_connection_new_sync(stream, guid,
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_SERVER | G_DBUS_CONNECTION_FLAGS_DELAY_MESSAGE_PROCESSING,
+        NULL, NULL, &error);
+    g_assert_no_error(error);
+    g_autoptr(GDBusNodeInfo) info = g_dbus_node_info_new_for_xml(introspection, &error);
+    g_assert_no_error(error);
+    static const GDBusInterfaceVTable table = { .method_call = private_peer_call };
+    guint registered = g_dbus_connection_register_object(peer, OV_OBJECT_PATH, info->interfaces[0], &table, test, NULL, &error);
+    g_assert_no_error(error); g_assert_cmpuint(registered, >, 0);
+    g_dbus_connection_start_message_processing(peer);
+    g_main_loop_run(test->loop);
+    g_dbus_connection_unregister_object(peer, registered);
+    g_main_loop_unref(test->loop);
+    g_main_context_pop_thread_default(context);
+    return NULL;
+}
+
+static void private_credential_dbus(void)
+{
+    int pair[2];
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), ==, 0);
+    PrivatePeer test = { .fd = pair[1] };
+    GThread *server = g_thread_new("private-peer", private_peer_server, &test);
+    g_autoptr(GIOStream) stream = test_socket_stream(pair[0]);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GDBusConnection) client = g_dbus_connection_new_sync(stream, NULL,
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT, NULL, NULL, &error);
+    g_assert_no_error(error);
+    g_autofree gchar *id = ov_client_submit(client, "{\"op\":\"vault.open\",\"params\":{\"id\":\"vault\","
+        "\"fido2_credential\":\"enrollment\",\"fido2_generation\":\"generation\",\"fido2_pin\":\"private-test-pin\"}}", &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(id, ==, "authorized-job");
+    g_thread_join(server);
 }
 
 static void session_allowlist(void)
@@ -96,6 +287,11 @@ static Pending access_pending(const gchar *sender)
         .policy_revision = access_policy_revision, .sender_revision = access_revision(access_sender_revisions, sender),
         .session_revision = access_revision(access_session_revisions, path) };
     return p;
+}
+static void grant_test_lease(Pending *p, const gchar *scope)
+{
+    g_autoptr(JsonObject) store = access_store_load(NULL);
+    access_create_lease(p, scope, store);
 }
 static gboolean prepare_policy(void)
 {
@@ -235,7 +431,7 @@ static void display_notifications(void)
         Pending p = access_pending(":1.1"); p.display_user_path = (gchar *)user;
         g_hash_table_insert(access_session_revisions, g_strdup(user), g_new0(guint64, 1));
         access_remember_display(&p, verified);
-        access_create_lease(&p, "system"); p.sender_revision = access_revision(access_sender_revisions, p.sender);
+        grant_test_lease(&p, "system"); p.sender_revision = access_revision(access_sender_revisions, p.sender);
         access_watch_request(&p);
         Job *job = g_new0(Job, 1);
         job->id = g_uuid_string_random(); job->display_user_path = g_strdup(user);
@@ -263,12 +459,12 @@ static void display_lease_revocation(void)
     const gchar *user = "/org/freedesktop/login1/user/_1000";
     p.display_user_path = (gchar *)user;
     g_hash_table_insert(access_session_revisions, g_strdup(user), g_new0(guint64, 1));
-    access_create_lease(&p, "personal"); Job *j = access_test_job(&p, "repository.recovery");
+    grant_test_lease(&p, "personal"); Job *j = access_test_job(&p, "repository.recovery");
     g_assert_true(access_job_valid(j));
     /* A manager lease is revoked by the real desktop's lock. */
     access_revoke_session(p.session_path); g_assert_false(access_job_valid(j));
     p = access_pending(":1.1"); p.display_user_path = (gchar *)user;
-    access_create_lease(&p, "personal"); j = access_test_job(&p, "repository.recovery");
+    grant_test_lease(&p, "personal"); j = access_test_job(&p, "repository.recovery");
     GVariantBuilder changed, invalidated;
     g_variant_builder_init(&changed, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&changed, "{sv}", "Display", g_variant_new("(so)", "", "/"));
@@ -283,7 +479,7 @@ static void display_lease_revocation(void)
     g_hash_table_remove(access_session_revisions, user);
     g_hash_table_insert(access_session_revisions, g_strdup(user), g_new0(guint64, 1));
     p = access_pending(":1.1"); p.display_user_path = (gchar *)user;
-    access_create_lease(&p, "personal"); g_assert_false(access_job_valid(j));
+    grant_test_lease(&p, "personal"); g_assert_false(access_job_valid(j));
 }
 static void pending_revocation(void)
 {
@@ -326,7 +522,7 @@ static void stale_session_failure(void)
     reset_access();
     Pending status = access_pending(":1.1"); status.op = "access.status";
     Pending unlock = access_pending(status.sender);
-    access_create_lease(&unlock, "system");
+    grant_test_lease(&unlock, "system");
     access_revoke_failed_sender(&status);
     g_assert_true(g_hash_table_contains(access_leases, status.sender));
     Pending current = access_pending(status.sender);
@@ -360,39 +556,71 @@ static void pending_bound_session(void)
 static void lease_scope_and_expiry(void)
 {
     reset_access(); if (!prepare_policy()) return;
-    Pending p = access_pending(":1.1"); access_create_lease(&p, "personal");
+    Pending p = access_pending(":1.1"); grant_test_lease(&p, "personal");
     AccessLease *lease = access_lease_for(p.sender, 1000); g_assert_nonnull(lease);
     g_assert_null(access_lease_for(p.sender, 1001)); g_assert_null(access_lease_for(":1.2", 1000));
     Job *j = access_test_job(&p, "vault.open"); g_assert_true(access_job_valid(j));
     lease->expires = g_get_monotonic_time() - 1; g_assert_false(access_job_valid(j));
-    p = access_pending(":1.1"); access_create_lease(&p, "personal");
+    p = access_pending(":1.1"); grant_test_lease(&p, "personal");
     g_assert_nonnull(access_lease_for(p.sender, 1000)); g_assert_false(access_job_valid(j));
     JsonObject *store = access_store_load(NULL); g_assert_true(access_store_change(store, "alice", FALSE, 0, NULL));
     g_assert_true(access_store_save(store, NULL)); json_object_unref(store);
     g_assert_null(access_lease_for(p.sender, 1000));
 }
+static void standalone_task_authority(void)
+{
+    reset_access();
+    Pending owner = access_pending(":1.240");
+    Pending other = access_pending(":1.241");
+    g_autofree gchar *offer = task_issue(owner.uid, owner.session_path, owner.session_revision, owner.display_user_path, owner.display_revision,
+        "saved-vault", NULL, NULL, FALSE);
+    g_assert_nonnull(offer);
+    g_assert_cmpuint(strlen(offer), ==, 32);
+    g_assert_null(strstr(offer, "saved"));
+    g_assert_nonnull(task_lookup(offer, &owner, FALSE));
+    g_assert_null(task_lookup(offer, &owner, TRUE));
+
+    g_autofree gchar *ticket = task_issue(owner.uid, owner.session_path, owner.session_revision, owner.display_user_path, owner.display_revision,
+        "saved-vault", owner.sender, "revision-of-vault", FALSE);
+    g_assert_nonnull(task_lookup(ticket, &owner, TRUE));
+    g_assert_null(task_lookup(ticket, &other, TRUE));
+    other.uid = owner.uid + 1;
+    g_assert_null(task_lookup(offer, &other, FALSE));
+    access_revoke_session(owner.session_path);
+    g_assert_null(task_lookup(offer, &owner, FALSE));
+    g_assert_null(task_lookup(ticket, &owner, TRUE));
+
+    const gchar *requests[] = {"task.open", "task.backup"};
+    for (guint i = 0; i < G_N_ELEMENTS(requests); i++) {
+        g_autoptr(JsonObject) params = json_object_new();
+        json_object_set_string_member(params, "id", "saved");
+        g_assert_true(task_arguments(params, requests[i]));
+        json_object_set_string_member(params, "swap_policy", "ignore");
+        g_assert_false(task_arguments(params, requests[i]));
+    }
+}
 static void recovery_result_lifetime(void)
 {
     reset_access(); if (!prepare_policy()) return;
     Pending p = access_pending(":1.1"), other = access_pending(":1.2");
-    access_create_lease(&p, "personal"); access_create_lease(&other, "personal");
+    grant_test_lease(&p, "personal"); grant_test_lease(&other, "personal");
     Job *j = access_test_job(&p, "repository.recovery");
     j->result = access_success(json_object_new());
     g_assert_true(access_result_visible(j, &p)); g_assert_false(access_result_visible(j, &other));
     Job *routine = access_test_job(&p, "repository.files");
-    g_assert_true(access_result_visible(routine, &other));
+    g_assert_false(access_result_visible(routine, &other));
     access_revoke_sender(p.sender); g_assert_false(access_job_valid(j));
     g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(json_node_get_object(j->result), "error"), "code"), ==, "AUTH_REVOKED");
     /* Late completion after lock is scrubbed, and a later unlock cannot resurrect it. */
     json_node_unref(j->result); j->result = access_success(json_object_new());
     access_protect_result(j);
-    p = access_pending(":1.1"); access_create_lease(&p, "personal");
+    p = access_pending(":1.1"); grant_test_lease(&p, "personal");
     g_assert_false(access_result_visible(j, &p));
-    g_assert_true(access_result_visible(routine, &p));
-    g_assert_true(access_result_visible(routine, &other));
+    g_assert_false(access_result_visible(routine, &p));
+    g_assert_false(access_result_visible(routine, &other));
     access_revoke_session(p.session_path);
     g_hash_table_remove(access_session_revisions, p.session_path);
-    p = access_pending(":1.1"); access_create_lease(&p, "personal");
+    p = access_pending(":1.1"); grant_test_lease(&p, "personal");
     g_assert_false(access_job_valid(j));
 }
 static void signal_revocation_and_bounded_tracking(void)
@@ -408,7 +636,7 @@ static void signal_revocation_and_bounded_tracking(void)
         g_assert_false(access_pending_current(&p));
     }
     p = access_pending(":1.1");
-    access_create_lease(&p, "system");
+    grant_test_lease(&p, "system");
     p = access_pending(":1.1");
     v = g_variant_ref_sink(g_variant_new("(q)", 1));
     access_signal(NULL, NULL, NULL, "org.freedesktop.PolicyKit1.Authority", "Changed", v, NULL); g_variant_unref(v);
@@ -417,7 +645,7 @@ static void signal_revocation_and_bounded_tracking(void)
     GVariant *policy_changes[] = { g_variant_new("(q)", 0), g_variant_new("(q)", 2), g_variant_new("()") };
     for (guint i = 0; i < G_N_ELEMENTS(policy_changes); i++) {
         p = access_pending(":1.1");
-        access_create_lease(&p, "system");
+        grant_test_lease(&p, "system");
         p = access_pending(":1.1");
         v = g_variant_ref_sink(policy_changes[i]);
         access_signal(NULL, NULL, NULL, "org.freedesktop.PolicyKit1.Authority", "Changed", v, NULL); g_variant_unref(v);
@@ -478,9 +706,14 @@ int main(int argc, char **argv)
     test_access_path = g_build_filename(test_directory, "access.json", NULL);
     test_passwd_path = g_build_filename(test_directory, "passwd", NULL);
     test_defs_path = g_build_filename(test_directory, "login.defs", NULL);
+    g_test_add_func("/daemon/restore-cancel-commit-boundary", cancelled_restore_commit_boundary);
+    g_test_add_func("/daemon/removal-cancel-commit-boundary", cancelled_removal_commit_boundary);
+    g_test_add_func("/daemon/private-credential-dbus", private_credential_dbus);
+    g_test_add_func("/daemon/private-vault-credential", private_credential_packet);
     g_test_add_func("/daemon/identity-overrides", identity_overrides);
     g_test_add_func("/daemon/request-and-authorization", valid_request);
     g_test_add_func("/daemon/bounded-request", bounded_request);
+    g_test_add_func("/daemon/standalone-task-authority", standalone_task_authority);
     g_test_add_func("/daemon/session-allowlist", session_allowlist);
     g_test_add_func("/daemon/access/session-binding-and-safety-events", session_binding_and_safety_events);
     g_test_add_func("/daemon/access/genuine-user-session-classes", genuine_user_session_classes);

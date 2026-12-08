@@ -8,6 +8,9 @@ trap 'rm -rf -- "$TEST_ROOT"' EXIT
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 source "$PROJECT_ROOT/lib/octovault/common.sh"
 source "$PROJECT_ROOT/lib/octovault/backup.sh"
+make -s -C "$PROJECT_ROOT" build/restore-target
+# shellcheck disable=SC2034 # Read by the sourced backup adapter.
+OV_RESTORE_TARGET_HELPER="$PROJECT_ROOT/build/restore-target"
 OV_ROOT="$TEST_ROOT/state"
 OV_RUNTIME_ROOT="$TEST_ROOT/runtime"
 OV_UID=$(id -u)
@@ -65,6 +68,14 @@ password=$(jq -r .data.RESTIC_PASSWORD <<<"$recovery")
 if grep -rF -- "$password" "$OV_ROOT/repositories" "$OV_ROOT/destinations" >/dev/null; then printf 'Secret leaked into a public record.\n' >&2; exit 1; fi
 printf 'Hello encrypted backup\n' >"$TEST_ROOT/source dir/document.txt"
 printf 'not backed up\n' >"$TEST_ROOT/source dir/excluded.tmp"
+snapshot_source="$TEST_ROOT/source dir"
+mkdir -p "$snapshot_source/review[1]/nested" "$snapshot_source/review1"
+printf 'The clicked file\n' >"$snapshot_source/quote[1].txt"
+printf 'The character-class match\n' >"$snapshot_source/quote1.txt"
+printf 'Same basename in a different folder\n' >"$snapshot_source/review1/quote[1].txt"
+printf 'A child of the clicked folder\n' >"$snapshot_source/review[1]/nested/document.txt"
+unusual_name=$'draft*?\\copy\n'
+printf 'Literal wildcards, backslash and trailing newline\n' >"$snapshot_source/$unusual_name"
 chmod 0640 "$TEST_ROOT/source dir/document.txt"
 if (( EUID == 0 )); then
     if ! chown 12345:12346 "$TEST_ROOT/source dir/document.txt" 2>/dev/null; then
@@ -91,13 +102,65 @@ assert_json "$files" '.ok and any(.data[]; .name == "document.txt") and (any(.da
 assert_json "$(request repository.find "{\"id\":\"$repository_id\",\"pattern\":\"document.txt\"}")" '.ok'
 assert_json "$(request repository.diff "{\"id\":\"$repository_id\",\"snapshot_a\":\"$snapshot_id\",\"snapshot_b\":\"$snapshot_id\"}")" '.ok'
 restore="$TEST_ROOT/restored"
-assert_json "$(request repository.restore "$(jq -n --arg id "$repository_id" --arg target "$restore" '{id:$id,target:$target,snapshot:"latest",overwrite:"never"}')")" '.ok'
+assert_json "$(request repository.restore "$(jq -n --arg id "$repository_id" --arg target "$restore" --arg snap "$snapshot_id" '{id:$id,target:$target,snapshot:$snap,restore_scope:"entire",location:"alternate",overwrite:"never"}')")" '.ok'
 cmp "$TEST_ROOT/source dir/document.txt" "$restore$TEST_ROOT/source dir/document.txt"
 [[ $(stat -c %a "$restore$TEST_ROOT/source dir/document.txt") == 640 ]]
 [[ $(stat -c '%u:%g' "$restore$TEST_ROOT/source dir/document.txt") == "$(stat -c '%u:%g' "$TEST_ROOT/source dir/document.txt")" ]]
 [[ $(readlink "$restore$TEST_ROOT/source dir/symlink.txt") == document.txt ]]
 [[ $(stat -c %i "$restore$TEST_ROOT/source dir/document.txt") == "$(stat -c %i "$restore$TEST_ROOT/source dir/hardlink.txt")" ]]
 [[ ! -e "$restore$TEST_ROOT/source dir/excluded.tmp" ]]
+
+printf 'Testing clicked snapshot files and folders and Advanced include patterns...\n'
+restore_snapshot_row() {
+    local path=$1 target=$2 params
+    params=$(jq -ec --arg path "$path" --arg id "$repository_id" --arg snapshot "$snapshot_id" --arg target "$target" '
+        first(.data[] | select(.path == $path)) |
+        {id:$id,snapshot:$snapshot,target:$target,location:"alternate",restore_scope:"selection",overwrite:"never",literal_paths:[.path]}' <<<"$files")
+    assert_json "$(request repository.restore "$params")" '.ok'
+}
+if [[ ${CI:-false} == true || -n ${DISPLAY:-} ]]; then
+    # Feed the real listing into GTK and submit the request emitted by the row's
+    # Restore button. Failure to capture it must fail the packaging test.
+    jq --arg repository "$repository_id" --arg snapshot "$snapshot_id" --arg path "$snapshot_source/quote[1].txt" \
+        --arg target "$TEST_ROOT/clicked-file" '{repository:$repository,snapshot:$snapshot,path:$path,target:$target,files:.data}' \
+        <<<"$files" >"$TEST_ROOT/browser-fixture.json"
+    OCTOVAULT_RESTORE_FIXTURE="$TEST_ROOT/browser-fixture.json" OCTOVAULT_RESTORE_REQUEST="$TEST_ROOT/captured-request.json" \
+        bash "$PROJECT_ROOT/tests/test-ui.sh" -p /ui/native-snapshot-item-restore
+    params=$(jq -ce 'select(type == "object")' "$TEST_ROOT/captured-request.json")
+    assert_json "$(request repository.restore "$params")" '.ok'
+else
+    restore_snapshot_row "$snapshot_source/quote[1].txt" "$TEST_ROOT/clicked-file"
+fi
+clicked="$TEST_ROOT/clicked-file$snapshot_source"
+cmp "$snapshot_source/quote[1].txt" "$clicked/quote[1].txt"
+[[ ! -e "$clicked/quote1.txt" && ! -e "$clicked/review1" && ! -e "$clicked/document.txt" ]]
+
+restore_snapshot_row "$snapshot_source/review[1]" "$TEST_ROOT/clicked-folder"
+clicked="$TEST_ROOT/clicked-folder$snapshot_source"
+cmp "$snapshot_source/review[1]/nested/document.txt" "$clicked/review[1]/nested/document.txt"
+[[ ! -e "$clicked/review1" && ! -e "$clicked/document.txt" ]]
+
+restore_snapshot_row "$snapshot_source/$unusual_name" "$TEST_ROOT/clicked-unusual"
+clicked="$TEST_ROOT/clicked-unusual$snapshot_source"
+cmp "$snapshot_source/$unusual_name" "$clicked/$unusual_name"
+[[ ! -e "$clicked/document.txt" ]]
+
+advanced="$TEST_ROOT/advanced-restore"
+params=$(jq -n --arg id "$repository_id" --arg snapshot "$snapshot_id" --arg target "$advanced" \
+    --arg pattern "$snapshot_source/quote[1].txt" '{id:$id,snapshot:$snapshot,target:$target,location:"alternate",restore_scope:"patterns",overwrite:"never",include:[$pattern]}')
+assert_json "$(request repository.restore "$params")" '.ok'
+cmp "$snapshot_source/quote1.txt" "$advanced$snapshot_source/quote1.txt"
+[[ ! -e "$advanced$snapshot_source/quote[1].txt" && ! -e "$advanced$snapshot_source/document.txt" ]]
+
+invalid_target="$TEST_ROOT/invalid-selection"
+params=$(jq -n --arg id "$repository_id" --arg snapshot "$snapshot_id" --arg target "$invalid_target" \
+    '{id:$id,snapshot:$snapshot,target:$target,location:"alternate",restore_scope:"selection",literal_paths:[]}')
+expect_error invalid_selection repository.restore "$params"
+expect_error invalid_selection repository.restore "$(jq --arg path "$snapshot_source/quote[1].txt" \
+    '.literal_paths = [$path] | .include = ["*.txt"]' <<<"$params")"
+expect_error selection_required repository.restore "$(jq 'del(.restore_scope,.literal_paths)' <<<"$params")"
+[[ ! -e "$invalid_target" ]]
+
 assert_json "$(request repository.check "{\"id\":\"$repository_id\",\"read_data\":true}")" '.ok and .data.successful and .data.read_data'
 assert_json "$(request repository.stats "{\"id\":\"$repository_id\"}")" '.ok and .data.total_size > 0'
 assert_json "$(request repository.forget "{\"id\":\"$repository_id\",\"keep_daily\":1}")" '.ok'
@@ -105,6 +168,10 @@ expect_error retention_required repository.forget "{\"id\":\"$repository_id\",\"
 expect_error invalid_snapshot repository.restore "{\"id\":\"$repository_id\",\"snapshot\":\"--delete\",\"target\":\"$restore\"}"
 expect_error in_use destination.remove "{\"id\":\"$destination_id\"}"
 expect_error in_use repository.remove "{\"id\":\"$repository_id\"}"
+
+# shellcheck source=tests/recovery-snapshots.sh
+source "$PROJECT_ROOT/tests/recovery-snapshots.sh"
+test_fresh_recovery
 
 printf 'Testing repository copy and password changes with portable recovery...\n'
 copy_repository=$(request repository.create "$(jq -n --arg id "$destination_id" '{name:"Copy",destination_id:$id,path:"copy"}')")

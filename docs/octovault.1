@@ -1,4 +1,4 @@
-.TH OCTOVAULT 1 "December 2026" "OctoVault 1.4.0" "User Commands"
+.TH OCTOVAULT 1 "December 2026" "OctoVault 1.5.0" "User Commands"
 .SH NAME
 octovault \- manage encrypted local vaults and independent backups
 .SH SYNOPSIS
@@ -56,9 +56,12 @@ sync.
 .B diagnostic
 list and get. Private failure summaries are scoped to your account.
 .SH AUTHORIZATION
-Saved metadata and diagnostic reports can be inspected without management
-authorization. Repository data access, record changes, and vault operations
-require authorization even when an operation does not modify data.
+The application lock protects saved inventory, diagnostics, and management.
+New and upgraded accounts use the native administrator prompt by default.
+Settings, Application security offers an additional OctoVault PIN or FIDO2
+key, or explicitly permits opening without an application prompt.
+Changing this policy requires fresh administrator authorization.
+A configured second credential or its recovery code is required to replace it.
 .PP
 A reusable authorization session belongs to the caller UID, its unique bus
 connection, and its actual active, local, unlocked login session. It lasts
@@ -70,8 +73,10 @@ vault or cancel work already running.
 Each CLI invocation has its own bus connection. A standalone access unlock
 command exits and does not authorize subsequent commands or the desktop.
 Normally run the required operation and let the CLI authorize that connection.
-Supported headless or remote operations require fresh administrator approval
-per operation; they do not create a reusable local-session authorization.
+Known vault opens and saved backup runs use scoped operation authorization.
+Remote callers using enhanced application authentication can run supported
+saved tasks with administrator approval. Protected management requires an
+active local session under that policy.
 The CLI starts a PolicyKit terminal agent when needed.
 .PP
 An administrator can enroll a local account for personal access without
@@ -164,13 +169,12 @@ The vault option
 .B --swap-policy secure
 requires verified swap whenever the vault handles keys.
 .SH DESKTOP UNLOCKING
-A saved login unlock policy starts OctoVault's unlock sequence without opening
-the dashboard first. Required operating-system authorization appears before
-vault passphrase or device prompts. Offers after screen unlock and waking
+A saved login unlock policy opens a dedicated dialog for each configured vault.
+The dialog closes after mounting the selected vault. Required operating-system
+approval is scoped to the mount. The application's dashboard stays locked. Offers after screen unlock and waking
 from sleep are independently selectable. Already open vaults are skipped.
 .PP
-Press Enter in the passphrase field to submit the unlock dialog. Automatic
-requests allow skipping the current vault or cancelling the remaining sequence.
+Press Enter in the passphrase field to submit the unlock dialog. Dismiss a standalone dialog to skip its vault.
 .PP
 Create a passphrase-protected vault first, then choose Add FIDO2 security key
 in its ready dialog or vault menu. The FIDO2 method requires the hmac-secret
@@ -183,13 +187,24 @@ FIDO2 enrollment retains the existing Tomb key and its passphrase. Use that
 passphrase if the hardware is unavailable or reset. After changing the
 passphrase, enroll FIDO2 again. The desktop vault menu offers Add FIDO2
 security key or Replace FIDO2 security key for enrollment.
+Remove FIDO2 security key checks the original vault passphrase and deletes
+the enrolled credential and encrypted passphrase from the current record.
+The Tomb key and passphrase still work. Earlier backups may retain the enrollment.
 .PP
-When creating a vault, Use the key from another vault selects an existing
+Inside the authorized dashboard, Use the key from another vault selects an existing
 compatible encrypted key. Also unlock other vaults using this key applies
 one passphrase entry to the listed matching vaults during the current unlock
 sequence only. For different keys with the same passphrase, explicitly select
 Use this passphrase for the remaining vaults. A failed unlock returns to its
 own prompt. The entry is not a saved group password.
+.SH BACKUP RECOVERY
+Choose Restore files on a backup plan, or Connect existing backup to open a
+Restic repository using its existing credentials. No backup plan or original
+hostname is required. Select a dated snapshot and individual files or folders,
+or explicitly request the entire snapshot. Original location uses recorded
+absolute paths. Another folder preserves the snapshot hierarchy beneath it.
+Keep existing files is the default. Restic 0.16.4 requires explicit overwrite
+approval for original locations and any destination folder that already exists.
 .SH FILES
 .TP
 .B /var/lib/octovault/access.json

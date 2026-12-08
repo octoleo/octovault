@@ -1,16 +1,17 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <gio/gio.h>
+#include <stdarg.h>
 #include <json-glib/json-glib.h>
 static void test_bus_call(GDBusConnection *, const gchar *, const gchar *, const gchar *, const gchar *, GVariant *, const GVariantType *, GDBusCallFlags, gint, GCancellable *, GAsyncReadyCallback, gpointer);
 static GVariant *test_bus_finish(GDBusConnection *, GAsyncResult *, GError **);
 static GVariant *test_bus_call_sync(GDBusConnection *, const gchar *, const gchar *, const gchar *, const gchar *, GVariant *, const GVariantType *, GDBusCallFlags, gint, GCancellable *, GError **);
 static guint test_timeout_add(guint, GSourceFunc, gpointer);
-static gboolean test_spawn(const gchar *, gchar **, gchar **, GSpawnFlags, GSpawnChildSetupFunc, gpointer, GPid *, GError **);
+static GSubprocess *test_start_process(GSubprocessFlags, GError **, const gchar *, ...);
 #define g_dbus_connection_call test_bus_call
 #define g_dbus_connection_call_finish test_bus_finish
 #define g_dbus_connection_call_sync test_bus_call_sync
 #define g_timeout_add test_timeout_add
-#define g_spawn_async test_spawn
+#define g_subprocess_new test_start_process
 #define main observer_main
 #include "../../src/session/main.c"
 #undef main
@@ -18,7 +19,7 @@ static gboolean test_spawn(const gchar *, gchar **, gchar **, GSpawnFlags, GSpaw
 #undef g_dbus_connection_call_finish
 #undef g_dbus_connection_call_sync
 #undef g_timeout_add
-#undef g_spawn_async
+#undef g_subprocess_new
 static GPtrArray *events, *launches;
 static gboolean hold_requests;
 static EventJob *held_job;
@@ -102,12 +103,25 @@ static void run_poll(void) {
     scheduled_poll = NULL; scheduled_data = NULL;
     g_assert_cmpint(callback(data), ==, G_SOURCE_REMOVE);
 }
-static gboolean test_spawn(const gchar *directory, gchar **argv, gchar **environment, GSpawnFlags flags, GSpawnChildSetupFunc setup, gpointer data, GPid *pid, GError **error) {
-    (void)directory; (void)environment; (void)flags; (void)setup; (void)data; (void)pid;
-    g_assert_cmpstr(argv[0], ==, "/usr/bin/octovault-gtk"); g_assert_cmpstr(argv[1], ==, "--unlock");
+static GSubprocess *test_start_process(GSubprocessFlags flags, GError **error, const gchar *program, ...) {
+    g_assert_cmpstr(program, ==, "/usr/libexec/octovault/unlock-prompt");
+    va_list args;
+    va_start(args, program);
+    g_assert_cmpstr(va_arg(args, const gchar *), ==, "--offer");
+    const gchar *offer = va_arg(args, const gchar *);
+    g_assert_cmpuint(strlen(offer), ==, 32);
+    g_assert_null(va_arg(args, const gchar *));
+    va_end(args);
     spawn_attempts++;
-    if (spawn_fails) { g_set_error_literal(error, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED, "Test launch failure"); return FALSE; }
-    g_ptr_array_add(launches, g_strdup(argv[2])); return TRUE;
+    if (spawn_fails) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Test launch failure");
+        return NULL;
+    }
+    g_ptr_array_add(launches, g_strdup(offer));
+    return g_subprocess_new(flags, error, "/bin/true", NULL);
+}
+static void finish_prompts(void) {
+    while (unlock_prompt) g_main_context_iteration(NULL, TRUE);
 }
 static void properties(gboolean active, gboolean locked) {
     GVariantBuilder builder; g_variant_builder_init(&builder, G_VARIANT_TYPE("a{sv}"));
@@ -119,6 +133,7 @@ static void screen(gboolean locked) {
     GVariant *value = g_variant_ref_sink(g_variant_new("(b)", locked)); lock_signal(NULL, NULL, NULL, NULL, NULL, value, NULL); g_variant_unref(value);
 }
 static void reset(void) {
+    finish_prompts();
     g_assert_null(held_job); g_assert_null(scheduled_poll); g_assert_cmpuint(pending_jobs, ==, 0);
     g_assert_true(g_queue_is_empty(&sync_calls));
     g_clear_pointer(&login_session_path, g_free);
@@ -142,11 +157,24 @@ static void lock_sources_are_deduplicated(void) {
 }
 static void requests_wait_and_launch_once(void) {
     reset(); properties(TRUE, FALSE); screen(TRUE); properties(TRUE, TRUE);
-    g_hash_table_insert(pending_unlock_ids, g_strdup("documents"), NULL); launch_pending_unlocks();
+    g_hash_table_insert(pending_unlock_ids, g_strdup("853a3a3a293944f5a6f98c4fcadabfa3"), NULL); launch_pending_unlocks();
     g_assert_cmpuint(launches->len, ==, 0);
     properties(TRUE, FALSE); screen(FALSE); launch_pending_unlocks();
-    g_assert_cmpuint(launches->len, ==, 1); g_assert_cmpstr(g_ptr_array_index(launches, 0), ==, "documents");
+    g_assert_cmpuint(launches->len, ==, 1); g_assert_cmpstr(g_ptr_array_index(launches, 0), ==, "853a3a3a293944f5a6f98c4fcadabfa3");
     screen(TRUE); g_assert_cmpuint(g_hash_table_size(pending_unlock_ids), ==, 0);
+}
+static void multiple_offers_use_separate_dialogs(void) {
+    reset(); properties(TRUE, FALSE);
+    g_hash_table_insert(pending_unlock_ids, g_strdup("11111111111111111111111111111111"), NULL);
+    g_hash_table_insert(pending_unlock_ids, g_strdup("22222222222222222222222222222222"), NULL);
+    launch_pending_unlocks();
+    g_assert_cmpuint(launches->len, ==, 1);
+    launch_pending_unlocks();
+    g_assert_cmpuint(launches->len, ==, 1);
+    finish_prompts();
+    g_assert_cmpuint(launches->len, ==, 2);
+    g_assert_cmpstr(g_ptr_array_index(launches, 0), !=, g_ptr_array_index(launches, 1));
+    g_assert_cmpuint(g_hash_table_size(pending_unlock_ids), ==, 0);
 }
 static void resume_waits_for_unlock(void) {
     reset(); properties(TRUE, FALSE); screen(TRUE); properties(TRUE, TRUE);
@@ -200,8 +228,8 @@ static void manager_session_follows_graphical_display(void) {
     g_assert_cmpuint(events->len, ==, 1); g_assert_cmpstr(g_ptr_array_index(events, 0), ==, "login");
     g_assert_cmpuint(launches->len, ==, 0);
     respond(g_variant_new("(s)", "login-job"), NULL);
-    respond(g_variant_new("(s)", "{\"state\":\"succeeded\",\"result\":{\"data\":{\"unlock_requests\":[\"documents\"]}}}"), NULL);
-    g_assert_cmpuint(launches->len, ==, 1); g_assert_cmpstr(g_ptr_array_index(launches, 0), ==, "documents");
+    respond(g_variant_new("(s)", "{\"state\":\"succeeded\",\"result\":{\"data\":{\"unlock_requests\":[\"853a3a3a293944f5a6f98c4fcadabfa3\"]}}}"), NULL);
+    g_assert_cmpuint(launches->len, ==, 1); g_assert_cmpstr(g_ptr_array_index(launches, 0), ==, "853a3a3a293944f5a6f98c4fcadabfa3");
     expect_sync("GetAll", "/org/freedesktop/login1/session/desktop", session_reply("wayland", "user", getuid(), TRUE, FALSE));
     refresh_session_state(NULL);
     g_assert_true(g_queue_is_empty(&sync_calls)); g_assert_cmpuint(events->len, ==, 1); g_assert_cmpuint(launches->len, ==, 1);
@@ -250,13 +278,13 @@ static void login_submission_failure_retries(void) {
     g_assert_cmpstr(g_ptr_array_index(events, 2), ==, "login");
     g_assert_false(login_retry);
     respond(g_variant_new("(s)", "retried-login-job"), NULL);
-    respond(g_variant_new("(s)", "{\"state\":\"succeeded\",\"result\":{\"data\":{\"unlock_requests\":[\"documents\"]}}}"), NULL);
+    respond(g_variant_new("(s)", "{\"state\":\"succeeded\",\"result\":{\"data\":{\"unlock_requests\":[\"853a3a3a293944f5a6f98c4fcadabfa3\"]}}}"), NULL);
     g_assert_true(login_offered); g_assert_cmpuint(launches->len, ==, 1);
     properties(TRUE, FALSE); g_assert_cmpuint(events->len, ==, 3); g_assert_cmpuint(launches->len, ==, 1);
 }
 static void failed_prompt_launch_retries(void) {
     reset(); properties(TRUE, FALSE);
-    g_hash_table_insert(pending_unlock_ids, g_strdup("documents"), NULL);
+    g_hash_table_insert(pending_unlock_ids, g_strdup("853a3a3a293944f5a6f98c4fcadabfa3"), NULL);
     spawn_fails = TRUE;
     g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*Could not display the vault unlock prompt*");
     launch_pending_unlocks(); g_test_assert_expected_messages();
@@ -283,11 +311,11 @@ static void delayed_login_job_keeps_unlock_offer(void) {
     respond(NULL, "org.freedesktop.DBus.Error.NoReply"); g_test_assert_expected_messages();
     g_assert_cmpuint(pending_jobs, ==, 1); g_assert_cmpuint(launches->len, ==, 0);
     run_poll();
-    respond(g_variant_new("(s)", "{\"state\":\"succeeded\",\"result\":{\"data\":{\"unlock_requests\":[\"documents\"]}}}"), NULL);
+    respond(g_variant_new("(s)", "{\"state\":\"succeeded\",\"result\":{\"data\":{\"unlock_requests\":[\"853a3a3a293944f5a6f98c4fcadabfa3\"]}}}"), NULL);
     g_assert_cmpuint(pending_jobs, ==, 0); g_assert_null(scheduled_poll);
     properties(TRUE, FALSE);
     g_assert_cmpuint(events->len, ==, 1); g_assert_cmpuint(launches->len, ==, 1);
-    g_assert_cmpstr(g_ptr_array_index(launches, 0), ==, "documents");
+    g_assert_cmpstr(g_ptr_array_index(launches, 0), ==, "853a3a3a293944f5a6f98c4fcadabfa3");
 }
 static void idle_jobs_are_coalesced_until_completion(void) {
     reset(); hold_requests = TRUE;
@@ -394,6 +422,7 @@ static void event_deadlines_still_release_shutdown(void) {
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL); events = g_ptr_array_new_with_free_func(g_free); launches = g_ptr_array_new_with_free_func(g_free);
     pending_unlock_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_test_add_func("/session/multiple-offers-one-dialog", multiple_offers_use_separate_dialogs);
     g_test_add_func("/session/login-waits-for-desktop", login_waits_for_desktop);
     g_test_add_func("/session/lock-source-deduplication", lock_sources_are_deduplicated);
     g_test_add_func("/session/unlock-request-gating", requests_wait_and_launch_once);

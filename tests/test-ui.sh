@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Most contracts can also run without a display. Xvfb exercises the native
-# login flow, including the management grant and the two vault password forms.
+# dashboard lock, status transitions, and protection against late callbacks.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
@@ -9,6 +9,8 @@ trap 'rm -rf "$work"' EXIT
 read -r -a cflags <<<"$(pkg-config --cflags gtk4 libadwaita-1 json-glib-1.0 gio-2.0)"
 read -r -a libs <<<"$(pkg-config --libs gtk4 libadwaita-1 json-glib-1.0 gio-2.0)"
 cc -std=c11 -Wall -Wextra -Werror -Isrc/ui "${cflags[@]}" src/ui/test-contract.c src/service/client.c -o "$work/test-ui" "${libs[@]}"
+cc -std=c11 -Wall -Wextra -Werror "${cflags[@]}" src/ui/test-standalone-unlock.c src/service/client.c -o "$work/test-standalone" "${libs[@]}"
+G_DEBUG=fatal-criticals "$work/test-standalone"
 if command -v xvfb-run >/dev/null && command -v dbus-run-session >/dev/null; then
     xvfb-run -a dbus-run-session -- env OCTOVAULT_NATIVE_AUTH_TEST=1 GTK_A11Y=none GSK_RENDERER=cairo G_DEBUG=fatal-criticals \
         DBUS_SYSTEM_BUS_ADDRESS="unix:path=$work/no-system-bus" "$work/test-ui" "$@"

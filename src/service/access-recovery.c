@@ -69,17 +69,18 @@ static gboolean access_recovery_file_secure(const struct stat *metadata)
         metadata->st_nlink == 1 && metadata->st_size > 0 && metadata->st_size <= OV_ACCESS_RECOVERY_LIMIT;
 }
 
-/* Returns only the linked destination ID when requested. No credential field
- * leaves this helper, and raw metadata is never printed or retained. */
-static gboolean access_recovery_record(int directory, const gchar *id, guint32 uid, gchar **destination_id)
+/* Shared reader for root-owned records. Callers choose which fields may leave
+ * the service. The file is bounded, opened without following links, and its
+ * internal identity must match the authenticated account namespace and ID. */
+static JsonObject *access_read_record(int directory, const gchar *id, guint32 uid, gchar **digest)
 {
-    if (!access_recovery_id(id)) return FALSE;
+    if (!access_recovery_id(id)) return NULL;
     gchar *filename = g_strconcat(id, ".json", NULL);
     int descriptor = openat(directory, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     g_free(filename);
-    if (descriptor < 0) return FALSE;
+    if (descriptor < 0) return NULL;
     struct stat metadata;
-    if (fstat(descriptor, &metadata) < 0 || !access_recovery_file_secure(&metadata)) { close(descriptor); return FALSE; }
+    if (fstat(descriptor, &metadata) < 0 || !access_recovery_file_secure(&metadata)) { close(descriptor); return NULL; }
     GString *content = g_string_sized_new((gsize)metadata.st_size);
     gchar buffer[4096];
     ssize_t count;
@@ -90,29 +91,39 @@ static gboolean access_recovery_record(int directory, const gchar *id, guint32 u
     }
     access_recovery_wipe(buffer, sizeof(buffer)); close(descriptor);
     JsonParser *parser = json_parser_new();
-    gboolean allowed = FALSE;
+    JsonObject *result = NULL;
     if (count == 0 && json_parser_load_from_data(parser, content->str, content->len, NULL)) {
         JsonNode *root = json_parser_get_root(parser);
         if (JSON_NODE_HOLDS_OBJECT(root)) {
             JsonObject *record = json_node_get_object(root);
             JsonNode *schema = json_object_get_member(record, "schema_version");
             JsonNode *name = json_object_get_member(record, "id");
-            JsonNode *scope = json_object_get_member(record, "execution_scope");
             JsonNode *owner = json_object_get_member(record, "owner_uid");
-            allowed = schema && JSON_NODE_HOLDS_VALUE(schema) && json_node_get_value_type(schema) == G_TYPE_INT64 && json_node_get_int(schema) == 1 &&
-                name && JSON_NODE_HOLDS_VALUE(name) && json_node_get_value_type(name) == G_TYPE_STRING && !strcmp(json_node_get_string(name), id) &&
-                scope && JSON_NODE_HOLDS_VALUE(scope) && json_node_get_value_type(scope) == G_TYPE_STRING && !strcmp(json_node_get_string(scope), "personal");
-            if (allowed && owner) allowed = JSON_NODE_HOLDS_VALUE(owner) && json_node_get_value_type(owner) == G_TYPE_INT64 && json_node_get_int(owner) == uid;
-            if (allowed && destination_id) {
-                JsonNode *destination = json_object_get_member(record, "destination_id");
-                allowed = destination && JSON_NODE_HOLDS_VALUE(destination) && json_node_get_value_type(destination) == G_TYPE_STRING &&
-                    access_recovery_id(json_node_get_string(destination));
-                if (allowed) *destination_id = g_strdup(json_node_get_string(destination));
-            }
+            if (schema && json_node_get_value_type(schema) == G_TYPE_INT64 && json_node_get_int(schema) == 1 &&
+                name && json_node_get_value_type(name) == G_TYPE_STRING && !strcmp(json_node_get_string(name), id) &&
+                (!owner || (json_node_get_value_type(owner) == G_TYPE_INT64 && json_node_get_int(owner) == uid)))
+                result = json_object_ref(record);
         }
     }
+    if (result && digest) *digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256, (const guchar *)content->str, content->len);
     access_recovery_wipe(content->str, content->len);
     g_string_free(content, TRUE); g_object_unref(parser);
+    return result;
+}
+
+static gboolean access_recovery_record(int directory, const gchar *id, guint32 uid, gchar **destination_id)
+{
+    JsonObject *record = access_read_record(directory, id, uid, NULL);
+    if (!record) return FALSE;
+    JsonNode *scope = json_object_get_member(record, "execution_scope");
+    gboolean allowed = scope && json_node_get_value_type(scope) == G_TYPE_STRING && !strcmp(json_node_get_string(scope), "personal");
+    if (allowed && destination_id) {
+        JsonNode *destination = json_object_get_member(record, "destination_id");
+        allowed = destination && json_node_get_value_type(destination) == G_TYPE_STRING &&
+            access_recovery_id(json_node_get_string(destination));
+        if (allowed) *destination_id = g_strdup(json_node_get_string(destination));
+    }
+    json_object_unref(record);
     return allowed;
 }
 

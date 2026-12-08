@@ -1,5 +1,10 @@
 # Recovery and portability
 
+
+## Application PIN or security key
+
+If the application PIN is forgotten or the enrolled security key is unavailable, choose **Recover application access…** at the extra-credential prompt. Approve the change with an administrator account and enter the application recovery code saved during enrollment. After recovery, unlock OctoVault with administrator authentication and configure a new PIN or key in **Settings → Application security…**. Save the newly issued code separately from the computer. Application recovery changes how the dashboard opens. Each vault and backup repository retains its own decryption credentials.
+
 ## Before a failure
 
 Save each repository's recovery information outside this computer. Preserve the repository address, endpoint and bucket or server path, region when applicable, remote credentials, SSH private key and its passphrase when applicable, trusted server fingerprint, and repository encryption password. A backup password and its remote access key have different purposes; both may be needed.
@@ -41,13 +46,19 @@ Older versions displayed “Existing recovery material has been retained” for 
 
 FIDO2 unlocking requires a device that advertises the `hmac-secret` extension. Register a dedicated OctoVault credential on the device; an existing SSH credential is not a Tomb decryption key. OpenPGP and FIDO2 are separate methods, and a FIDO-only key cannot pass an OpenPGP detection check.
 
-FIDO2 enrollment protects the existing Tomb key passphrase with a hardware-derived secret. It retains the original encrypted Tomb key and passphrase as an independent way to unlock. If the device is missing, has been reset, or cannot complete a PIN/touch request, choose **Use the recovery passphrase instead** in the unlock dialog. Use **Replace FIDO2 security key…** in the vault menu to enroll a replacement device. Changing the passphrase requires enrolling FIDO2 again so it can protect the current value.
+FIDO2 enrollment protects the existing Tomb key passphrase with a hardware-derived secret. It retains the original encrypted Tomb key and passphrase as an independent way to unlock. If the device is missing, has been reset, or cannot complete a PIN/touch request, choose **Use the recovery passphrase instead** in the unlock dialog. Use **Replace FIDO2 security key…** in the vault menu to enroll a replacement device. To retire a lost or replaced key, choose **Remove FIDO2 security key…** and enter the original vault passphrase. OctoVault checks it against the current Tomb key before deleting the enrollment and its encrypted passphrase from the current record. Earlier backups may contain the old enrollment. Changing the passphrase requires enrolling FIDO2 again so it can protect the current value.
 
 Keep the encrypted container, its Tomb key or carrier, and the original passphrase available for recovery. Hardware enrollment does not make the device a copy of the container or Tomb key. Moving a vault to another computer can use the normal Tomb passphrase path without the original computer's FIDO2 enrollment metadata.
 
 ## Restore on another computer
 
-Install OctoVault and its dependencies. Obtain management authorization or have an administrator grant your local account personal access. Recreate the destination using the saved remote credentials, then import the existing repository with its saved repository password. List snapshots, choose files, and restore into a new empty directory. Check the restored contents and ownership before replacing existing files. This process does not require the original machine's encrypted credential store.
+Open OctoVault and choose **Connect existing backup…**. Select or add the storage destination, enter the path of the existing Restic repository and its saved credentials, and connect. The snapshot list includes backups from the original computer. An existing installation can also use **Restore files…** on a backup plan. Connecting for recovery leaves the repository and backup schedules unchanged.
+
+Choose the dated snapshot for the source computer and paths you need. Select files and folders across directories, restore a dated search match, or choose **Restore entire snapshot**. A file or folder selection is literal, including brackets and wildcards in its name. Review the output paths and overwrite choice before starting. **Restore to original location** puts the data back at its recorded absolute paths. **Restore to another folder** keeps the snapshot hierarchy beneath the folder you choose.
+
+If an archived filename is shown with a replacement character (�), Restic’s listing may represent more than one filename with the same text. Select its containing folder or restore the entire snapshot to recover the original filename bytes.
+
+**Keep existing files** is the default. Ubuntu 24.04’s system Restic 0.16.4 can use this option when OctoVault creates a new destination folder. For the original location or any folder that already exists, select **Overwrite existing files** to approve the restore. Ubuntu 26.04’s system Restic also supports **Keep existing files** in an existing folder and the native **if-newer** and **if-changed** policies. Restic verifies the files it restores.
 
 Personal repositories and their destinations and plans must all use personal scope. Personal restore runs as your account and can write only where that account is allowed; it cannot restore arbitrary system ownership. Restoring protected system files requires an administrator-managed repository and system authorization. Existing personal records keep their scope even when operated from a management session.
 

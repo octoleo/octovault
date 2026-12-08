@@ -46,7 +46,7 @@ static void usage(void)
          "Use access status to inspect permissions; access grant|revoke --user LOGIN changes personal access.\n"
          "Approved personal access is used automatically. Use --system for administrator-managed resources.\n"
          "Authorization belongs to this command's connection and ends when it exits.\n"
-         "Repeat --source, --exclude, --include or --close-on for array values.\n"
+         "Repeat --source, --exclude, --include, --literal-path or --close-on for array values.\n"
          "Boolean options accept true/false, a bare --flag, or --no-flag.\n"
          "Secrets (for example --password or --secret-key) take NO value: they prompt\n"
          "securely on the terminal. Structured requests may supply secrets on stdin.\n"
@@ -70,9 +70,33 @@ static gboolean in_list(const gchar *key, const gchar *const *keys)
 static gboolean is_secret(const gchar *key)
 {
     const gchar *keys[] = { "password", "old_password", "new_password", "access_key", "secret_key", "ssh_private_key",
-        "ssh_passphrase", "rest_username", "rest_password", "session_token", "pin", NULL };
+        "ssh_passphrase", "rest_username", "rest_password", "session_token", "pin", "fido2_pin", "old_pin", "new_pin", "recovery_code", "new_recovery_code", NULL };
     return in_list(key, keys);
 }
+
+static void clear_command_secrets(JsonObject *params)
+{
+    if (!params) return;
+    JsonObjectIter iter;
+    const gchar *key;
+    JsonNode *node;
+    json_object_iter_init(&iter, params);
+    while (json_object_iter_next(&iter, &key, &node))
+        if (is_secret(key) && JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_STRING)
+            wipe((gchar *)json_node_get_string(node));
+}
+
+typedef JsonParser CommandParser;
+static void clear_command_parser(CommandParser *parser)
+{
+    JsonNode *root = json_parser_get_root(parser);
+    if (root && JSON_NODE_HOLDS_OBJECT(root)) {
+        JsonNode *params = json_object_get_member(json_node_get_object(root), "params");
+        if (params && JSON_NODE_HOLDS_OBJECT(params)) clear_command_secrets(json_node_get_object(params));
+    }
+    g_object_unref(parser);
+}
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(CommandParser, clear_command_parser)
 
 static gchar *prompt_secret(const gchar *name, GError **error)
 {
@@ -109,22 +133,36 @@ static gchar *prompt_secret(const gchar *name, GError **error)
 
 static gchar *read_request(const gchar *path, GError **error)
 {
-    FILE *file = !path || g_str_equal(path, "-") ? stdin : fopen(path, "r");
-    if (!file) { g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "Cannot read request: %s", g_strerror(errno)); return NULL; }
-    GString *text = g_string_new(NULL); gchar buffer[4096]; size_t n;
-    while ((n = fread(buffer, 1, sizeof(buffer), file)) > 0) {
-        if (text->len + n > OV_REQUEST_LIMIT) { g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Request exceeds 1 MiB."); break; }
-        g_string_append_len(text, buffer, n);
+    gboolean standard_input = !path || g_str_equal(path, "-");
+    int fd = standard_input ? STDIN_FILENO : open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno), "Cannot read request: %s", g_strerror(errno));
+        return NULL;
     }
-    if (ferror(file) && !*error) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Cannot read request data.");
-    if (file != stdin) fclose(file);
-    if (*error) { wipe(text->str); g_string_free(text, TRUE); return NULL; }
-    JsonParser *parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, text->str, text->len, error) || !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
-        if (!*error) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Request must be a JSON object.");
-        wipe(text->str); g_string_free(text, TRUE); g_object_unref(parser); return NULL;
+    gsize used = 0;
+    char *text = g_malloc(OV_REQUEST_LIMIT + 2);
+    while (!interrupted && used <= OV_REQUEST_LIMIT) {
+        ssize_t n = read(fd, text + used, OV_REQUEST_LIMIT + 1 - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Cannot read request data.");
+        if (n <= 0) break;
+        used += (gsize)n;
     }
-    g_object_unref(parser); return g_string_free(text, FALSE);
+    if (!standard_input) close(fd);
+    text[used] = 0;
+    if (interrupted && !*error) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Request cancelled.");
+    if (used > OV_REQUEST_LIMIT) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Request exceeds 1 MiB.");
+    g_autoptr(CommandParser) parser = json_parser_new();
+    if (!*error && (memchr(text, 0, used) || !json_parser_load_from_data(parser, text, used, NULL) ||
+                    !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))))
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Request must be a valid JSON object.");
+    if (*error) {
+        volatile gchar *bytes = (volatile gchar *)text;
+        for (gsize i = 0; i < used; i++) bytes[i] = 0;
+        g_free(text);
+        return NULL;
+    }
+    return text;
 }
 
 static gchar *make_request(int argc, char **argv, GError **error)
@@ -138,8 +176,8 @@ static gchar *make_request(int argc, char **argv, GError **error)
     if (!in_list(argv[0], groups)) { g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Unknown operation group."); return NULL; }
     JsonObject *params = json_object_new();
     const gchar *boolean_keys[] = { "confirmed", "force", "force_close", "read_data", "dry_run", "one_file_system", "on_battery", "metered", "use_existing_key", "require_token", NULL };
-    const gchar *number_keys[] = { "size_gb", "port", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "boot_delay_sec", "idle_sec", "idle_seconds", "upload_limit", "download_limit", "duration_seconds", NULL };
-    const gchar *array_keys[] = { "sources", "excludes", "include", "close_on", NULL };
+    const gchar *number_keys[] = { "size_gb", "port", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "boot_delay_sec", "idle_sec", "idle_seconds", "upload_limit", "download_limit", "duration_seconds", "page_size", "offset", NULL };
+    const gchar *array_keys[] = { "sources", "excludes", "include", "literal_paths", "close_on", NULL };
     for (int i = 2; i < argc; i++) {
         if (!g_str_has_prefix(argv[i], "--") || strchr(argv[i], '=')) {
             g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Options use --name VALUE; credentials take no value."); break;
@@ -147,6 +185,7 @@ static gchar *make_request(int argc, char **argv, GError **error)
         gchar *key = g_strdup(argv[i] + 2); for (gchar *c = key; *c; c++) if (*c == '-') *c = '_';
         gboolean negative = g_str_has_prefix(key, "no_") && in_list(key + 3, boolean_keys);
         if (negative) memmove(key, key + 3, strlen(key + 3) + 1);
+        if (g_str_equal(key, "literal_path")) { g_free(key); key = g_strdup("literal_paths"); }
         if (g_str_equal(key, "source")) { g_free(key); key = g_strdup("sources"); }
         if (g_str_equal(key, "exclude")) { g_free(key); key = g_strdup("excludes"); }
         if (is_secret(key)) {
@@ -197,13 +236,13 @@ static gchar *make_request(int argc, char **argv, GError **error)
         g_free(key);
         if (*error) break;
     }
-    if (*error) { json_object_unref(params); return NULL; }
+    if (*error) { clear_command_secrets(params); json_object_unref(params); return NULL; }
     gchar *op = g_strdup_printf("%s.%s", argv[0], argv[1]);
     JsonObject *request = json_object_new();
     json_object_set_string_member(request, "op", op); json_object_set_object_member(request, "params", params);
     JsonNode *root = json_node_new(JSON_NODE_OBJECT); json_node_take_object(root, request);
     gchar *encoded = ov_json_encode(root, FALSE);
-    json_node_unref(root); g_free(op); return encoded;
+    clear_command_secrets(params); json_node_unref(root); g_free(op); return encoded;
 }
 
 static GPid start_agent(void)
@@ -377,34 +416,135 @@ static gboolean authorization_required(const GError *error)
     return required;
 }
 
-static gboolean authorize_command(GDBusConnection *bus, gboolean system, GError **error)
+static const gchar *string_field(JsonObject *object, const gchar *key)
 {
-    gboolean personal = FALSE;
-    JsonNode *status = access_result(bus, "{\"op\":\"access.status\",\"params\":{}}", error);
+    JsonNode *value = json_object_get_member(object, key);
+    return value && JSON_NODE_HOLDS_VALUE(value) && json_node_get_value_type(value) == G_TYPE_STRING
+        ? json_node_get_string(value) : "";
+}
+
+/* Only the saved operation and its unlock credential cross this boundary.
+ * Requests that change how the vault is configured still use management. */
+static gboolean route_saved_task(gchar **request, gboolean system)
+{
+    g_autoptr(CommandParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, *request, -1, NULL)) return FALSE;
+    JsonObject *body = json_node_get_object(json_parser_get_root(parser));
+    const gchar *op = string_field(body, "op");
+    gboolean vault = g_str_equal(op, "vault.open");
+    if (!vault && !g_str_equal(op, "backup.run")) return FALSE;
+    JsonNode *node = json_object_get_member(body, "params");
+    if (!node || !JSON_NODE_HOLDS_OBJECT(node)) return FALSE;
+    JsonObject *params = json_node_get_object(node);
+    if (!*string_field(params, "id")) return FALSE;
+    JsonObjectIter iter;
+    const gchar *name;
+    json_object_iter_init(&iter, params);
+    while (json_object_iter_next(&iter, &name, NULL)) {
+        if (!g_str_equal(name, "id") && !(vault && g_str_equal(name, "password"))) return FALSE;
+    }
+    json_object_set_string_member(body, "op", vault ? "task.open" : "task.backup");
+    if (system) json_object_set_boolean_member(params, "system", TRUE);
+    wipe(*request);
+    g_free(*request);
+    *request = ov_json_encode(json_parser_get_root(parser), FALSE);
+    return TRUE;
+}
+
+static JsonNode *verify_command_factor(GDBusConnection *bus, JsonObject *challenge, GError **error)
+{
+    const gchar *kind = string_field(challenge, "factor_required");
+    const gchar *nonce = string_field(challenge, "challenge");
+    gboolean key = g_str_equal(kind, "key");
+    if (!*nonce || (!key && !g_str_equal(kind, "pin"))) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Unrecognized application authentication challenge.");
+        return NULL;
+    }
+    g_autoptr(JsonNode) root = json_node_new(JSON_NODE_OBJECT);
+    JsonObject *body = json_object_new();
+    json_node_take_object(root, body);
+    json_object_set_string_member(body, "op", "access.verify");
+    JsonObject *params = json_object_new();
+    json_object_set_object_member(body, "params", params);
+    json_object_set_string_member(params, "challenge", nonce);
+    g_autofree gchar *pin = prompt_secret(key ? "Security key PIN" : "OctoVault PIN", error);
+    if (!pin) return NULL;
+    if (key) {
+        g_autoptr(JsonNode) device = json_node_new(JSON_NODE_OBJECT);
+        JsonObject *input = json_object_new();
+        json_node_take_object(device, input);
+        json_object_set_string_member(input, "challenge", nonce);
+        json_object_set_string_member(input, "credential", string_field(challenge, "credential"));
+        json_object_set_string_member(input, "pin", pin);
+        g_autofree gchar *encoded = ov_json_encode(device, FALSE);
+        wipe((gchar *)string_field(input, "pin"));
+        wipe(pin);
+        g_autoptr(GSubprocess) proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE,
+            error, "/usr/libexec/octovault/app-key", "assert", NULL);
+        g_autofree gchar *output = NULL;
+        gboolean replied = FALSE;
+        if (proc) {
+            g_printerr("Touch your enrolled OctoVault security key.\n");
+            replied = g_subprocess_communicate_utf8(proc, encoded, request_cancellation, &output, NULL, error);
+            if (!replied) g_subprocess_force_exit(proc);
+        }
+        wipe(encoded);
+        if (!replied) return NULL;
+        g_autoptr(JsonParser) parser = json_parser_new();
+        if (!output || !json_parser_load_from_data(parser, output, -1, error)) return NULL;
+        JsonNode *reply = json_parser_get_root(parser);
+        JsonObject *data = JSON_NODE_HOLDS_OBJECT(reply) ? json_node_get_object(reply) : NULL;
+        JsonNode *assertion = data ? json_object_get_member(data, "assertion") : NULL;
+        if (!g_subprocess_get_successful(proc) || !assertion || !JSON_NODE_HOLDS_OBJECT(assertion)) {
+            const gchar *message = data ? string_field(data, "message") : "";
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                *message ? message : "The security key could not authenticate this request.");
+            return NULL;
+        }
+        json_object_set_member(params, "assertion", json_node_copy(assertion));
+    } else {
+        json_object_set_string_member(params, "pin", pin);
+        wipe(pin);
+    }
+    g_autofree gchar *encoded = ov_json_encode(root, FALSE);
+    if (!key) wipe((gchar *)string_field(params, "pin"));
+    JsonNode *result = access_result(bus, encoded, error);
+    wipe(encoded);
+    return result;
+}
+
+static gboolean authorize_command(GDBusConnection *bus, gboolean system, gboolean dashboard, GError **error)
+{
+    g_autoptr(JsonNode) status = access_result(bus, "{\"op\":\"access.status\",\"params\":{}}", error);
     if (!status) return FALSE;
     JsonObject *object = json_node_get_object(status);
-    if (!status_requires_lease(object)) {
-        /* SSH/headless callers use the service's fixed per-operation policy.
-         * A locked local desktop is still rejected by that same service. */
-        json_node_unref(status); return TRUE;
+    if (!status_requires_lease(object)) return TRUE; /* daemon applies its per-operation headless policy */
+    gboolean personal = json_object_get_boolean_member_with_default(object, "delegated_personal", FALSE);
+    const gchar *scope = system ? "system" : dashboard ? "app" : personal ? "personal" : "system";
+    g_autofree gchar *request = g_strdup_printf("{\"op\":\"access.unlock\",\"params\":{\"scope\":\"%s\"}}", scope);
+    g_autoptr(JsonNode) auth = access_result(bus, request, error);
+    if (!auth) return FALSE;
+    object = json_node_get_object(auth);
+    g_autoptr(JsonNode) verified = NULL;
+    if (*string_field(object, "factor_required")) {
+        verified = verify_command_factor(bus, object, error);
+        if (!verified) return FALSE;
+        object = json_node_get_object(verified);
     }
-    if (!system) {
-        JsonNode *delegated = json_object_has_member(object, "delegated_personal") ? json_object_get_member(object, "delegated_personal") : NULL;
-        personal = delegated && JSON_NODE_HOLDS_VALUE(delegated) &&
-            json_node_get_value_type(delegated) == G_TYPE_BOOLEAN && json_node_get_boolean(delegated);
-    }
-    json_node_unref(status);
-    const gchar *request = personal ? "{\"op\":\"access.unlock\",\"params\":{\"scope\":\"personal\"}}" :
-                                      "{\"op\":\"access.unlock\",\"params\":{\"scope\":\"system\"}}";
-    status = access_result(bus, request, error);
-    if (!status) return FALSE;
-    object = json_node_get_object(status);
-    JsonNode *authorized = json_object_has_member(object, "authorized") ? json_object_get_member(object, "authorized") : NULL;
-    gboolean granted = authorized && JSON_NODE_HOLDS_VALUE(authorized) &&
-        json_node_get_value_type(authorized) == G_TYPE_BOOLEAN && json_node_get_boolean(authorized);
-    if (!granted) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Management authorization is unavailable for this session.");
-    json_node_unref(status);
-    return granted;
+    if (json_object_get_boolean_member_with_default(object, "authorized", FALSE)) return TRUE;
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "OctoVault access is unavailable for this session.");
+    return FALSE;
+}
+
+/* View-only launch policy can authorize these reads without management. */
+static gboolean dashboard_read(const gchar *request)
+{
+    const gchar * const reads[] = { "vault.list", "vault.get", "destination.list", "destination.get",
+        "repository.list", "repository.get", "backup.list", "backup.get", "backup.history", "migration.list",
+        "diagnostic.list", "diagnostic.get", "system.info", "system.secure-swap-status", NULL };
+    g_autoptr(CommandParser) parser = json_parser_new();
+    return json_parser_load_from_data(parser, request, -1, NULL) &&
+        in_list(string_field(json_node_get_object(json_parser_get_root(parser)), "op"), reads);
 }
 
 int main(int argc, char **argv)
@@ -433,6 +573,11 @@ int main(int argc, char **argv)
     GPid agent = start_agent();
     GDBusConnection *bus = ov_client_connect(&error);
     if (!bus) { if (agent) { kill(agent, SIGTERM); waitpid(agent, NULL, 0); } goto failed; }
+    if (job_command && !authorize_command(bus, system, FALSE, &error)) {
+        g_object_unref(bus);
+        if (agent) { kill(agent, SIGTERM); waitpid(agent, NULL, 0); }
+        goto failed;
+    }
     if (job_command) {
         if (g_str_equal(args->pdata[1], "cancel")) {
             gboolean cancelled = ov_client_cancel(bus, args->pdata[2], &error);
@@ -449,12 +594,13 @@ int main(int argc, char **argv)
     request_cancellation = g_cancellable_new();
     g_atomic_int_set(&cancellation_monitor_stop, 0);
     GThread *cancellation_thread = g_thread_new("authorization-cancel", monitor_cancellation, request_cancellation);
-    if (!system || authorize_command(bus, TRUE, &error)) id = submit_command(bus, request, &error);
-    if (!id && !system && authorization_required(error)) {
+    gboolean task = route_saved_task(&request, system);
+    if (task || !system || authorize_command(bus, TRUE, FALSE, &error)) id = submit_command(bus, request, &error);
+    if (!id && !system && !task && authorization_required(error)) {
         /* The service rejected this request before allocating a job. Only
          * this precise condition permits one automatic authorization retry. */
         g_clear_error(&error);
-        if (authorize_command(bus, FALSE, &error)) id = submit_command(bus, request, &error);
+        if (authorize_command(bus, FALSE, dashboard_read(request), &error)) id = submit_command(bus, request, &error);
     }
     if (!id && interrupted) (void)g_dbus_connection_close_sync(bus, NULL, NULL);
     g_atomic_int_set(&cancellation_monitor_stop, 1);

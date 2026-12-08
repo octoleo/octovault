@@ -29,14 +29,14 @@ Download the `.deb` and checksum manifest matching **your Ubuntu release and CPU
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu24.04
-sudo apt install ./octovault_1.4.0_ubuntu24.04_amd64.deb
+sudo apt install ./octovault_1.5.0_ubuntu24.04_amd64.deb
 ```
 
 **Ubuntu 26.04:**
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu26.04
-sudo apt install ./octovault_1.4.0_ubuntu26.04_amd64.deb
+sudo apt install ./octovault_1.5.0_ubuntu26.04_amd64.deb
 ```
 
 APT installs the required encryption, backup, desktop, and system-integration dependencies. The checksum detects damaged or changed downloads; it is not an independent publisher signature. A downloaded Debian package does not enroll the computer into an automatic update repository.
@@ -47,11 +47,13 @@ Launch **OctoVault** from GNOME, or run `octovault-gtk`. Run both interfaces as 
 
 ## Authorization and personal access
 
-Opening the desktop application starts authorization for a working session. **Authorize management** uses the operating system's administrator prompt once for ordinary management operations in that session. Cancelling leaves your saved metadata and diagnostic reports available for inspection. The header shows **Management authorized**, **Personal access**, or **Read-only**. A saved automatic-unlock policy starts this authorization flow when its unlock prompts arrive, so you do not need to open the dashboard first. Ordinary background refreshes do not request administrator approval.
+On first launch after installation or upgrade, unlock OctoVault with the system administrator prompt. The locked window reveals no vaults, backups, or activity. Cancelling returns to that window. Choose **Lock application** to hide the dashboard again. Mounted vaults follow their own close policies.
 
-An administrator can open **Settings → Manage personal access…** to select an eligible local account and grant access without adding it to sudo. The enrolled account can use **Use personal access** without another administrator prompt to work with its own personal vaults and backups. Personal backup and restore processes run as that account, so they cannot read protected system files or restore into locations the account cannot write. Administrator-managed resources and forced vault closure require management authorization. Each grant or revocation requires fresh administrator approval.
+Open **Settings → Application security…** to choose how this account enters OctoVault. The choices are administrator password (default), administrator password plus an OctoVault PIN, administrator password plus an enrolled FIDO2 security key, and opening without an application prompt. Each change requires fresh administrator approval. When adding a PIN or key, save the application recovery code somewhere accessible outside OctoVault. Replacing an existing factor requires that factor or its recovery code. An application security key is enrolled separately from any key used to decrypt a vault.
 
-Authorization belongs to this application connection and its active, local, unlocked login session. It lasts at most eight hours and ends on **End authorization**, application disconnection, desktop lock, logout, suspension, loss of the active session, service restart, access-policy change, revocation, or expiry. Ending authorization prevents new protected operations; it does not close an open vault or cancel work already running. Use the vault's lock action to close it and check its displayed state. Vault passphrases and YubiKey PIN/touch prompts remain separate from operating-system authorization.
+Use **Settings → Manage personal access…** to grant eligible local accounts permission to manage their own personal vaults and backups. The configured application lock still applies. Personal backup and restore processes run under the resource owner's account. Choosing to open the application without a prompt keeps system administration behind its own authorization.
+
+Authorization belongs to the connection and its active, local, unlocked login session. Locking the application or desktop, changing policy, disconnecting, suspending, or reaching the session limit ends dashboard access. The maximum session lifetime is eight hours.
 
 Saved schedules do not need an open management session. Personal schedules still require the owner's administrator-approved personal grant. Revocation prevents future personal scheduled backups; running jobs finish, and saved vault safety-close policies remain in effect. Existing records retain their original execution scope: records created before this feature remain administrator-managed, and granting personal access does not silently convert them. See the [authorization model](docs/authorization.md) for the boundaries.
 
@@ -96,7 +98,7 @@ Choose how the generated key is protected. **Passphrase (encrypted key file)** i
 
 The OpenPGP security key option requires a usable OpenPGP encryption key and its matching public key in your GnuPG keyring. FIDO-only devices, including the Security Key NFC, use the separate FIDO2 option described below. An SSH security-key credential is a signing credential and cannot be selected as a Tomb key file. OctoVault checks the selected key, token when required, and an actual decryption challenge before allocating a new vault. A detected USB device or a public key alone does not establish that you can unlock it. Resolve the specific authentication error before trying creation again.
 
-**FIDO2 security key** supports devices advertising the `hmac-secret` extension, including compatible FIDO-only security keys. Create a passphrase-protected vault, then choose **Add FIDO2 security key…** in its ready dialog or vault menu. The same menu action enrolls an existing passphrase-protected vault. Enter the current vault passphrase and the device's existing FIDO2 PIN, then touch when requested. Enrollment creates a dedicated OctoVault credential and protects an encrypted copy of that passphrase using the device. Your original passphrase remains the recovery method, and your SSH credentials are unchanged. The unlock dialog offers **Use the recovery passphrase instead** when the hardware is unavailable. After changing the passphrase, enroll FIDO2 again. See [FIDO2 recovery](docs/recovery.md#fido2-security-keys).
+**FIDO2 security key** supports devices advertising the `hmac-secret` extension, including compatible FIDO-only security keys. Create a passphrase-protected vault, then choose **Add FIDO2 security key…** in its ready dialog or vault menu. The same menu action enrolls an existing passphrase-protected vault. Enter the current vault passphrase and the device's existing FIDO2 PIN, then touch when requested. Enrollment creates a dedicated OctoVault credential and protects an encrypted copy of that passphrase using the device. Your original passphrase remains the recovery method, and your SSH credentials are unchanged. The unlock dialog offers **Use the recovery passphrase instead** when the hardware is unavailable. Choose **Remove FIDO2 security key…** in the vault menu to remove the encrypted passphrase from the current record. Enter the original vault passphrase to confirm. The existing Tomb key and passphrase still work, and earlier backups may retain the enrollment. After changing the passphrase, enroll FIDO2 again. See [FIDO2 recovery](docs/recovery.md#fido2-security-keys).
 
 **Reuse an existing vault key file** refers to an existing encrypted vault key file or carrier created by Tomb or OctoVault. It does not mean that you already own a YubiKey or an OpenPGP key. Leave it unchecked when creating a new vault using your existing token; OctoVault will create and manage the vault key file for you. When reusing a vault key, OctoVault first checks that it can be decrypted.
 
@@ -106,7 +108,7 @@ OctoVault chooses the folder where the unlocked contents appear automatically. T
 
 Keep a separate recovery copy of the generated key or carrier using **Export key**, together with the passphrase in your password manager. Automatic key management means you do not have to locate the key for everyday unlocking; the passphrase alone cannot recover a vault if its only key copy is lost. Software OpenPGP keys and hardware tokens need their own recovery arrangements.
 
-**Offer to unlock → After desktop login** starts the unlock flow when you sign in, without opening OctoVault yourself. Any required operating-system authorization appears first; configured closed vaults then prompt in sequence. Screen unlock and waking from sleep have their own prompt settings. These offers do not store or guess passphrases, and already open vaults do not need another unlock prompt.
+**Offer to unlock → After desktop login** opens a separate dialog for the configured vault. Enter its vault passphrase or use its configured token. A vault that requires operating-system authorization asks for it for this operation. Closing the dialog leaves the dashboard locked. Screen unlock and resume offers are configured separately. Each standalone prompt covers one vault.
 
 Closing policies are independently selectable for screen lock, logout, sleep, and shutdown. Policies run through the background services even when the application window is closed. A busy vault is reported as busy; force closing is a separate explicit setting because it can terminate applications and lose unsaved work.
 
@@ -148,7 +150,11 @@ Plans can run manually, on a calendar, after boot, while idle, after a configure
 
 For an open-vault plan, back up the accessible plaintext content: Restic encrypts it independently in the repository. For a closed-vault plan, back up the closed encrypted container. Do not copy a changing, mounted container and assume that copy is consistent. Application databases also need their own quiescing or application-consistent export when a consistent transaction boundary matters.
 
-Browse snapshots and files, compare snapshots, search paths, restore into a chosen target, inspect repository statistics, check repository integrity, preview retention, and prune unreferenced data. These data operations require authorization even when they do not modify a repository. Prefer restoring into an empty directory before replacing working files. Personal restores use your account's permissions and cannot restore arbitrary system ownership; administrator-managed restores can preserve ownership with system privileges. Carefully review the destination and overwrite choice. Unregistering a destination, repository, or vault removes its OctoVault record, not the underlying data.
+Choose **Restore files…** on a backup plan. On another computer, use **Connect existing backup…** with the destination and the saved repository credentials. You can recover directly from the original computer’s dated snapshots without creating a plan.
+
+Select files or folders, restore a dated search result, or choose **Restore entire snapshot**. Selecting a path preserves its literal name, including characters such as brackets. Advanced include patterns use Restic’s pattern syntax. Choose the original location or preview the paths under another folder, then review the overwrite setting. Restic verifies the files it restores. Personal recoveries use your account’s filesystem permissions. Administrator-managed recoveries can preserve system ownership. [Recovery instructions](docs/recovery.md#restore-on-another-computer)
+
+The repository menu also offers snapshot comparisons, storage statistics, integrity checks and retention previews. Unregistering a destination, repository or vault removes its OctoVault record and preserves the underlying data.
 
 ## Command line
 
@@ -171,7 +177,7 @@ octovault vault create --name Personal --directory "$HOME" --size-gb 10 --passwo
 
 The command structure is `octovault GROUP ACTION`. Options use `--hyphenated-names`; arrays use repeated `--source`, `--exclude`, `--include`, or `--close-on`. Use the actual record IDs returned by list operations. Secret options such as `--password`, `--secret-key`, and `--ssh-private-key` **take no command-line value**: they prompt without terminal echo. Automated callers can supply a complete JSON request through standard input using `octovault --json request -`. Avoid persisting secret requests in shell history or world-readable files.
 
-The CLI starts authorization automatically when an operation requires it. It uses approved personal access when available; add `--system` to request administrator authorization for administrator-managed resources. For example, `octovault --system schedule sync` synchronizes schedules with system access. The CLI can start a PolicyKit terminal agent when needed; the operating system still decides which account may approve the request. Supported headless or remote operations request fresh administrator approval for each operation, without creating a reusable desktop authorization session.
+The CLI requests application authorization for inventory, diagnostics and configuration. Use `--system` to request administrative scope explicitly. Opening a known vault with `octovault vault open --id ID --password` and running a saved plan with `octovault backup run --id ID` use a single-operation authorization and never open a dashboard session. Headless calls can run supported saved tasks with operating-system approval. Protected management under a PIN or key policy requires an active, unlocked local login session.
 
 `access status` inspects the current connection, `access users` lists eligible local accounts, and `access list` lists personal grants. `access grant --user LOGIN` and `access revoke --user LOGIN` select an account by its actual login name and require fresh administrator approval. `access unlock` and `access lock` affect only the calling connection: a standalone `octovault access unlock` exits immediately and does not authorize later CLI invocations or the desktop application. Normally run the operation you need and let the CLI authorize its own connection.
 

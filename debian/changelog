@@ -1,3 +1,19 @@
+octovault (1.5.0) unstable; urgency=medium
+
+  * Require application authentication before showing vaults, backups,
+    diagnostics, and activity.
+  * Add administrator-managed application PIN and FIDO2 security key options.
+  * Run previously configured vault unlocks and backup plans independently
+    of dashboard access.
+  * Restore a file or folder selected in the snapshot browser by its exact
+    path, including names containing Restic pattern characters.
+  * Add recovery from existing repositories, dated snapshots, multiple paths
+    and original locations, with version-aware overwrite choices.
+  * Allow authorized removal of a vault FIDO2 registration using its original
+    Tomb passphrase. Bind each hardware unlock to its current enrollment.
+
+ -- Vast Development Method <octoleo@users.noreply.github.com>  Tue, 08 Dec 2026 00:10:00 +0200
+
 octovault (1.4.0) unstable; urgency=medium
 
   * Set up RAM-only zram and encrypted disk swap from Settings or the CLI.
