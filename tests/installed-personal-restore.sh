@@ -2,15 +2,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # Exercise the installed systemd service, its actual PAM authorization and its
 # privilege drop on a stock Ubuntu machine with the distribution's system Restic.
+# shellcheck disable=SC2154  # The authorization fixture supplies work and the query response in last.
 test_installed_personal_restore() {
-    local owner=$1 home source target dest repository plan snapshot restore
+    local owner=$1 home source target dest repository plan snapshot restore deadline authenticated
     home=$(getent passwd "$owner" | cut -d: -f6)
     source="$home/stock-vm-recovery.txt"
     target="$work/group-recovery/recovered-from-snapshot"
+    step 'waiting for Polkit to recognize the active local login on the Ubuntu guest'
+    # loginctl activation and Polkit seat notifications finish independently.
+    # Ask the installed service for its noninteractive policy check from the
+    # same D-Bus sender that will make the single interactive sign-in request.
+    deadline=$((SECONDS + 20))
+    while :; do
+        query "$owner" '{"op":"access.status","params":{}}'
+        if jq -e '.response.ok and .response.data.can_request_system' <<<"$last" >/dev/null; then break; fi
+        if (( SECONDS >= deadline )); then
+            jq -c '.response | if .ok then .data | {available,can_request_system,authorized} else .error end' <<<"$last" >&2
+            pkaction --action-id io.vdm.octovault.session --verbose >&2 || true
+            return 1
+        fi
+        sleep 0.2
+    done
     step 'granting personal backup access through the installed service'
     query "$owner" '{"test":"mode","value":"approve"}'
+    authenticated=$(jq -er .authentications <<<"$last")
     query "$owner" '{"op":"access.unlock","params":{"scope":"system"}}'
-    check '.response.ok and .response.data.scope=="system"'
+    check ".response.ok and .response.data.scope==\"system\" and .authentications==($authenticated+1)"
     query "$owner" "$(jq -cn --arg user "$owner" '{op:"access.grant",params:{user:$user}}')"
     check '.response.ok'
     query "$owner" '{"op":"access.unlock","params":{"scope":"personal"}}'
