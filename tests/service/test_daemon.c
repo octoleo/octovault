@@ -5,6 +5,7 @@
 #include <poll.h>
 static gchar *test_directory, *test_access_path, *test_passwd_path, *test_defs_path;
 #define OV_ACCESS_STATE_ROOT test_directory
+#define OV_VAULT_RECORD_OWNER getuid()
 #define OV_ACCESS_PATH test_access_path
 #define OV_ACCESS_PASSWD_PATH test_passwd_path
 #define OV_ACCESS_LOGIN_DEFS_PATH test_defs_path
@@ -573,7 +574,7 @@ static void standalone_task_authority(void)
     Pending owner = access_pending(":1.240");
     Pending other = access_pending(":1.241");
     g_autofree gchar *offer = task_issue(owner.uid, owner.session_path, owner.session_revision, owner.display_user_path, owner.display_revision,
-        "saved-vault", NULL, NULL, FALSE);
+        "saved-vault", NULL, NULL, FALSE, NULL);
     g_assert_nonnull(offer);
     g_assert_cmpuint(strlen(offer), ==, 32);
     g_assert_null(strstr(offer, "saved"));
@@ -581,7 +582,7 @@ static void standalone_task_authority(void)
     g_assert_null(task_lookup(offer, &owner, TRUE));
 
     g_autofree gchar *ticket = task_issue(owner.uid, owner.session_path, owner.session_revision, owner.display_user_path, owner.display_revision,
-        "saved-vault", owner.sender, "revision-of-vault", FALSE);
+        "saved-vault", owner.sender, "revision-of-vault", FALSE, NULL);
     g_assert_nonnull(task_lookup(ticket, &owner, TRUE));
     g_assert_null(task_lookup(ticket, &other, TRUE));
     other.uid = owner.uid + 1;
@@ -597,6 +598,154 @@ static void standalone_task_authority(void)
         g_assert_true(task_arguments(params, requests[i]));
         json_object_set_string_member(params, "swap_policy", "ignore");
         g_assert_false(task_arguments(params, requests[i]));
+    }
+}
+
+static void observer_offer_renewal(void)
+{
+    reset_access();
+    Pending observer = access_pending(":1.240");
+    Job job = {
+        .uid = observer.uid, .op = "event.session", .session_path = observer.session_path,
+        .sender = observer.sender, .one_shot = TRUE, .policy_revision = access_policy_revision,
+        .request = "{\"op\":\"event.session\",\"offer_nonce\":\"e4e7d327cce14ae98cd72cad46ec441d\",\"params\":{\"event\":\"login\"}}"
+    };
+    classify_vault_job(&job);
+    g_autoptr(JsonObject) worker = json_object_new();
+    JsonArray *records = json_array_new();
+    json_array_add_string_element(records, "private-vault-a");
+    json_array_add_string_element(records, "private-vault-b");
+    JsonObject *payload = json_object_new();
+    json_object_set_array_member(payload, "unlock_requests", records);
+    json_object_set_object_member(worker, "data", payload);
+    g_autoptr(JsonNode) first = task_event_offers(&job, worker);
+    g_autofree gchar *wire = ov_json_encode(first, FALSE);
+    g_assert_null(strstr(wire, "private-vault"));
+    JsonObject *data = json_object_get_object_member(json_node_get_object(first), "data");
+    JsonArray *offers = json_object_get_array_member(data, "unlock_offers");
+    g_assert_cmpuint(json_array_get_length(offers), ==, 2);
+    JsonObject *a = json_array_get_object_element(offers, 0);
+    JsonObject *b = json_array_get_object_element(offers, 1);
+    const gchar *old_offer = access_string(a, "offer"), *label = access_string(a, "key");
+    g_assert_cmpuint(strlen(label), ==, 32);
+    g_assert_cmpstr(label, !=, access_string(b, "key"));
+    g_assert_null(task_lookup(label, &observer, FALSE));
+    TaskTicket *pending = task_lookup(old_offer, &observer, FALSE);
+    g_assert_nonnull(pending);
+    pending->expires = g_get_monotonic_time() - 1;
+    g_autoptr(JsonNode) next = task_event_offers(&job, worker);
+    data = json_object_get_object_member(json_node_get_object(next), "data");
+    offers = json_object_get_array_member(data, "unlock_offers");
+    a = json_array_get_object_element(offers, 0);
+    g_assert_cmpstr(access_string(a, "key"), ==, label);
+    g_assert_cmpstr(access_string(a, "offer"), !=, old_offer);
+    g_assert_null(task_lookup(old_offer, &observer, FALSE));
+    g_assert_nonnull(task_lookup(access_string(a, "offer"), &observer, FALSE));
+
+    g_autoptr(JsonNode) busy = failure("busy", "internal details");
+    g_autoptr(JsonNode) retry = task_event_failure(json_node_get_object(busy));
+    g_autofree gchar *filtered = ov_json_encode(retry, FALSE);
+    g_assert_nonnull(strstr(filtered, "EVENT_RETRY"));
+    g_assert_null(strstr(filtered, "internal details"));
+    g_autoptr(JsonNode) invalid = failure("invalid_state", "internal details");
+    g_autoptr(JsonNode) action = task_event_failure(json_node_get_object(invalid));
+    g_assert_cmpstr(access_string(json_object_get_object_member(json_node_get_object(action), "error"), "code"),
+                    ==, "EVENT_ACTION_REQUIRED");
+}
+static void observer_offer_capacity(void)
+{
+    reset_access();
+    Pending owner = access_pending(":1.245");
+    Job job = {
+        .uid = owner.uid, .op = "event.session", .session_path = owner.session_path,
+        .sender = owner.sender, .one_shot = TRUE, .policy_revision = access_policy_revision,
+        .offer_nonce = "8d601383dbdc478887ad666559a71ddb"
+    };
+    g_autoptr(JsonObject) worker = json_object_new();
+    JsonArray *ids = json_array_new();
+    JsonObject *payload = json_object_new();
+    json_object_set_array_member(payload, "unlock_requests", ids);
+    json_object_set_object_member(worker, "data", payload);
+    guint first_count = MAX_OWNER_TASK_TICKETS - 1, remaining = 5;
+    for (guint i = 0; i < first_count + remaining; i++) {
+        g_autofree gchar *id = g_strdup_printf("vault-%u", i);
+        json_array_add_string_element(ids, id);
+    }
+    g_autoptr(JsonNode) first = task_event_offers(&job, worker);
+    JsonObject *data = json_object_get_object_member(json_node_get_object(first), "data");
+    g_assert_true(json_object_get_boolean_member(data, "more_offers"));
+    JsonArray *offers = json_object_get_array_member(data, "unlock_offers");
+    g_assert_cmpuint(json_array_get_length(offers), ==, first_count);
+    JsonArray *skip = json_array_new();
+    for (guint i = 0; i < first_count; i++) {
+        JsonObject *pair = json_array_get_object_element(offers, i);
+        json_array_add_string_element(skip, access_string(pair, "key"));
+    }
+    g_autoptr(JsonNode) request = json_node_new(JSON_NODE_OBJECT);
+    JsonObject *envelope = json_object_new(), *params = json_object_new();
+    json_node_take_object(request, envelope);
+    json_object_set_string_member(params, "event", "login");
+    json_object_set_object_member(envelope, "params", params);
+    json_object_set_string_member(envelope, "offer_nonce", job.offer_nonce);
+    json_object_set_array_member(envelope, "offer_skip", skip);
+    g_autofree gchar *encoded = ov_json_encode(request, FALSE);
+    job.request = encoded;
+    classify_vault_job(&job);
+    g_assert_cmpuint(g_hash_table_size(job.offer_skip), ==, first_count);
+    /* Even while a full page is outstanding every single prompt has room
+     * to exchange its offer without lifting the owner's ticket ceiling. */
+    for (guint i = 0; i < remaining; i++) {
+        JsonObject *pair = json_array_get_object_element(offers, i);
+        TaskTicket *offer = task_lookup(access_string(pair, "offer"), &owner, FALSE);
+        g_assert_nonnull(offer);
+        g_autofree gchar *ticket = task_issue(owner.uid, owner.session_path, owner.session_revision,
+            NULL, 0, offer->id, owner.sender, "digest", FALSE, NULL);
+        g_assert_nonnull(task_lookup(ticket, &owner, TRUE));
+        if (i == 0) {
+            g_assert_cmpuint(g_hash_table_size(task_tickets), ==, MAX_OWNER_TASK_TICKETS);
+            g_assert_null(task_issue(owner.uid, owner.session_path, owner.session_revision,
+                NULL, 0, offer->id, owner.sender, "digest", FALSE, NULL));
+            g_autoptr(JsonNode) waiting = task_event_offers(&job, worker);
+            JsonObject *page = json_object_get_object_member(json_node_get_object(waiting), "data");
+            g_assert_true(json_object_get_boolean_member(page, "more_offers"));
+            g_assert_cmpuint(json_array_get_length(json_object_get_array_member(page, "unlock_offers")), ==, 0);
+        }
+        offer->offer_owner = g_strdup(owner.sender);
+        task_invalidate(NULL, owner.sender);
+    }
+    g_autoptr(JsonNode) next = task_event_offers(&job, worker);
+    data = json_object_get_object_member(json_node_get_object(next), "data");
+    g_assert_false(json_object_get_boolean_member_with_default(data, "more_offers", FALSE));
+    JsonArray *last = json_object_get_array_member(data, "unlock_offers");
+    g_assert_cmpuint(json_array_get_length(last), ==, remaining);
+    for (guint i = 0; i < remaining; i++) {
+        JsonObject *pair = json_array_get_object_element(last, i);
+        g_assert_false(g_hash_table_contains(job.offer_skip, access_string(pair, "key")));
+        TaskTicket *ref = task_lookup(access_string(pair, "offer"), &owner, FALSE);
+        g_assert_nonnull(ref);
+        g_assert_cmpstr(ref->id, ==, json_array_get_string_element(ids, first_count + i));
+    }
+    g_hash_table_unref(job.offer_skip);
+}
+
+static void polkit_failure_outcomes(void)
+{
+    const gchar *message;
+    g_assert_cmpstr(access_polkit_failure(FALSE, TRUE, FALSE, NULL, &message), ==, "AUTH_CANCELLED");
+    g_assert_cmpstr(access_polkit_failure(FALSE, FALSE, FALSE, NULL, &message), ==, "AUTH_REVOKED");
+    g_assert_cmpstr(access_polkit_failure(TRUE, FALSE, TRUE, NULL, &message), ==, "AUTH_REQUIRED");
+    g_assert_cmpstr(access_polkit_failure(TRUE, FALSE, FALSE, NULL, &message), ==, "AUTH_DENIED");
+    const struct { const gchar *name, *expected; } errors[] = {
+        { "org.freedesktop.PolicyKit1.Error.Cancelled", "AUTH_CANCELLED" },
+        { "org.freedesktop.PolicyKit1.Error.NotAuthorized", "AUTH_DENIED" },
+        { "org.freedesktop.DBus.Error.AccessDenied", "AUTH_DENIED" },
+        { "org.freedesktop.DBus.Error.AuthFailed", "AUTH_DENIED" },
+        { "org.freedesktop.PolicyKit1.Error.NoAuthenticationAgent", "AUTH_AGENT_UNAVAILABLE" },
+        { "org.freedesktop.DBus.Error.NoReply", "AUTH_SERVICE_UNAVAILABLE" }
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(errors); i++) {
+        g_autoptr(GError) error = g_dbus_error_new_for_dbus_error(errors[i].name, "Test error");
+        g_assert_cmpstr(access_polkit_failure(TRUE, FALSE, FALSE, error, &message), ==, errors[i].expected);
     }
 }
 static void recovery_result_lifetime(void)
@@ -622,6 +771,43 @@ static void recovery_result_lifetime(void)
     g_hash_table_remove(access_session_revisions, p.session_path);
     p = access_pending(":1.1"); grant_test_lease(&p, "personal");
     g_assert_false(access_job_valid(j));
+}
+static void power_close_only_stops_affected_readers(void)
+{
+    reset_access();
+    g_autofree gchar *owner = g_build_filename(test_directory, "1000", NULL);
+    g_autofree gchar *vaults = g_build_filename(owner, "vaults", NULL);
+    g_autofree gchar *file = g_build_filename(vaults, "personal.json", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(vaults, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(file, "{\"close_on\":[\"sleep\"]}", -1, NULL));
+    Job backup = { .uid = 1000, .op = "backup.run" };
+    Job inventory = { .uid = 1000, .op = "vault.list", .inventory = TRUE };
+    Job management = { .uid = 1000, .op = "vault.update" };
+    Job other = { .uid = 1001, .op = "backup.run" };
+    Job *workers[2];
+    for (gsize i = 0; i < G_N_ELEMENTS(workers); i++) {
+        workers[i] = g_new0(Job, 1);
+        workers[i]->id = g_uuid_string_random();
+        workers[i]->uid = 1000 + i;
+        workers[i]->op = g_strdup("backup.run");
+        workers[i]->process = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, NULL, "/bin/true", NULL);
+        g_assert_nonnull(workers[i]->process);
+        g_hash_table_insert(jobs, workers[i]->id, workers[i]);
+    }
+    g_autoptr(GVariant) sleep = g_variant_ref_sink(g_variant_new("(b)", TRUE));
+    access_signal(NULL, NULL, NULL, "org.freedesktop.login1.Manager", "PrepareForSleep", sleep, NULL);
+    g_assert_true(workers[0]->cancelled); g_assert_false(workers[1]->cancelled);
+    g_assert_true(power_close_blocks(&backup)); g_assert_true(power_close_blocks(&inventory));
+    g_assert_false(power_close_blocks(&management)); g_assert_false(power_close_blocks(&other));
+    update_power_close("PrepareForSleep", FALSE);
+    g_assert_false(power_close_blocks(&backup));
+
+    g_assert_true(g_file_set_contents(file, "{}", -1, NULL));
+    update_power_close("PrepareForShutdown", TRUE);
+    g_assert_true(power_close_blocks(&backup)); g_assert_false(power_close_blocks(&other));
+    update_power_close("PrepareForShutdown", FALSE);
+    g_assert_false(power_close_blocks(&backup));
+    g_remove(file); g_rmdir(vaults); g_rmdir(owner);
 }
 static void signal_revocation_and_bounded_tracking(void)
 {
@@ -714,6 +900,9 @@ int main(int argc, char **argv)
     g_test_add_func("/daemon/request-and-authorization", valid_request);
     g_test_add_func("/daemon/bounded-request", bounded_request);
     g_test_add_func("/daemon/standalone-task-authority", standalone_task_authority);
+    g_test_add_func("/daemon/observer-offer-renewal", observer_offer_renewal);
+    g_test_add_func("/daemon/observer-offer-capacity", observer_offer_capacity);
+    g_test_add_func("/daemon/polkit-failure-outcomes", polkit_failure_outcomes);
     g_test_add_func("/daemon/session-allowlist", session_allowlist);
     g_test_add_func("/daemon/access/session-binding-and-safety-events", session_binding_and_safety_events);
     g_test_add_func("/daemon/access/genuine-user-session-classes", genuine_user_session_classes);
@@ -726,6 +915,7 @@ int main(int argc, char **argv)
     g_test_add_func("/daemon/access/pending-bound-session", pending_bound_session);
     g_test_add_func("/daemon/access/lease-scope-and-expiry", lease_scope_and_expiry);
     g_test_add_func("/daemon/access/recovery-result-lifetime", recovery_result_lifetime);
+    g_test_add_func("/daemon/power-close-readers", power_close_only_stops_affected_readers);
     g_test_add_func("/daemon/access/signals-and-bounded-tracking", signal_revocation_and_bounded_tracking);
     g_test_add_func("/daemon/access/explicit-operation-allowlist", explicit_operation_allowlist);
     g_test_add_func("/daemon/access/one-shot-session-removed", one_shot_session_removed);

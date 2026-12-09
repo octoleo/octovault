@@ -11,6 +11,9 @@ typedef struct {
     gboolean system;
 } TaskTicket;
 
+#define MAX_OWNER_TASK_TICKETS 256
+#define MAX_TASK_TICKETS 4096
+typedef enum { TASK_ISSUE_DONE, TASK_ISSUE_CLAIMED, TASK_ISSUE_BUSY } TaskIssueState;
 static GHashTable *task_tickets;
 
 static gboolean task_operation(const gchar *op)
@@ -64,8 +67,10 @@ static gchar *task_ticket_id(void)
 }
 
 static gchar *task_issue(guint32 uid, const gchar *session, guint64 revision, const gchar *display,
-                         guint64 display_revision, const gchar *id, const gchar *sender, const gchar *fingerprint, gboolean system)
+                         guint64 display_revision, const gchar *id, const gchar *sender, const gchar *fingerprint,
+                         gboolean system, TaskIssueState *state)
 {
+    if (state) *state = TASK_ISSUE_DONE;
     if (!session || !access_recovery_id(id)) return NULL;
     if (!task_tickets) task_tickets = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, task_ticket_free);
     g_hash_table_foreach_remove(task_tickets, task_ticket_expired, NULL);
@@ -76,12 +81,23 @@ static gchar *task_issue(guint32 uid, const gchar *session, guint64 revision, co
         TaskTicket *t = value;
         if (t->uid != uid) continue;
         count++;
-        if (!sender && !t->sender && g_str_equal(t->id, id) && g_str_equal(t->session, session))
-            return t->offer_owner ? NULL : g_strdup(key);
+        if (!sender && !t->sender && g_str_equal(t->id, id) && g_str_equal(t->session, session)) {
+            if (!t->offer_owner) return g_strdup(key);
+            if (state) *state = TASK_ISSUE_CLAIMED;
+            return NULL;
+        }
     }
-    if (count >= 256 || g_hash_table_size(task_tickets) >= 4096) return NULL;
+    /* An offer always needs a separate, sender-bound operation ticket. */
+    guint reserve = sender ? 0 : 1;
+    if (count >= MAX_OWNER_TASK_TICKETS - reserve || g_hash_table_size(task_tickets) >= MAX_TASK_TICKETS - reserve) {
+        if (state) *state = TASK_ISSUE_BUSY;
+        return NULL;
+    }
     gchar *token = task_ticket_id();
-    if (!token) return NULL;
+    if (!token) {
+        if (state) *state = TASK_ISSUE_BUSY;
+        return NULL;
+    }
     TaskTicket *t = g_new0(TaskTicket, 1);
     t->uid = uid; t->session = g_strdup(session); t->id = g_strdup(id); t->sender = g_strdup(sender);
     t->display = g_strdup(display); t->display_revision = display_revision;
@@ -191,12 +207,12 @@ static void task_prepare(Pending *p)
     gboolean local = access_session_reusable(p);
     const gchar *offer = access_string(params, "offer"), *ticket = access_string(params, "ticket");
     if ((!local && (prompt || *ticket || !p->auth_completed)) || !access_pending_current(p)) {
-        access_error(p, "TASK_UNAVAILABLE", "This operation is unavailable in the current session."); return;
+        access_error(p, "AUTH_SESSION_UNAVAILABLE", "This operation needs an active, unlocked login session."); return;
     }
     TaskTicket *t = NULL;
     if (*offer || *ticket) {
         t = task_lookup(*offer ? offer : ticket, p, *ticket != 0);
-        if (!t) { access_error(p, "TASK_UNAVAILABLE", "This unlock request has expired."); return; }
+        if (!t) { access_error(p, *offer ? "TASK_OFFER_EXPIRED" : "TASK_UNAVAILABLE", "This unlock request has expired."); return; }
     }
     g_autofree gchar *id = g_strdup(t ? t->id : access_string(params, "id"));
     g_autofree gchar *digest = NULL;
@@ -212,7 +228,7 @@ static void task_prepare(Pending *p)
     if (system && !*ticket && !p->auth_completed) {
         access_check_polkit(p, "io.vdm.octovault.manage", TRUE); return;
     }
-    if (!record) { access_error(p, "TASK_UNAVAILABLE", "The saved operation is unavailable."); return; }
+    if (!record) { access_error(p, "TASK_RECORD_UNAVAILABLE", "The saved operation is unavailable."); return; }
     JsonNode *enrollment = json_object_get_member(record, "fido2");
     JsonObject *fido = enrollment && JSON_NODE_HOLDS_OBJECT(enrollment) ? json_node_get_object(enrollment) : NULL;
     const gchar *credential = access_string(fido, "credential");
@@ -227,10 +243,18 @@ static void task_prepare(Pending *p)
             /* Re-presenting the same offer can request a fresh credential
              * attempt on this connection. Every attempt rechecks policy and
              * receives a different single-use mount ticket. */
-            if (*offer && !t->offer_owner) t->offer_owner = g_strdup(p->sender);
             g_autofree gchar *token = task_issue(p->uid, p->session_path, p->session_revision, p->display_user_path,
-                p->display_revision, id, p->sender, digest, system);
-            if (!token) { access_error(p, "TASK_UNAVAILABLE", "Unlock requests are busy. Try again later."); return; }
+                p->display_revision, id, p->sender, digest, system, NULL);
+            if (!token) { access_error(p, "TASK_BUSY", "Unlock requests are busy. Try again later."); return; }
+            if (*offer) {
+                /* Issuing the ticket purges expired offers. Recheck before claiming. */
+                t = task_lookup(offer, p, FALSE);
+                if (!t) {
+                    g_hash_table_remove(task_tickets, token);
+                    access_error(p, "TASK_OFFER_EXPIRED", "This unlock request has expired."); return;
+                }
+                if (!t->offer_owner) t->offer_owner = g_strdup(p->sender);
+            }
             JsonObject *data = json_object_new();
             json_object_set_string_member(data, "ticket", token);
             json_object_set_string_member(data, "name", access_string(record, "name"));
@@ -252,8 +276,74 @@ static void task_prepare(Pending *p)
     task_run(p, id, digest, backup, system, params);
 }
 
-/* The backend returns stable record IDs to the service. Only references leave
- * it, and only the observer that initiated this event can read its result. */
+/* The optional observer nonce changes each time the desktop observer starts.
+ * Its keyed label survives a service restart or offer expiration. It grants
+ * no authority and reveals no saved identifier. Only the initiating observer
+ * can read this job. */
+static JsonNode *task_event_offers(Job *j, JsonObject *result)
+{
+    JsonObject *data = json_object_get_object_member(result, "data");
+    JsonNode *requests = data ? json_object_get_member(data, "unlock_requests") : NULL;
+    gboolean more = FALSE;
+    g_autoptr(JsonArray) references = json_array_new();
+    g_autoptr(JsonArray) labeled = json_array_new();
+    if (requests && JSON_NODE_HOLDS_ARRAY(requests)) {
+        JsonArray *ids = json_node_get_array(requests);
+        if (json_array_get_length(ids) && (!access_job_valid(j) || !j->session_path))
+            return failure("EVENT_RETRY", "Request the offers again from the active desktop.");
+        for (guint i = 0; i < json_array_get_length(ids); i++) {
+            JsonNode *item = json_array_get_element(ids, i);
+            if (json_node_get_value_type(item) != G_TYPE_STRING) continue;
+            const gchar *id = json_node_get_string(item);
+            g_autofree gchar *key = NULL;
+            if (*j->offer_nonce) {
+                g_autofree gchar *identity = g_strdup_printf("%u/%s/%s", j->uid, j->session_path, id);
+                key = g_compute_hmac_for_string(G_CHECKSUM_SHA256,
+                    (const guchar *)j->offer_nonce, strlen(j->offer_nonce), identity, -1);
+                key[32] = 0;
+                if (j->offer_skip && g_hash_table_contains(j->offer_skip, key)) continue;
+            }
+            TaskIssueState state;
+            g_autofree gchar *offer = task_issue(j->uid, j->session_path, j->session_revision, j->display_user_path,
+                j->display_revision, id, NULL, NULL, FALSE, &state);
+            if (!offer) {
+                if (state != TASK_ISSUE_DONE) more = TRUE;
+                /* Capacity and entropy are shared by the rest of the page. */
+                if (state == TASK_ISSUE_BUSY) break;
+                continue;
+            }
+            json_array_add_string_element(references, offer);
+            if (key) {
+                JsonObject *pair = json_object_new();
+                json_object_set_string_member(pair, "key", key);
+                json_object_set_string_member(pair, "offer", offer);
+                json_array_add_object_element(labeled, pair);
+            }
+        }
+    }
+    JsonObject *out = json_object_new();
+    json_object_set_array_member(out, "unlock_requests", g_steal_pointer(&references));
+    if (*j->offer_nonce) {
+        json_object_set_array_member(out, "unlock_offers", g_steal_pointer(&labeled));
+        if (more) json_object_set_boolean_member(out, "more_offers", TRUE);
+    }
+    return access_success(out);
+}
+
+/* Do not publish backend paths, diagnostics, or account inventory in
+ * observer results. A transient condition must still be distinguishable. */
+static JsonNode *task_event_failure(JsonObject *result)
+{
+    JsonObject *err = json_object_get_object_member(result, "error");
+    const gchar *code = access_string(err, "code");
+    static const gchar *const transient[] = {
+        "AUTH_REVOKED", "CANCELLED", "busy", "BACKEND_FAILURE", "missing_drive", NULL
+    };
+    if (g_strv_contains(transient, code))
+        return failure("EVENT_RETRY", "The desktop or service is not ready. Request the event again.");
+    return failure("EVENT_ACTION_REQUIRED", "The saved desktop event did not complete. Check OctoVault activity.");
+}
+
 static void task_event_result(Job *j)
 {
     if (!j->result || !JSON_NODE_HOLDS_OBJECT(j->result)) return;
@@ -274,31 +364,15 @@ static void task_event_result(Job *j)
                 "unsupported_device", "device_missing", "multiple_devices", "cancelled", "fido2_denied", NULL };
             gboolean key_error = g_strv_contains(key_errors, code);
             if (key_error) message = "The security key did not approve this unlock. Check the key and its PIN, or use the original Tomb passphrase.";
-            replacement = failure(g_str_equal(code, "unlock_failed") || key_error ? "TASK_CREDENTIAL_DENIED" : "TASK_FAILED", message);
+            if (g_str_equal(code, "AUTH_REVOKED") || g_str_equal(code, "task_changed") || g_str_equal(code, "busy"))
+                replacement = failure("TASK_RETRY", "Request a fresh unlock from the active desktop.");
+            else
+                replacement = failure(g_str_equal(code, "unlock_failed") || key_error ? "TASK_CREDENTIAL_DENIED" : "TASK_FAILED", message);
         }
         json_node_unref(j->result); j->result = replacement;
     } else if (g_str_equal(j->op, "event.session")) {
-        JsonNode *replacement;
-        if (ok) {
-            JsonNode *payload = json_object_get_member(result, "data");
-            JsonObject *data = payload && JSON_NODE_HOLDS_OBJECT(payload) ? json_node_get_object(payload) : NULL;
-            JsonNode *requests = data ? json_object_get_member(data, "unlock_requests") : NULL;
-            JsonArray *offers = json_array_new();
-            if (requests && JSON_NODE_HOLDS_ARRAY(requests) && access_job_valid(j) && j->session_path) {
-                JsonArray *ids = json_node_get_array(requests);
-                for (guint i = 0; ids && i < json_array_get_length(ids); i++) {
-                    JsonNode *item = json_array_get_element(ids, i);
-                    if (json_node_get_value_type(item) != G_TYPE_STRING) continue;
-                    const gchar *id = json_node_get_string(item);
-                    g_autofree gchar *offer = task_issue(j->uid, j->session_path, j->session_revision, j->display_user_path,
-                        j->display_revision, id, NULL, NULL, FALSE);
-                    if (offer) json_array_add_string_element(offers, offer);
-                }
-            }
-            JsonObject *out = json_object_new();
-            json_object_set_array_member(out, "unlock_requests", offers);
-            replacement = access_success(out);
-        } else replacement = failure("EVENT_FAILED", "The saved desktop event did not complete.");
+        JsonNode *replacement = ok ? task_event_offers(j, result) : task_event_failure(result);
+        g_clear_pointer(&j->offer_skip, g_hash_table_unref);
         json_node_unref(j->result); j->result = replacement;
     }
 }

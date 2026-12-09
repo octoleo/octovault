@@ -960,6 +960,43 @@ HOOK
     printf 'ok - copy and rename, direct inventory, owner-UID hooks, external after-close, standalone Tomb opens and closes portable hooks and mappings\n'
 }
 
+test_prelock_terminal_history() (
+    local id=$1 protected=$2 unlock=$OV_PARAMS ready="$OV_HOME/terminal-ready" terminal_job
+    # Ptyxis needs a graphical session. Exercise its process/shutdown contract
+    # in the encrypted-storage container with a PTY and real interactive Bash.
+    install -m 0755 /usr/bin/python3 "$WORK/ptyxis"
+    install -m 0644 "$PROJECT/tests/service/terminal-history.py" "$WORK/terminal-history.py"
+    OV_OP=vault.update
+    OV_PARAMS=$(jq -n --arg id "$id" '{id:$id,close_apps:["terminals"]}')
+    ov_vault_dispatch >/dev/null
+    ov_as_user env PYTHONHOME=/usr "$WORK/ptyxis" "$WORK/terminal-history.py" \
+        "$protected/.bash_history" "$ready" > "$WORK/terminal.log" 2>&1 &
+    terminal_job=$!
+    trap 'if [[ -n $terminal_job ]]; then kill "$terminal_job" 2>/dev/null || true; wait "$terminal_job" 2>/dev/null || true; fi' EXIT
+    for _ in {1..240}; do
+        [[ ! -e $ready ]] || break
+        kill -0 "$terminal_job" 2>/dev/null || break
+        sleep 0.05
+    done
+    [[ -e $ready ]] || { cat "$WORK/terminal.log" >&2; return 1; }
+    [[ ! -e $protected/.bash_history ]]
+
+    OV_OP=vault.close
+    OV_PARAMS=$(jq -n --arg id "$id" '{id:$id}')
+    ov_vault_dispatch >/dev/null
+    wait "$terminal_job" || { cat "$WORK/terminal.log" >&2; return 1; }
+    terminal_job=
+    [[ -e $protected/local && ! -e $protected/.bash_history ]]
+    OV_OP=vault.open; OV_PARAMS=$unlock; ov_vault_dispatch >/dev/null
+    [[ ! -e $protected/local ]]
+    grep -Fxq ': octovault-prelock-history-marker' "$protected/.bash_history"
+    OV_OP=vault.update
+    OV_PARAMS=$(jq -n --arg id "$id" '{id:$id,close_apps:[]}')
+    ov_vault_dispatch >/dev/null
+    OV_OP=vault.close; OV_PARAMS=$unlock; ov_vault_dispatch >/dev/null
+    printf 'ok - terminal pre-lock flushes Bash history to the encrypted bind and leaves the plaintext directory untouched\n'
+)
+
 integration() {
     [[ $EUID == 0 ]] || { printf 'Integration requires root.\n' >&2; exit 1; }
     for program in tomb cryptsetup losetup pinentry-octovault rsync; do command -v "$program" >/dev/null; done
@@ -1023,7 +1060,7 @@ PROBE
     printf 'independent\n' | ov_as_user tee "$source/local" >/dev/null
     OV_PARAMS=$(jq -n --arg id "$id" '{id:$id,password:"OctoVault-CI-only-passphrase"}'); OV_OP=vault.open; ov_vault_dispatch >/dev/null
     [[ -f $source/data && ! -e $source/local ]]
-    OV_OP=vault.close; ov_vault_dispatch >/dev/null
+    test_prelock_terminal_history "$id" "$source"
     assert_equal "$(cat "$source/local")" independent
     # Reproduce an older interrupted move: originals in adjacent staging,
     # partial encrypted data, no original Documents path, and a closed vault.

@@ -8,6 +8,12 @@
 #define OV_INTERFACE "io.vdm.OctoVault1"
 #define OV_REQUEST_LIMIT (1024 * 1024)
 #define OV_RESULT_LIMIT (4 * 1024 * 1024)
+typedef enum {
+    OV_PROMPT_OPENED = 0,
+    OV_PROMPT_DISMISSED = 10,
+    OV_PROMPT_RETRY = 11,
+    OV_PROMPT_ACTION_REQUIRED = 12
+} OvPromptExit;
 const gchar *ov_vault_secret_field(const gchar *operation, JsonObject *params, gboolean private_submission);
 void ov_clear_vault_secrets(JsonObject *params);
 GDBusConnection *ov_client_connect(GError **error);

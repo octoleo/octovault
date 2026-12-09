@@ -23,6 +23,12 @@
 #define OV_PRIORITY_BACKEND_PATH "/usr/libexec/octovault/priority-backend"
 #endif
 #endif
+#ifndef OV_ACCESS_STATE_ROOT
+#define OV_ACCESS_STATE_ROOT "/var/lib/octovault/users"
+#endif
+#ifndef OV_VAULT_RECORD_OWNER
+#define OV_VAULT_RECORD_OWNER 0
+#endif
 #define RESULT_TTL 300
 #define MAX_JOBS 64
 #define MAX_OWNER_JOBS 16
@@ -31,6 +37,8 @@
 
 typedef struct {
     gchar *id, *op, *request, *state, *stage, *message;
+    gchar offer_nonce[33];
+    GHashTable *offer_skip;
     gchar *sender, *scope, *session_path, *display_user_path;
     guint32 uid;
     guint64 policy_revision, sender_revision, session_revision, display_revision;
@@ -41,6 +49,7 @@ typedef struct {
     JsonNode *result;
     gboolean stdin_done, stdout_done, stderr_done, process_done, success, cancelled, overflow, priority;
     gboolean requires_session, one_shot, auth_invalidated, inventory, can_share_backup, task_execution;
+    gboolean verified_event_session;
     int secret_handle; /* Descriptor + 1, zero when absent. */
     const gchar *secret_field;
     GPtrArray *cancel_waiters;
@@ -72,7 +81,8 @@ typedef struct {
 static GHashTable *jobs;
 static GMainLoop *loop;
 static GDBusConnection *connection;
-static gboolean shutting_down;
+static gboolean shutting_down, preparing_for_sleep, preparing_for_shutdown;
+static gboolean power_close_blocks(Job *j);
 static int service_exit_status;
 static guint owner_id;
 static guint pending_count;
@@ -134,6 +144,7 @@ static void job_free(gpointer pointer)
     close_job_credential(j);
     g_free(j->removal_id); g_free(j->previous_enrollment);
     g_clear_pointer(&j->cancel_waiters, g_ptr_array_unref);
+    g_clear_pointer(&j->offer_skip, g_hash_table_unref);
     if (j->kill_timer) g_source_remove(j->kill_timer);
     wipe(j->request); g_free(j->request);
     if (j->output) { wipe(j->output->str); g_string_free(j->output, TRUE); }
@@ -396,6 +407,11 @@ static void start_job(Job *j)
         j->stdin_done = j->process_done = j->stdout_done = j->stderr_done = TRUE;
         complete(j); return;
     }
+    if (power_close_blocks(j)) {
+        g_string_assign(j->output, "{\"ok\":false,\"error\":{\"code\":\"busy\",\"message\":\"Vaults are being locked for a power transition. Try again when the desktop returns.\"}}");
+        j->stdin_done = j->process_done = j->stdout_done = j->stderr_done = TRUE;
+        complete(j); return;
+    }
     if (j->secret_handle && !j->credential_checked) {
         g_free(j->state); j->state = g_strdup("running");
         j->credential_ready = g_unix_fd_add(j->secret_handle - 1, G_IO_IN | G_IO_HUP | G_IO_ERR,
@@ -415,6 +431,8 @@ static void start_job(Job *j)
         G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
     const gchar *env[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", NULL };
     g_subprocess_launcher_set_environ(launcher, (gchar **)env);
+    if (j->verified_event_session)
+        g_subprocess_launcher_setenv(launcher, "OV_EVENT_SESSION_PATH", j->session_path, TRUE);
     g_subprocess_launcher_set_cwd(launcher, "/");
     g_subprocess_launcher_set_child_setup(launcher, child_setup, NULL, NULL);
     j->process = g_subprocess_launcher_spawn(launcher, NULL,
@@ -471,7 +489,7 @@ static void start_next(guint32 uid)
 
 static gboolean has_close_policy(guint32 uid, const gchar *event)
 {
-    gchar *directory = g_strdup_printf("/var/lib/octovault/users/%u/vaults", uid);
+    gchar *directory = g_strdup_printf("%s/%u/vaults", OV_ACCESS_STATE_ROOT, uid);
     GDir *dir = g_dir_open(directory, 0, NULL);
     gboolean matched = FALSE;
     const gchar *name;
@@ -479,13 +497,15 @@ static gboolean has_close_policy(guint32 uid, const gchar *event)
         if (!g_str_has_suffix(name, ".json")) continue;
         gchar *path = g_build_filename(directory, name, NULL);
         struct stat metadata;
-        if (lstat(path, &metadata) == 0 && S_ISREG(metadata.st_mode) && metadata.st_uid == 0 &&
+        if (lstat(path, &metadata) == 0 && S_ISREG(metadata.st_mode) && metadata.st_uid == OV_VAULT_RECORD_OWNER &&
             !(metadata.st_mode & 0022) && metadata.st_size <= OV_REQUEST_LIMIT) {
             JsonParser *parser = json_parser_new();
             if (json_parser_load_from_file(parser, path, NULL) && JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
                 JsonObject *vault = json_node_get_object(json_parser_get_root(parser));
                 JsonNode *rules = json_object_get_member(vault, "close_on");
-                if (rules && JSON_NODE_HOLDS_ARRAY(rules)) {
+                if (!rules || JSON_NODE_HOLDS_NULL(rules))
+                    matched = g_str_equal(event, "shutdown");
+                else if (JSON_NODE_HOLDS_ARRAY(rules)) {
                     JsonArray *array = json_node_get_array(rules);
                     for (guint i = 0; i < json_array_get_length(array); i++) {
                         JsonNode *rule = json_array_get_element(array, i);
@@ -502,23 +522,69 @@ static gboolean has_close_policy(guint32 uid, const gchar *event)
     g_free(directory); return matched;
 }
 
+/* The machine guard owns every power close. Stop daemon-owned readers just
+ * once; the guard separately interrupts scheduled systemd backup workers. */
+static gboolean power_close_blocks(Job *j)
+{
+    return (preparing_for_sleep || preparing_for_shutdown) &&
+        (j->inventory || g_str_equal(j->op, "backup.run")) &&
+        ((preparing_for_sleep && has_close_policy(j->uid, "sleep")) ||
+         (preparing_for_shutdown && has_close_policy(j->uid, "shutdown")));
+}
+
+static void update_power_close(const gchar *signal, gboolean preparing)
+{
+    if (g_str_equal(signal, "PrepareForSleep")) preparing_for_sleep = preparing;
+    else preparing_for_shutdown = preparing;
+    if (!preparing || !jobs) return;
+    GHashTableIter iter; gpointer value;
+    g_hash_table_iter_init(&iter, jobs);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        Job *j = value;
+        if (j->process && !terminal(j) && !j->cancelled && power_close_blocks(j)) {
+            j->cancelled = TRUE;
+            stop_process(j);
+        }
+    }
+}
 static void classify_vault_job(Job *j)
 {
     static const gchar *const vault_ops[] = { "vault.open", "vault.get", "vault.auth-check", NULL };
-    static const gchar *const observers[] = { "login", "resume", "screen-unlock", "drive", "token", "idle", NULL };
+    static const gchar *const observers[] = { "login", "resume", "screen-unlock", "drive", "token", "idle",
+                                              "sleep", "shutdown", NULL };
     j->priority = g_str_equal(j->op, "vault.close");
     j->can_share_backup = g_strv_contains(vault_ops, j->op);
     if (!g_str_equal(j->op, "event.session")) return;
     JsonParser *parser = json_parser_new();
     if (json_parser_load_from_data(parser, j->request, -1, NULL)) {
         JsonObject *object = json_node_get_object(json_parser_get_root(parser));
+        JsonNode *nonce = json_object_get_member(object, "offer_nonce");
+        if (nonce && json_node_get_value_type(nonce) == G_TYPE_STRING) {
+            const gchar *value = json_node_get_string(nonce);
+            if (strlen(value) == 32 && strspn(value, "0123456789abcdef") == 32)
+                g_strlcpy(j->offer_nonce, value, sizeof(j->offer_nonce));
+        }
+        JsonNode *skip = json_object_get_member(object, "offer_skip");
+        if (*j->offer_nonce && skip && JSON_NODE_HOLDS_ARRAY(skip)) {
+            JsonArray *keys = json_node_get_array(skip);
+            j->offer_skip = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+            for (guint i = 0; i < json_array_get_length(keys); i++) {
+                JsonNode *item = json_array_get_element(keys, i);
+                if (json_node_get_value_type(item) != G_TYPE_STRING) continue;
+                const gchar *key = json_node_get_string(item);
+                if (strlen(key) == 32 && strspn(key, "0123456789abcdef") == 32)
+                    g_hash_table_add(j->offer_skip, g_strdup(key));
+            }
+        }
         JsonObject *params = json_object_get_object_member(object, "params");
         JsonNode *node = json_object_get_member(params, "event");
         if (node && JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_STRING) {
             const gchar *event = json_node_get_string(node);
             j->can_share_backup = g_strv_contains(observers, event);
-            j->priority = (g_str_equal(event, "screen-lock") || g_str_equal(event, "sleep") ||
-                           g_str_equal(event, "shutdown") || g_str_equal(event, "logout")) && has_close_policy(j->uid, event);
+            /* System units own sleep and shutdown. A desktop notification of
+             * either transition must not independently interrupt backups. */
+            j->priority = (g_str_equal(event, "screen-lock") || g_str_equal(event, "logout")) &&
+                          has_close_policy(j->uid, event);
         }
     }
     g_object_unref(parser);
@@ -567,6 +633,12 @@ static void submit_authorized(Pending *p)
     j->id = g_uuid_string_random(); j->uid = p->uid; j->op = g_strdup(p->op);
     j->sender = g_strdup(p->sender); j->scope = g_strdup(p->scope ? p->scope : "personal");
     j->session_path = g_strdup(p->session_path); j->requires_session = p->requires_session;
+    /* Only an actual local login verified by logind can identify the session
+     * returning from a close. A manager's path alone is insufficient. */
+    j->verified_event_session = g_str_equal(p->op, "event.session") && p->session_active &&
+        p->session_user_class && !p->session_remote && p->session_path &&
+        g_str_has_prefix(p->session_path, "/org/freedesktop/login1/session/") &&
+        g_variant_is_object_path(p->session_path);
     j->display_user_path = g_strdup(p->display_user_path); j->display_revision = p->display_revision;
     j->one_shot = p->one_shot;
     j->task_execution = p->task_execution;

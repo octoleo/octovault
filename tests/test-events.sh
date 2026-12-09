@@ -11,6 +11,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 OV_UID=1001
 OV_ROOT="$work/state"
+OV_LIFECYCLE_DIR="$work/lifecycle"
 OV_SYSTEMD_DIR="$work/units"
 OV_USER=tester
 OV_HOME="$work/home"
@@ -23,13 +24,19 @@ systemctl() { printf '%s\n' "$*" >> "$log"; }
 systemd-analyze() { [[ $1 == calendar && $2 == daily ]]; }
 busctl() { printf 'u 0\n'; }
 findmnt() { [[ $* == *UUID=SAFE-1234* ]]; }
-ov_vault_is_open() { [[ $(jq -r '.test_open // false' <<<"$1") == true ]]; }
+ov_vault_is_open() {
+    [[ $(jq -r '.test_open // false' <<<"$1") == true && ! -e $OV_ROOT/test-closed-$(jq -r '.id' <<<"$1") ]]
+}
+ov_vault_attached() { ov_vault_is_open "$1"; }
+ov_vault_prepare_close_app() { printf 'prepare %s\n' "$1" >>"$log"; }
+ov_vault_recheck_close_app() { printf 'recheck %s\n' "$1" >>"$log"; return 1; }
 ov_as_user() { return 0; }
 ov_vault_dispatch() {
     local id
     id=$(ov_require id)
     printf '%s %s\n' "$OV_OP" "$id" >> "$log"
     [[ "$id" != fail ]] || ov_fail busy 'Test lock blocker'
+    touch "$OV_ROOT/test-closed-$id"
     ov_ok '{"locked":true}'
 }
 ov_backup_dispatch() { printf 'backup %s\n' "$(ov_require id)" >> "$log"; ov_ok '{"complete":true}'; }
@@ -63,24 +70,40 @@ ov_save vaults open '{"name":"Already open","open_on":"login","test_open":true,"
 OV_OP=event.session OV_PARAMS='{"event":"login"}'
 out=$(ov_event_dispatch)
 assert_json "$out" '.ok and .data.unlock_requests == ["login"]'
-# Screen-unlock and wake policies are explicit and independent of login.
-ov_save vaults unlock '{"name":"Unlock","open_on":"manual","prompt_after_unlock":true,"close_on":[]}'
-ov_save vaults resume '{"name":"Wake","open_on":"manual","prompt_after_resume":true,"close_on":[]}'
-ov_save vaults open_after_unlock '{"name":"Already open","open_on":"manual","test_open":true,"prompt_after_unlock":true,"prompt_after_resume":true,"close_on":[]}'
-OV_PARAMS='{"event":"screen-unlock"}'
-out=$(ov_event_dispatch)
-assert_json "$out" '.ok and .data.unlock_requests == ["unlock"]'
-OV_PARAMS='{"event":"resume"}'
-out=$(ov_event_dispatch)
-assert_json "$out" '.ok and .data.unlock_requests == ["resume"]'
-rm "$OV_ROOT/vaults/unlock.json" "$OV_ROOT/vaults/resume.json" "$OV_ROOT/vaults/open_after_unlock.json"
-OV_PARAMS='{"event":"login","force":true}'
-if (ov_event_dispatch > "$work/rejected"); then exit 1; fi
-assert_json "$(cat "$work/rejected")" '.error.code == "invalid_event"'
+# A previously closed vault must never receive an offer just because it has
+# a return policy. Sleep and desktop lock can both own the same closure.
+ov_save vaults paired '{"open_on":"manual","close_on":["screen-lock","sleep"],"prompt_after_unlock":true,"prompt_after_resume":true,"test_open":true}'
+ov_save vaults already_closed '{"close_on":["screen-lock","sleep"],"prompt_after_unlock":true,"prompt_after_resume":true}'
+ov_save vaults unpaired '{"close_on":[],"prompt_after_resume":true}'
 OV_PARAMS='{"event":"screen-lock"}'
 out=$(ov_event_dispatch)
 assert_json "$out" '.ok and .data.completed == 1'
-assert_contains "$log" 'vault.close login'
+assert_contains "$log" 'vault.close paired'
+OV_PARAMS='{"event":"sleep"}'
+out=$(ov_event_dispatch); assert_json "$out" '.data.delegated_to_system_guard'
+out=$(ov_event_close_batch sleep ""); assert_json "$out" '.ok and .data.completed == 0'
+OV_PARAMS='{"event":"screen-unlock"}'
+out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == ["paired"]'
+OV_PARAMS='{"event":"resume"}'
+out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == ["paired"]'
+out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == ["paired"]'
+# A worker can be interrupted between detach and completion publication.
+mv "$OV_LIFECYCLE_DIR/sleep/paired.closed" "$OV_LIFECYCLE_DIR/sleep/paired.closing"
+out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == ["paired"]'
+[[ -e $OV_LIFECYCLE_DIR/sleep/paired.closed && ! -e $OV_LIFECYCLE_DIR/sleep/paired.closing ]]
+# A fresh session for the same UID may not consume a previous desktop's offers.
+(OV_EVENT_SESSION_PATH=/org/freedesktop/login1/session/c2; ov_event_bind_session)
+out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == []'
+# Cancellation after a returned cycle leaves already-closed files alone.
+out=$(ov_event_close_batch sleep ""); out=$(ov_event_dispatch)
+assert_json "$out" '.data.unlock_requests == []'
+ov_event_forget_vault paired
+OV_PARAMS='{"event":"screen-unlock"}'
+out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == []'
+rm "$OV_ROOT/vaults/paired.json" "$OV_ROOT/vaults/already_closed.json" "$OV_ROOT/vaults/unpaired.json"
+OV_PARAMS='{"event":"login","force":true}'
+if (ov_event_dispatch > "$work/rejected"); then exit 1; fi
+assert_json "$(cat "$work/rejected")" '.error.code == "invalid_event"'
 # Backend never turns arbitrary session requests into privileged timer execution.
 OV_PARAMS='{"event":"timer","id":"daily"}'
 if (ov_event_dispatch > "$work/rejected"); then exit 1; fi
@@ -95,11 +118,22 @@ if ((EUID == 0)); then
 fi
 OV_OP=event.session
 # Sleep guard must return failure, never a successful-lock assumption.
-ov_save vaults fail '{"name":"Busy","close_on":["sleep"]}'
+ov_save vaults fail '{"name":"Busy","test_open":true,"close_on":["sleep"]}'
 OV_PARAMS='{"event":"sleep"}'
-if (ov_event_dispatch > "$work/rejected"); then exit 1; fi
+if (ov_event_close_batch sleep "" > "$work/rejected"); then exit 1; fi
 assert_json "$(cat "$work/rejected")" '.error.code == "event_incomplete"'
+[[ $(grep -Fxc 'vault.close fail' "$log") == 2 ]]
 rm "$OV_ROOT/vaults/fail.json"
+# Offer recovery can rediscover a vault without replaying backup scheduling.
+mkdir -p "$OV_ROOT/events"
+printf '{"plan_id":"daily","reason":"sleep"}\n' > "$OV_ROOT/events/interrupted-daily.json"
+OV_PARAMS='{"event":"resume","offers_only":true}'
+out=$(ov_event_dispatch); assert_json "$out" '.ok'
+[[ -f $OV_ROOT/events/interrupted-daily.json ]]
+rm "$OV_ROOT/events/interrupted-daily.json"
+OV_PARAMS='{"event":"sleep","offers_only":true}'
+if (ov_event_dispatch > "$work/rejected"); then exit 1; fi
+assert_json "$(cat "$work/rejected")" '.error.code == "invalid_event"'
 # Drive notification must correspond to an actual mounted identifier.
 OV_OP=event.session OV_PARAMS='{"event":"drive","drive_uuid":"MISSING"}'
 if (ov_event_dispatch > "$work/rejected"); then exit 1; fi
@@ -197,7 +231,78 @@ assert_contains "$log" 'start --no-block octovault-backup-1001-daily.service'
 # Damaged root-owned state cannot silently report a successful lock.
 printf '{broken' > "$OV_ROOT/vaults/broken.json"
 OV_PARAMS='{"event":"sleep"}'
-if (ov_event_dispatch > "$work/rejected" 2>/dev/null); then exit 1; fi
+ov_save vaults undamaged '{"test_open":true,"close_on":["sleep"]}'
+if (ov_event_close_batch sleep "" > "$work/rejected" 2>/dev/null); then exit 1; fi
 assert_json "$(cat "$work/rejected")" '.error.code == "invalid_state"'
+[[ -f $OV_ROOT/test-closed-undamaged ]]
+OV_OP=event.session OV_PARAMS='{"event":"login","offers_only":true}'
+out=$(ov_event_dispatch); assert_json "$out" '.ok and (.data.unlock_requests | index("login") != null)'
 rm "$OV_ROOT/vaults/broken.json"
+# One user may have multiple vaults sharing an application requirement.
+(
+    OV_ROOT="$work/batch"; OV_LIFECYCLE_DIR="$work/batch-reasons"
+    mkdir -p "$OV_ROOT"; : >"$log"
+    terminal_quiet="$work/terminal-quiet"
+    ov_vault_prepare_close_app() {
+        printf 'prepare %s\n' "$1" >>"$log"; printf 'initial identities\n' > "$2"
+        [[ $1 == browsers ]]
+    }
+    ov_vault_recheck_close_app() {
+        [[ -s $2 ]] || return 2
+        printf 'recheck %s\n' "$1" >>"$log"; [[ -f $terminal_quiet ]]
+    }
+    ov_vault_dispatch() {
+        local id; id=$(ov_require id)
+        printf 'close %s\n' "$id" >> "$log"
+        if [[ $id == once && $(grep -Fxc "close $id" "$log") == 1 ]]; then ov_fail busy 'Busy in fixture'; fi
+        touch "$OV_ROOT/test-closed-$id"
+        if [[ $id == hook ]]; then ov_fail hook_failed 'The post-close hook failed.'; fi
+        if [[ $id == verified ]]; then ov_ok '{"status":"closed","warnings":[{"code":"after_close_hook_failed"}]}'; return; fi
+        ov_ok '{"locked":true}'
+    }
+    for id in first second once hook verified; do
+        ov_save vaults "$id" '{"test_open":true,"close_on":["screen-lock"],"close_apps":["browsers"]}'
+    done
+    for id in strict forced; do
+        ov_save vaults "$id" '{"test_open":true,"force_close":true,"close_on":["screen-lock"],"close_apps":["browsers","terminals"]}'
+    done
+    if (ov_event_close_batch screen-lock "" >"$work/rejected"); then exit 1; fi
+    [[ $(grep -Fxc 'prepare browsers' "$log") == 1 && $(grep -Fxc 'prepare terminals' "$log") == 1 ]]
+    [[ $(grep -Fxc 'recheck terminals' "$log") == 1 && $(grep -Fxc 'close once' "$log") == 2 ]]
+    [[ $(grep -Fxc 'close hook' "$log") == 1 && -f $OV_LIFECYCLE_DIR/screen-lock/hook.closed ]]
+    ! grep -Eq '^close (strict|forced)$' "$log"
+    jq -se 'any(.[]; .error.closure=="closed with warning" and .error.vault_id=="hook") and
+        any(.[]; .error.closure=="closed with warning" and .error.vault_id=="verified" and .error.code=="after_close_hook_failed") and
+        any(.[]; .error.vault_id=="strict" and .error.code=="apps_still_running")' "$OV_ROOT/diagnostics/"*.json >/dev/null
+    touch "$work/terminal-quiet"
+    out=$(ov_event_close_batch screen-lock ""); assert_json "$out" '.ok and .data.completed==2'
+)
+# A browser that never confirmed a clean quit stays blocked throughout this
+# transition, even when a later process scan would find nothing running.
+for status in 3 4; do (
+    OV_ROOT="$work/browser-status-$status"; OV_LIFECYCLE_DIR="$OV_ROOT/reasons"
+    : > "$log"
+    ov_vault_prepare_close_app() { return "$status"; }
+    ov_vault_recheck_close_app() { echo "unexpected browser recheck" >> "$log"; }
+    ov_save vaults guarded '{"test_open":true,"force_close":true,"close_on":["sleep"],"close_apps":["browsers"]}'
+    ov_save vaults independent '{"test_open":true,"close_on":["sleep"]}'
+    if (ov_event_close_batch sleep "" > "$work/rejected"); then exit 1; fi
+    [[ -e $OV_ROOT/test-closed-independent && ! -e $OV_ROOT/test-closed-guarded ]]
+    ! grep -Fq 'unexpected browser recheck' "$log"
+    if [[ $status == 3 ]]; then code=browser_manual_quit_required; else code=browser_shutdown_unverified; fi
+    jq -se --arg code "$code" 'any(.[]; .error.vault_id=="guarded" and .error.code==$code)' "$OV_ROOT/diagnostics/"*.json >/dev/null
+); done
+# The machine guard keeps an unrelated owner's configuration stable without
+# waiting on the backup lock held by that owner's independent active backup.
+(
+    OV_ROOT="$work/unaffected"; OV_PARAMS='{"event":"sleep"}'
+    ov_save vaults quiet '{"close_on":["shutdown"]}'
+    exec 8>"$OV_ROOT/backup.lock"; flock -x 8
+    flock() {
+        if [[ $1 == -w ]]; then shift 2; command flock -n "$@"; else command flock "$@"; fi
+    }
+    ov_operation_lock event.handle
+    [[ -n ${OV_LOCK_FD:-} && -z ${OV_BACKUP_LOCK_FD:-} ]]
+    ! command flock -xn "$OV_ROOT/operation.lock" true
+)
 printf 'Automation tests passed.\n'

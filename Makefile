@@ -10,16 +10,16 @@ CFLAGS += -std=c11 -Wall -Wextra -Wformat=2 -Werror=format-security -fstack-prot
 LDFLAGS += -Wl,-z,relro,-z,now
 CORE_PKGS := gio-2.0 gio-unix-2.0 json-glib-1.0
 GUI_PKGS := $(CORE_PKGS) gtk4 libadwaita-1
-CORE_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(CORE_PKGS))
-CORE_LIBS := $(shell $(PKG_CONFIG) --libs $(CORE_PKGS))
+CORE_CFLAGS = $(shell $(PKG_CONFIG) --cflags $(CORE_PKGS))
+CORE_LIBS = $(shell $(PKG_CONFIG) --libs $(CORE_PKGS))
 AUTH_PKGS := libfido2 openssl
-AUTH_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(AUTH_PKGS))
-AUTH_LIBS := $(shell $(PKG_CONFIG) --libs $(AUTH_PKGS))
-GUI_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GUI_PKGS))
-GUI_LIBS := $(shell $(PKG_CONFIG) --libs $(GUI_PKGS))
+AUTH_CFLAGS = $(shell $(PKG_CONFIG) --cflags $(AUTH_PKGS))
+AUTH_LIBS = $(shell $(PKG_CONFIG) --libs $(AUTH_PKGS))
+GUI_CFLAGS = $(shell $(PKG_CONFIG) --cflags $(GUI_PKGS))
+GUI_LIBS = $(shell $(PKG_CONFIG) --libs $(GUI_PKGS))
 
 .PHONY: all gui check test lint install clean package
-all: build/octovault build/octovaultd build/octovault-session build/pinentry-octovault build/steghide build/fido2 build/app-key build/text-carrier build/tomb-mount build/restore-target gui
+all: build/octovault build/octovaultd build/octovault-session build/pinentry-octovault build/steghide build/fido2 build/app-key build/text-carrier build/tomb-mount build/restore-target build/close-window gui
 gui: build/octovault-gtk build/unlock-prompt
 
 build:
@@ -52,6 +52,9 @@ build/unlock-prompt: src/ui/standalone-unlock.c src/service/client.c src/service
 build/steghide: src/service/steghide.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS) -lutil
 
+build/close-window: src/session/close-window.c | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell $(PKG_CONFIG) --cflags glib-2.0 xcb xcb-res xau) $< -o $@ $(LDFLAGS) $(shell $(PKG_CONFIG) --libs glib-2.0 xcb xcb-res xau)
+
 build/tomb-mount: src/service/tomb-mount.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
@@ -81,10 +84,10 @@ install: all
 	install -m 0755 build/octovaultd $(DESTDIR)$(PREFIX)/libexec/octovault/daemon
 	install -m 0755 build/steghide $(DESTDIR)$(PREFIX)/libexec/octovault/steghide
 	install -m 0755 build/fido2 $(DESTDIR)$(PREFIX)/libexec/octovault/fido2
-	install -m 0755 build/app-key build/unlock-prompt build/text-carrier build/tomb-mount build/restore-target $(DESTDIR)$(PREFIX)/libexec/octovault/
+	install -m 0755 build/close-window build/app-key build/unlock-prompt build/text-carrier build/tomb-mount build/restore-target $(DESTDIR)$(PREFIX)/libexec/octovault/
 	install -m 0755 lib/octovault/backend $(DESTDIR)$(PREFIX)/libexec/octovault/backend
 	install -m 0755 lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend $(DESTDIR)$(PREFIX)/libexec/octovault/
-	install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh lib/octovault/*.jq $(DESTDIR)$(PREFIX)/lib/octovault/
+	install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh lib/octovault/*.jq lib/octovault/close-apps.py $(DESTDIR)$(PREFIX)/lib/octovault/
 	install -d $(DESTDIR)$(PREFIX)/share/octovault/cloak-ciphers
 	install -m 0644 data/cloak-ciphers/words $(DESTDIR)$(PREFIX)/share/octovault/cloak-ciphers/
 	install -d $(DESTDIR)$(PREFIX)/share/applications $(DESTDIR)$(PREFIX)/share/metainfo

@@ -2,6 +2,9 @@
 # OctoVault automation. Only root-owned stored policies are interpreted here.
 # SPDX-License-Identifier: Apache-2.0
 
+# shellcheck source=lib/octovault/vault-events.sh
+source "${BASH_SOURCE[0]%/*}/vault-events.sh"
+
 ov_event_unit_name() {
     ov_id "$1"
     printf 'octovault-backup-%s-%s' "$OV_UID" "$1"
@@ -197,6 +200,7 @@ ov_event_retry_plan() (
 ov_event_vault_transition() {
     local event=$1 vault=$2 record trigger id records marker
     [[ "$event" == vault-open || "$event" == vault-close ]] || return 1
+    if [[ $event == vault-open ]]; then ov_event_forget_vault "$vault" || return 1; fi
     records=$(ov_event_records plans) || return 1
     while IFS= read -r record; do
         [[ -n "$record" && $(jq -r '.vault_id // ""' <<<"$record") == "$vault" ]] || continue
@@ -226,23 +230,22 @@ ov_event_resume_plans() {
     done
 }
 
-ov_event_vault_operation() {
-    local operation=$1 id=$2 force=${3:-false} result status
-    # The event dispatcher derives this close policy from a root-owned record.
-    # Ending an interactive permission session or revoking enrollment must not
-    # prevent an already approved safety lock, including its force policy.
-    local OV_EXECUTION_SCOPE=system
-    # Run adapter in a subshell: ov_ok/ov_fail may terminate the worker function.
-    if result=$(OV_OP="vault.$operation" OV_PARAMS=$(jq -nc --arg id "$id" --argjson force "$force" '{id:$id,force:$force}') ov_vault_dispatch); then
-        status=$(jq -r '.ok // false' <<<"$result" 2>/dev/null) || status=false
-        [[ "$status" == true ]] && return 0
-    fi
-    ov_progress vault-event "A vault could not complete the requested $operation operation. Open OctoVault for its current status."
-    return 1
+ov_event_offer_records() {
+    local event=$1 file id record
+    for file in "$OV_ROOT/vaults/"*.json; do
+        [[ -e $file || -L $file ]] || continue
+        id=${file##*/}; id=${id%.json}
+        if record=$(ov_event_record_for_close "$file" "$id"); then
+            printf '%s\n' "$record"
+        else
+            [[ $id =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || id=unidentified
+            ov_event_close_report "$event" "$id" 'offer unavailable' invalid_record >&2 || true
+        fi
+    done
 }
 
 ov_event_dispatch() {
-    local event id record mode force failures=0 count=0 drive idle threshold trigger now marker queue_status records unlock_requests='[]'
+    local event id record mode state return_reason='' state_dir batch offers_only=false failures=0 count=0 drive idle threshold trigger now marker queue_status records unlock_requests='[]'
     case "$OV_OP" in
         schedule.sync)
             ov_schedule_sync
@@ -258,8 +261,38 @@ ov_event_dispatch() {
         *) ov_fail invalid_event 'Unsupported event.' ;; esac
     if [[ "$OV_OP" == event.session ]]; then
         case "$event" in vault-open|vault-close|timer) ov_fail forbidden 'This event cannot originate in a desktop session.' ;; esac
-        jq -e 'keys | all(.[]; IN("event","drive_uuid","idle_seconds"))' <<<"$OV_PARAMS" >/dev/null ||
+        jq -e 'keys | all(.[]; IN("event","drive_uuid","idle_seconds","offers_only"))' <<<"$OV_PARAMS" >/dev/null ||
             ov_fail invalid_event 'Desktop events cannot include operation or configuration overrides.'
+    fi
+    if jq -e 'has("offers_only")' <<<"$OV_PARAMS" >/dev/null; then
+        case "$OV_OP/$event" in
+            event.session/login|event.session/resume|event.session/screen-unlock|event.session/drive|event.session/token) ;;
+            *) ov_fail invalid_event 'This event cannot refresh vault offers.' ;;
+        esac
+        jq -e '.offers_only | type == "boolean"' <<<"$OV_PARAMS" >/dev/null || ov_fail invalid_event 'Invalid offer refresh.'
+        offers_only=$(ov_param offers_only)
+    fi
+    if [[ $OV_OP == event.session ]]; then
+        case "$event" in
+            sleep|shutdown)
+                # The machine guard coordinates closures across all owners.
+                ov_ok '{"delegated_to_system_guard":true}'; return ;;
+            screen-lock|screen-unlock|resume|login|logout)
+                ov_event_bind_session || ov_fail invalid_state 'The desktop session could not be verified.' ;;
+        esac
+    fi
+    case "$event" in
+        sleep|shutdown|screen-lock|logout)
+            batch=$(ov_param batch)
+            ov_event_close_batch "$event" "$batch"; return ;;
+        resume) return_reason="sleep" ;;
+        screen-unlock) return_reason=screen-lock ;;
+    esac
+    if [[ -n $return_reason ]]; then
+        state_dir=$(ov_event_lifecycle_dir)
+        # Keep evidence while the same return event is retried. The next
+        # lock starts a fresh cycle, and manual lock/open clears this vault.
+        rm -f -- "$state_dir/$return_reason/active"
     fi
     if [[ "$event" == idle ]]; then
         idle=$(ov_param idle_seconds 0)
@@ -290,17 +323,21 @@ ov_event_dispatch() {
             ov_ok '{"skipped":true,"reason":"no-openpgp-card"}'; return
         }
     fi
-    case "$event" in login|resume|idle|drive) ov_event_resume_plans ;; esac
-    records=$(ov_event_records vaults) || ov_fail invalid_state 'A saved vault record is damaged; lock state cannot be established.'
+    if [[ $offers_only == false ]]; then
+        case "$event" in
+            login|resume|idle|drive)
+                # A damaged interrupted backup must not consume a vault offer.
+                (ov_event_resume_plans) >&2 || ov_progress scheduling 'An interrupted backup could not be resumed.' ;;
+        esac
+    fi
+    records=
+    case "$event" in
+        login|screen-unlock|resume|drive|token) records=$(ov_event_offer_records "$event") ;;
+    esac
     while IFS= read -r record; do
         [[ -n "$record" ]] || continue
         id=$(jq -er '.id' <<<"$record") || continue
         case "$event" in
-            screen-lock|logout|sleep|shutdown)
-                jq -e --arg event "$event" '(.close_on // ["shutdown"]) | index($event) != null' <<<"$record" >/dev/null || continue
-                force=$(jq -r '.force_close // false' <<<"$record")
-                if ov_event_vault_operation close "$id" "$force"; then ((count+=1)); else ((failures+=1)); fi
-                ;;
             login|screen-unlock|resume|drive|token)
                 mode=$(jq -r '.open_on // "manual"' <<<"$record")
                 case "$event" in
@@ -308,16 +345,26 @@ ov_event_dispatch() {
                     resume) [[ $(jq -r '.prompt_after_resume // false' <<<"$record") == true ]] || continue ;;
                     *) [[ "$mode" == "$event" ]] || continue ;;
                 esac
+                if [[ -n $return_reason ]]; then
+                    [[ $id =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || continue
+                    [[ -f $state_dir/$return_reason/$id.closed || -f $state_dir/$return_reason/$id.closing ]] || continue
+                    state=$(ov_event_close_state "$record")
+                    [[ $state == closed ]] || continue
+                    if [[ -f $state_dir/$return_reason/$id.closing ]]; then
+                        ov_event_mark_closed "$state_dir" "$return_reason" "$id" open || ov_fail storage_error 'Could not verify a pending automatic close.'
+                    fi
+                    jq -e --arg reason "$return_reason" '(.close_on // ["shutdown"]) | index($reason) != null' <<<"$record" >/dev/null || continue
+                fi
                 if [[ "$event" == drive && $(jq -r '.drive_uuid // ""' <<<"$record") != "$drive" ]]; then continue; fi
                 # Authentication belongs in the owning desktop. Never launch root pinentry.
                 # Existing mounts need no prompt; the session agent receives only safe IDs.
-                if ! ov_vault_is_open "$record"; then
+                if [[ -n $return_reason ]] || ! ov_vault_is_open "$record"; then
                     unlock_requests=$(jq -c --arg id "$id" '. + [$id]' <<<"$unlock_requests")
                 fi
                 ;;
         esac
     done <<<"$records"
-    if [[ "$event" == idle || "$event" == drive ]]; then
+    if [[ $offers_only == false && ( "$event" == idle || "$event" == drive ) ]]; then
         now=$(date +%s)
         mkdir -p -- "$OV_ROOT/events"; chmod 0700 "$OV_ROOT/events"
         records=$(ov_event_records plans) || ov_fail invalid_state 'A saved backup plan is damaged.'

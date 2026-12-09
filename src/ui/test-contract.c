@@ -698,6 +698,73 @@ static GtkWindow *test_named_window(const char *title)
     return NULL;
 }
 
+static void test_native_vault_lock_settings(void)
+{
+    if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) { g_test_skip("Native GTK test requires a display."); return; }
+    if (!g_test_subprocess()) { g_test_trap_subprocess(NULL, 20 * G_USEC_PER_SEC, 0); g_test_trap_assert_passed(); return; }
+    gtk_init(); adw_init();
+    App app = {.preview_instance = TRUE};
+    app.window = GTK_WINDOW(gtk_window_new());
+    g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"system\",\"capabilities\":[\"vault.create\",\"vault.import\",\"vault.update\"]}", NULL);
+    access_apply(&app, json_node_get_object(grant));
+    g_autoptr(JsonNode) saved = parse_json("{\"id\":\"saved\",\"name\":\"Work\",\"auth\":\"key\",\"key_file\":\"/tmp/vault.key\","
+        "\"close_on\":[\"sleep\"],\"prompt_after_resume\":true,\"prompt_after_unlock\":true,\"close_apps\":[\"browsers\"]}", NULL);
+    const char *operations[] = {"vault.create", "vault.import", "vault.update"};
+    for (guint i = 0; i < G_N_ELEMENTS(operations); i++) {
+        gboolean editing = !strcmp(operations[i], "vault.update");
+        Form *form = open_form(&app, operations[i], "Vault lock settings", editing ? json_node_get_object(saved) : NULL);
+        g_assert_nonnull(form);
+        if (!editing) {
+            gtk_editable_set_text(GTK_EDITABLE(find_field(form, "name")->widget), "New vault");
+            if (!strcmp(operations[i], "vault.create")) {
+                gtk_editable_set_text(GTK_EDITABLE(find_field(form, "directory")->widget), g_get_tmp_dir());
+                gtk_editable_set_text(GTK_EDITABLE(find_field(form, "password")->widget), "test-passphrase");
+                gtk_editable_set_text(GTK_EDITABLE(find_field(form, "_confirm_password")->widget), "test-passphrase");
+            } else {
+                gtk_editable_set_text(GTK_EDITABLE(find_field(form, "file")->widget), "/tmp/vault.tomb");
+                gtk_editable_set_text(GTK_EDITABLE(find_field(form, "key_file")->widget), "/tmp/vault.key");
+            }
+        }
+
+        Field *apps = find_field(form, "close_apps"), *events = find_field(form, "close_on");
+        Field *wake = find_field(form, "prompt_after_resume"), *unlock = find_field(form, "prompt_after_unlock");
+        gtk_check_button_set_active(form->advanced, TRUE);
+        g_assert_cmpint(gtk_widget_get_visible(wake->row), ==, editing);
+        g_assert_false(gtk_widget_get_visible(unlock->row));
+        g_assert_cmpint(gtk_check_button_get_active(flag_button(apps, "browsers")), ==, editing);
+        g_assert_false(gtk_check_button_get_active(flag_button(apps, "terminals")));
+
+        gtk_check_button_set_active(flag_button(events, "screen-lock"), TRUE);
+        gtk_check_button_set_active(flag_button(events, "sleep"), TRUE);
+        g_assert_true(gtk_widget_get_visible(wake->row));
+        g_assert_true(gtk_widget_get_visible(unlock->row));
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(wake->widget), TRUE);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(unlock->widget), TRUE);
+        gtk_check_button_set_active(flag_button(apps, "terminals"), TRUE);
+        gtk_check_button_set_active(flag_button(events, "sleep"), FALSE);
+        g_assert_false(gtk_widget_get_visible(wake->row));
+        gboolean valid;
+        g_autoptr(JsonObject) params = form_parameters(form, &valid);
+        g_assert_true(valid);
+        g_assert_false(json_object_get_boolean_member(params, "prompt_after_resume"));
+        g_assert_true(json_object_get_boolean_member(params, "prompt_after_unlock"));
+        g_assert_true(string_array_has(json_object_get_member(params, "close_apps"), "terminals"));
+        g_assert_cmpint(string_array_has(json_object_get_member(params, "close_apps"), "browsers"), ==, editing);
+        g_assert_false(boolean(params, "force_close"));
+
+        gtk_check_button_set_active(form->advanced, FALSE);
+        g_autoptr(JsonObject) basic = form_parameters(form, &valid);
+        g_assert_true(valid);
+        g_assert_cmpint(json_object_get_boolean_member(basic, "prompt_after_resume"), ==, editing);
+        g_assert_false(json_object_get_boolean_member(basic, "prompt_after_unlock"));
+        g_assert_cmpint(string_array_has(json_object_get_member(basic, "close_apps"), "browsers"), ==, editing);
+        g_assert_false(string_array_has(json_object_get_member(basic, "close_apps"), "terminals"));
+        gtk_window_destroy(form->window);
+    }
+    gtk_window_destroy(app.window);
+    json_object_unref(app.access_state);
+}
+
 static void test_native_vault_credential_removal(void)
 {
     if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) { g_test_skip("Native GTK test requires a display."); return; }
@@ -1253,6 +1320,16 @@ static void test_inventory_refresh_coalescing(void)
     g_assert_false(app.collection_pending[2]);g_clear_error(&error);
 }
 
+static void test_verified_close_warnings(void)
+{
+    g_autoptr(JsonNode) normal=parse_json("{\"status\":\"closed\"}",NULL);
+    g_assert_null(vault_close_warning_message(normal));
+    g_autoptr(JsonNode) result=parse_json(
+        "{\"status\":\"closed\",\"warnings\":[{\"message\":\"First warning.\"},{\"message\":\"Second warning.\"}]}",NULL);
+    g_autofree char *message=vault_close_warning_message(result);
+    g_assert_cmpstr(message,==,"First warning.\nSecond warning.");
+}
+
 static void test_unlock_during_manual_backup(void)
 {
     Operation backup={.op="backup.run"},unlock={.op="vault.open"};
@@ -1302,6 +1379,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/inventory-refresh-coalescing",test_inventory_refresh_coalescing);
     g_test_add_func("/ui/unknown-vault-keeps-registration",test_unknown_vault_status_keeps_registration);
     g_test_add_func("/ui/fido-shared-key-contract",test_fido_and_shared_key_contract);
+    g_test_add_func("/ui/native-vault-lock-settings",test_native_vault_lock_settings);
     g_test_add_func("/ui/native-vault-credential-removal",test_native_vault_credential_removal);
     g_test_add_func("/ui/native-connect-existing-backup",test_native_connect_existing_backup);
     g_test_add_func("/ui/native-snapshot-item-restore",test_native_snapshot_item_restore);
@@ -1324,6 +1402,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/decimal-size-serialization", test_decimal_size_serialization);
     g_test_add_func("/ui/token-authentication-contract", test_token_authentication_contract);
     g_test_add_func("/ui/safe-error-details", test_safe_error_details);
+    g_test_add_func("/ui/verified-close-warnings", test_verified_close_warnings);
     g_test_add_func("/ui/access-capabilities-expiry", test_access_capabilities_and_expiry);
     g_test_add_func("/ui/access-startup-prompts", test_access_startup_prompt_policy);
     g_test_add_func("/ui/access-error-guidance", test_access_error_guidance);

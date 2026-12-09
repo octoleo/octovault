@@ -3,6 +3,23 @@
 #include "../../src/service/cli.c"
 #undef main
 
+static void verified_close_warning_output(void)
+{
+    if (g_test_subprocess()) {
+        g_autoptr(JsonParser) parser = json_parser_new();
+        g_assert_true(json_parser_load_from_data(parser,
+            "{\"ok\":true,\"data\":{\"status\":\"closed\",\"warnings\":[{\"code\":\"after_close_hook_failed\","
+            "\"message\":\"The vault is closed, but its after-lock script failed.\"}]}}", -1, NULL));
+        print_response(json_parser_get_root(parser), FALSE);
+        print_response(json_parser_get_root(parser), TRUE);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 5 * G_USEC_PER_SEC, 0);
+    g_test_trap_assert_passed();
+    g_test_trap_assert_stdout("*status: closed*warnings:*The vault is closed, but its after-lock script failed.*"
+                              "\"warnings\":[{\"code\":\"after_close_hook_failed\"*");
+}
+
 static void typed_options(void)
 {
     gchar *args[] = { "backup", "save", "--source", "/path with spaces", "--source", "/etc",
@@ -119,7 +136,8 @@ static void numeric_rejection(void)
 static void guided_vault_options(void)
 {
     gchar *args[] = { "vault", "create", "--name", "Personal files", "--directory", "/home/person/Vaults",
-        "--size-gb", "2.5", "--use-existing-key", "--key-file", "/home/person/existing.key" };
+        "--size-gb", "2.5", "--use-existing-key", "--key-file", "/home/person/existing.key",
+        "--close-apps", "browsers", "--close-apps", "terminals" };
     GError *error = NULL;
     gchar *encoded = make_request(G_N_ELEMENTS(args), args, &error);
     g_assert_no_error(error);
@@ -129,6 +147,10 @@ static void guided_vault_options(void)
     g_assert_true(json_object_get_boolean_member(params, "use_existing_key"));
     g_assert_cmpstr(json_object_get_string_member(params, "directory"), ==, "/home/person/Vaults");
     g_assert_cmpstr(json_object_get_string_member(params, "key_file"), ==, "/home/person/existing.key");
+    JsonArray *apps = json_object_get_array_member(params, "close_apps");
+    g_assert_cmpuint(json_array_get_length(apps), ==, 2);
+    g_assert_cmpstr(json_array_get_string_element(apps, 0), ==, "browsers");
+    g_assert_cmpstr(json_array_get_string_element(apps, 1), ==, "terminals");
     g_assert_false(json_object_has_member(params, "password"));
     g_free(encoded);
     args[8] = "--no-use-existing-key";
@@ -330,6 +352,7 @@ int main(int argc, char **argv)
     g_test_add_func("/cli/literal-restore-selection",literal_restore_selection);
     g_test_add_func("/cli/saved-task-routing", saved_task_routing);
     g_test_add_func("/cli/typed-options", typed_options);
+    g_test_add_func("/cli/verified-close-warning-output", verified_close_warning_output);
     g_test_add_func("/cli/secure-swap-confirmation", secure_swap_confirmation);
     g_test_add_func("/cli/restore-policy", restore_policy);
     g_test_add_func("/cli/secret-argv-rejection", invalid_secret_argument);

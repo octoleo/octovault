@@ -37,7 +37,7 @@ jobs:
       - name: Install build and integration-test dependencies
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates git build-essential debhelper pkg-config libgtk-4-dev libadwaita-1-dev libjson-glib-dev libfido2-dev libssl-dev libglib2.0-dev desktop-file-utils libxml2-utils appstream apt-utils jq rsync restic tomb cryptsetup-bin systemd systemd-sysv curl openssh-client gnupg pinentry-gnome3 steghide qrencode lsof polkitd dbus dbus-daemon xvfb xauth adwaita-icon-theme shellcheck xdg-desktop-portal xdg-desktop-portal-gtk
+          DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates git build-essential debhelper pkg-config libgtk-4-dev libadwaita-1-dev libjson-glib-dev libfido2-dev libssl-dev libglib2.0-dev libxcb1-dev libxcb-res0-dev libxau-dev desktop-file-utils libxml2-utils appstream apt-utils jq rsync restic tomb cryptsetup-bin systemd systemd-sysv curl openssh-client gnupg pinentry-gnome3 steghide qrencode lsof polkitd dbus dbus-daemon xvfb xauth xdotool python3-gi gir1.2-glib-2.0 adwaita-icon-theme shellcheck xdg-desktop-portal xdg-desktop-portal-gtk
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -228,9 +228,60 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  desktop-app-close:
+    name: Verify browser profile shutdown and Ptyxis shell history
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+      # Chromium's sandbox creates its own namespaces inside this disposable
+      # job. The applications run as a dedicated, unprivileged desktop user.
+      options: --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+    timeout-minutes: 20
+    steps:
+      - name: Install the desktop applications and test dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
+            ca-certificates git make gcc libc6-dev pkg-config libglib2.0-dev libxcb1-dev libxcb-res0-dev libxau-dev \
+            python3 bash procps dbus-daemon dbus-x11 xvfb xauth xdotool fonts-dejavu-core firefox-esr chromium chromium-sandbox ptyxis
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Run the close guard under a disposable desktop account
+        run: |
+          make build/close-window
+          install -Dm755 build/close-window /usr/libexec/octovault/close-window
+          install -Dm644 lib/octovault/close-apps.py /usr/lib/octovault/close-apps.py
+          install -Dm755 scripts/test-desktop-app-close.sh /tmp/octovault-test-desktop-app-close
+          useradd --create-home --shell /bin/bash octovault-app-test
+          install -d -m 0700 -o octovault-app-test -g octovault-app-test /tmp/octovault-app-runtime
+          runuser -u octovault-app-test -- xvfb-run -a bash scripts/test-close-window.sh
+          runuser -u octovault-app-test -- env OCTOVAULT_DISPOSABLE_TEST=1 XDG_RUNTIME_DIR=/tmp/octovault-app-runtime \
+            xvfb-run -a dbus-run-session -- bash /tmp/octovault-test-desktop-app-close
+
+  artifact-upgrade:
+    name: Upgrade from 1.5.0 on Ubuntu ${{ matrix.ubuntu }}
+    needs: package
+    runs-on: ubuntu-${{ matrix.ubuntu }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['24.04', '26.04']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: octovault-ubuntu-${{ matrix.ubuntu }}-amd64
+          path: packages
+      - name: Exercise the candidate package and recover data created with the previous release
+        run: bash scripts/test-vdm-upgrade.sh --artifact
+
   release:
     name: Publish versioned Debian packages on GitHub
-    needs: [package, vault-integration, secure-swap, authorization-integration, distribution]
+    needs: [package, vault-integration, secure-swap, authorization-integration, distribution, artifact-upgrade, desktop-app-close]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -322,11 +373,8 @@ jobs:
           done
 
   vdm-install:
-    name: Verify OctoVault upgrade and recovery on Ubuntu ${{ matrix.ubuntu }}
-    needs: [package, vdm-publish]
-    if: >-
-      !cancelled() && needs.package.result == 'success' &&
-      (github.event_name == 'pull_request' || needs.vdm-publish.result == 'success')
+    name: Verify published OctoVault upgrade and recovery on Ubuntu ${{ matrix.ubuntu }}
+    needs: vdm-publish
     runs-on: ubuntu-${{ matrix.ubuntu }}
     timeout-minutes: 25
     strategy:
@@ -337,27 +385,15 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: github.event_name == 'pull_request'
-        with:
-          name: octovault-ubuntu-${{ matrix.ubuntu }}-amd64
-          path: packages
       - name: Enroll the VM in signed OctoLeo updates
-        if: needs.vdm-publish.result == 'success'
         env:
           VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
         run: sudo env VDM_PACKAGES_URL="$VDM_PACKAGES_URL" GITHUB_REPOSITORY_OWNER="$GITHUB_REPOSITORY_OWNER" bash scripts/configure-vdm-apt.sh
       - name: Exercise the installed application across a genuine package upgrade
         env:
           VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
-          VERIFY_FEED: ${{ needs.vdm-publish.result == 'success' }}
           VERIFIED_SHA256: ${{ matrix.ubuntu == '24.04' && needs.vdm-publish.outputs.noble_sha256 || needs.vdm-publish.outputs.resolute_sha256 }}
-        run: |
-          if [[ $VERIFY_FEED == true ]]; then
-            bash scripts/test-vdm-upgrade.sh --feed
-          else
-            bash scripts/test-vdm-upgrade.sh --artifact
-          fi
+        run: bash scripts/test-vdm-upgrade.sh --feed
 
   apt-configuration:
     name: Check optional APT publication configuration

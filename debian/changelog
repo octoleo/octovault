@@ -1,3 +1,20 @@
+octovault (1.5.1) unstable; urgency=medium
+
+  * Offer to unlock configured vaults when the desktop is ready and retry
+    pending offers after session or service interruptions.
+  * Pair wake and screen-unlock offers with the event that closed the vault.
+  * Allow each vault to request graceful browser and terminal closure before
+    unmounting, including manual, sleep and shutdown closes.
+  * Use a verified Firefox window close request and check browser shutdown
+    records before unmounting vaults with browser closure enabled.
+  * Publish an unlocked vault at its checked directory even when the newer
+    util-linux mount interface rejects the descriptor target.
+  * Preserve close-triggered backups and report warnings when a post-close
+    hook fails after verified detachment.
+  * Exercise interactive Bash history persistence and the 1.5.0 upgrade path.
+
+ -- Vast Development Method <octoleo@users.noreply.github.com>  Wed, 09 Dec 2026 14:00:00 +0200
+
 octovault (1.5.0) unstable; urgency=medium
 
   * Require application authentication before showing vaults, backups,
