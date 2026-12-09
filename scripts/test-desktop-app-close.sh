@@ -110,6 +110,20 @@ mkdir -m 0700 "$chromium_profile" "$chromium_profile/Default"
 printf '{"session":{"restore_on_startup":1}}\n' > "$chromium_profile/Default/Preferences"
 printf '<title>OctoVaultChromiumCloseTest</title>\n' > "$chromium_page"
 
+# Firefox can leave its legacy WM_NAME at "Mozilla Firefox" even after the tab
+# renders. The browser publishes the UTF-8 tab title in _NET_WM_NAME.
+visible_browser_tab() {
+    local pid=$1 marker=$2 xid title
+    while IFS= read -r xid; do
+        title=$(xprop -id "$xid" _NET_WM_NAME 2>/dev/null) || continue
+        if [[ $title == *"$marker"* ]]; then
+            printf '%s\n' "$xid"
+            return 0
+        fi
+    done < <(xdotool search --onlyvisible --pid "$pid" 2>/dev/null)
+    return 1
+}
+
 # On the second launch, the saved session must supply the URL.
 open_chromium() {
     local deadline=$((SECONDS + 120))
@@ -118,7 +132,7 @@ open_chromium() {
         --no-first-run --no-default-browser-check "$@" >> "$fixture/chromium.log" 2>&1 &
     chromium_pid=$!
     while kill -0 "$chromium_pid" 2>/dev/null && ((SECONDS < deadline)); do
-        if chromium_window=$(xdotool search --onlyvisible --limit 1 --name 'OctoVaultChromiumCloseTest' 2>/dev/null); then
+        if chromium_window=$(visible_browser_tab "$chromium_pid" OctoVaultChromiumCloseTest); then
             return
         fi
         sleep 1
@@ -138,9 +152,9 @@ assert_chromium_tab() {
     local visible
     kill -0 "$chromium_pid" 2>/dev/null || fail 'An unselected Chromium process exited.'
     expect_running chromium
-    visible=$(xdotool search --onlyvisible --name 'OctoVaultChromiumCloseTest' 2>/dev/null) ||
+    visible=$(visible_browser_tab "$chromium_pid" OctoVaultChromiumCloseTest) ||
         fail 'The test tab disappeared from the unselected Chromium browser.'
-    grep -Fxq "$chromium_window" <<<"$visible" ||
+    [[ $visible == "$chromium_window" ]] ||
         fail 'The unselected Chromium browser lost its original window or test tab.'
 }
 
@@ -163,7 +177,7 @@ firefox-esr --no-remote --profile "$profile" --new-window "$firefox_url" > "$fix
 browser_pid=$!
 window=''
 for ((i=0; i<120; i++)); do
-    window=$(xdotool search --onlyvisible --name OctoVaultFirefoxCloseTest 2>/dev/null) && break
+    window=$(visible_browser_tab "$browser_pid" OctoVaultFirefoxCloseTest) && break
     kill -0 "$browser_pid" 2>/dev/null || break
     sleep 1
 done
@@ -174,12 +188,7 @@ if [[ -z $window ]]; then
         ps -u "$UID" -o pid,ppid,state,etimes,comm --forest || true
         echo 'Mapped X11 windows on the private test display:'
         while IFS= read -r xid; do
-            if command -v xprop >/dev/null; then
-                xprop -id "$xid" WM_CLASS WM_NAME _NET_WM_NAME _NET_WM_PID || true
-            else
-                printf 'window=%s title=%s pid=%s\n' "$xid" "$(xdotool getwindowname "$xid" 2>/dev/null || true)" \
-                    "$(xdotool getwindowpid "$xid" 2>/dev/null || true)"
-            fi
+            xprop -id "$xid" WM_CLASS WM_NAME _NET_WM_NAME _NET_WM_PID || true
         done < <(xdotool search --onlyvisible --name '.+' 2>/dev/null || true)
         echo 'Files created in the disposable Firefox profile:'
         find "$profile" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort

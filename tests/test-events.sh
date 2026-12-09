@@ -320,7 +320,7 @@ for status in 3 4; do (
 (
     OV_ROOT="$work/unaffected"; OV_PARAMS='{"event":"sleep"}'
     ov_save vaults quiet '{"close_on":["shutdown"]}'
-    exec 8>"$OV_ROOT/backup.lock"; flock -x 8
+    exec 8>"$OV_ROOT/backup.lock"; command flock -x 8
     flock() {
         if [[ $1 == -w ]]; then shift 2; command flock -n "$@"; else command flock "$@"; fi
     }

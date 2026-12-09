@@ -554,6 +554,34 @@ static void pending_bound_session(void)
     g_assert_false(access_pending_current(&p));
     access_unwatch_request(&p);
 }
+static void unlock_after_unswept_expiry(void)
+{
+    reset_access();
+    Pending owner = access_pending(":1.1");
+    grant_test_lease(&owner, "system");
+    AccessLease *lease = g_hash_table_lookup(access_leases, owner.sender);
+    g_assert_nonnull(lease);
+    Pending previous = access_pending(owner.sender);
+    lease->expires = g_get_monotonic_time() - 1;
+    g_assert_null(access_lease_for(owner.sender, owner.uid));
+
+    Pending fresh = access_pending(owner.sender);
+    access_begin_request(&fresh);
+    g_assert_false(g_hash_table_contains(access_leases, owner.sender));
+    g_assert_false(access_pending_current(&previous));
+    g_assert_true(access_pending_current(&fresh));
+    access_expire_leases(NULL);
+    g_assert_true(access_pending_current(&fresh));
+    g_assert_null(access_lease_for(owner.sender, owner.uid));
+
+    Pending lock = access_pending(owner.sender);
+    lock.op = "access.lock";
+    access_begin_request(&lock);
+    g_assert_false(access_pending_current(&previous));
+    g_assert_false(access_pending_current(&fresh));
+    g_assert_true(access_pending_current(&lock));
+}
+
 static void lease_scope_and_expiry(void)
 {
     reset_access(); if (!prepare_policy()) return;
@@ -914,6 +942,7 @@ int main(int argc, char **argv)
     g_test_add_func("/daemon/access/stale-session-failure", stale_session_failure);
     g_test_add_func("/daemon/access/pending-bound-session", pending_bound_session);
     g_test_add_func("/daemon/access/lease-scope-and-expiry", lease_scope_and_expiry);
+    g_test_add_func("/daemon/access/unlock-after-unswept-expiry", unlock_after_unswept_expiry);
     g_test_add_func("/daemon/access/recovery-result-lifetime", recovery_result_lifetime);
     g_test_add_func("/daemon/power-close-readers", power_close_only_stops_affected_readers);
     g_test_add_func("/daemon/access/signals-and-bounded-tracking", signal_revocation_and_bounded_tracking);

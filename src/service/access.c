@@ -892,16 +892,30 @@ static void access_session_ready(Pending *p)
     }
     json_object_unref(store); access_require_lease(p);
 }
-static void access_authorize(Pending *p)
+static void access_begin_request(Pending *p)
 {
     access_runtime_init();
     if (!g_hash_table_contains(access_sender_revisions, p->sender))
         g_hash_table_insert(access_sender_revisions, g_strdup(p->sender), g_new0(guint64, 1));
-    p->policy_revision = access_policy_revision; p->sender_revision = access_revision(access_sender_revisions, p->sender);
     if (!strcmp(p->op, "access.lock")) {
-        access_revoke_sender(p->sender); p->sender_revision = access_revision(access_sender_revisions, p->sender);
-        access_resolve_session(p); return;
+        access_revoke_sender(p->sender);
+    } else if (!strcmp(p->op, "access.unlock")) {
+        AccessLease *old = g_hash_table_lookup(access_leases, p->sender);
+        /* Expiry is immediate, even between timer ticks. Invalidate the old
+         * generation before binding a fresh authentication to this sender.
+         * Like a renewal, this mustn't notify the caller to dismiss its new
+         * unlock dialog. Independent session locks and revocations still do. */
+        if (old && old->expires <= g_get_monotonic_time())
+            access_invalidate_sender(p->sender, FALSE);
     }
+    p->policy_revision = access_policy_revision;
+    p->sender_revision = access_revision(access_sender_revisions, p->sender);
+}
+
+static void access_authorize(Pending *p)
+{
+    access_begin_request(p);
+    if (!strcmp(p->op, "access.lock")) { access_resolve_session(p); return; }
     if (connection && (!access_monitor || g_file_monitor_is_cancelled(access_monitor)) && strcmp(p->op, "event.session")) {
         access_revoke_all();
         access_error(p, "ACCESS_STORAGE_ERROR", "The service cannot monitor administrator access settings safely. Restart the OctoVault service after repairing its state directory."); return;

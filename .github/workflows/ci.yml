@@ -244,7 +244,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
             ca-certificates git make gcc libc6-dev pkg-config libglib2.0-dev libxcb1-dev libxcb-res0-dev libxau-dev \
-            python3 bash procps dbus-daemon dbus-x11 xvfb xauth xdotool fonts-dejavu-core firefox-esr chromium chromium-sandbox ptyxis
+            python3 bash procps dbus-daemon dbus-x11 xvfb xauth xdotool x11-utils fonts-dejavu-core firefox-esr chromium chromium-sandbox ptyxis
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
