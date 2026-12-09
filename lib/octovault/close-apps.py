@@ -15,13 +15,64 @@ from pathlib import Path
 
 
 FIREFOX = {"firefox", "firefox-bin", "firefox-esr"}
-CHROMIUM = {
-    "chrome", "chromium", "chromium-browser",
-    "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable",
-}
-BROWSERS = FIREFOX | CHROMIUM
+GOOGLE_CHROME = {"google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable"}
+CHROMIUM = {"chromium", "chromium-browser"}
+# Both projects ship binaries named "chrome". An unidentified one can block a
+# close for either product but must never receive a quit request.
+UNIDENTIFIED_CHROME = "chrome"
+CHROME_FAMILY = GOOGLE_CHROME | CHROMIUM
+BROWSERS = FIREFOX | CHROME_FAMILY | {UNIDENTIFIED_CHROME}
 TERMINALS = {"ptyxis", "ptyxis-agent"}
-GROUPS = {"browsers": BROWSERS, "terminals": TERMINALS}
+APPLICATIONS = {
+    "firefox": FIREFOX, "chrome": GOOGLE_CHROME | {UNIDENTIFIED_CHROME},
+    "chromium": CHROMIUM | {UNIDENTIFIED_CHROME}, "ptyxis": TERMINALS,
+}
+ALIASES = {"browsers": {"firefox", "chrome", "chromium"}, "terminals": {"ptyxis"}}
+GROUPS = {**APPLICATIONS, "browsers": BROWSERS, "terminals": TERMINALS}
+ALL_NAMES = BROWSERS | TERMINALS
+
+
+def flatpak_application(directory):
+    try:
+        fd = os.open("root/.flatpak-info", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            metadata = stream.read(65537)
+    except OSError:
+        return None
+    if len(metadata) > 65536:
+        return None
+    section = b""
+    for line in metadata.splitlines():
+        if line.startswith(b"["):
+            section = line.strip()
+        elif section == b"[Application]" and line.startswith(b"name="):
+            return line[5:].strip()
+    return None
+
+
+def executable_name(path, directory):
+    original = Path(path.removesuffix(" (deleted)"))
+    if original.name != UNIDENTIFIED_CHROME:
+        return original.name
+    # These are package installation paths, not substrings of a user's home,
+    # argv[0], the browser's desktop file, or a window title.
+    parent = original.parent
+    if parent.parent == Path("/opt/google") and parent.name in {"chrome", "chrome-beta", "chrome-unstable"}:
+        return "google-chrome"
+    if parent.parent in {Path("/usr/lib"), Path("/usr/lib64"), Path("/opt")} and parent.name in CHROMIUM:
+        return "chromium"
+    for snap in (Path("/snap/chromium"), Path("/var/lib/snapd/snap/chromium")):
+        if original.is_relative_to(snap):
+            return "chromium"
+    app = flatpak_application(directory)
+    if app in {b"com.google.Chrome", b"com.google.ChromeBeta", b"com.google.ChromeDev"}:
+        return "google-chrome"
+    if app == b"org.chromium.Chromium":
+        return "chromium"
+    return UNIDENTIFIED_CHROME
 
 
 @dataclass(frozen=True)
@@ -38,7 +89,7 @@ class Process:
         return self.pid, self.started
 
 
-def inspect_process(pid, uid):
+def inspect_process(pid, uid, names=ALL_NAMES):
     # Stat's comm is parenthesized and may contain spaces and right parentheses.
     # Read through a pinned proc directory so PID reuse cannot mix two processes.
     try:
@@ -60,17 +111,28 @@ def inspect_process(pid, uid):
         if fields[0] in (b"Z", b"X") or int(fields[6]) & 0x00200000:  # PF_KTHREAD
             return None
         try:
-            executable = os.path.basename(os.readlink("exe", dir_fd=directory)).removesuffix(" (deleted)")
+            executable = executable_name(os.readlink("exe", dir_fd=directory), directory)
         except PermissionError:
             # Linux restricts exe even to the owner for non-dumpable processes.
             # Inspect the kernel name and argv[0] only; never retain or log arguments.
             name = os.fsdecode(comm.split(b"(", 1)[1])
-            with os.fdopen(os.open("cmdline", os.O_RDONLY, dir_fd=directory), "rb") as command:
-                first = command.read(4096).split(b"\0", 1)[0]
-            candidate = os.path.basename(os.fsdecode(first))
-            executable = candidate if candidate and name == candidate[:15] else name
+            executable = name
+            if name == UNIDENTIFIED_CHROME:
+                executable = executable_name(name, directory)
+            else:
+                truncated = {item for item in ALL_NAMES if len(item) > 15 and item[:15] == name}
+                if truncated & names:
+                    with os.fdopen(os.open("cmdline", os.O_RDONLY, dir_fd=directory), "rb") as command:
+                        first = command.read(4096).split(b"\0", 1)[0]
+                    candidate = os.path.basename(os.fsdecode(first))
+                    if candidate in truncated:
+                        executable = candidate
+                elif len(truncated) == 1:
+                    # Only marks an unselected application boundary. Its
+                    # arguments and profile are irrelevant to this request.
+                    executable = next(iter(truncated))
         primary, catches_int = True, False
-        if executable in BROWSERS:
+        if executable in names and executable in BROWSERS:
             # A reparented renderer is still a blocker. It can never receive an
             # application-level quit request, even if the main process vanished.
             arguments = read_file("cmdline").split(b"\0")[1:]
@@ -94,12 +156,12 @@ def inspect_process(pid, uid):
         os.close(directory)
 
 
-def snapshot():
+def snapshot(names=ALL_NAMES):
     processes = {}
     uid = os.getuid()
     for item in Path("/proc").iterdir():
         if item.name.isdecimal():
-            process = inspect_process(int(item.name), uid)
+            process = inspect_process(int(item.name), uid, names)
             if process:
                 processes[process.pid] = process
     return processes
@@ -118,7 +180,7 @@ def request_exit(process):
             return False
         if current.executable in TERMINALS:
             quit_signal = signal.SIGTERM
-        elif current.executable in CHROMIUM and current.primary and current.catches_int:
+        elif current.executable in CHROME_FAMILY and current.primary and current.catches_int:
             # Chromium's installed INT handler calls AttemptExit on the UI
             # thread. TERM can invoke session-ending/forced shutdown instead.
             quit_signal = signal.SIGINT
@@ -252,25 +314,30 @@ def firefox_window_quit(process, timeout):
         return False
 
 
-def browser_roots(processes):
-    return {p.identity for p in processes.values() if p.primary and p.executable in BROWSERS}
+def browser_roots(processes, names):
+    selected = names & BROWSERS
+    return {p.identity for p in processes.values() if p.primary and p.executable in selected}
 
 
 class ExitRequests:
-    def __init__(self, resources, *, watch_browsers=True):
+    def __init__(self, resources, names):
         self.resources = resources
-        self.watch_browsers = watch_browsers
+        self.names = names
         self.browsers = {}
         self.current_browsers = set()
         self.deadline = time.monotonic() + 60
 
     def scan(self):
-        processes = snapshot()
-        if self.watch_browsers:
-            self.current_browsers = browser_roots(processes)
+        processes = snapshot(self.names)
+        self.current_browsers = browser_roots(processes, self.names)
         return processes
 
     def request(self, process):
+        if process.executable not in self.names:
+            return
+        if process.executable == UNIDENTIFIED_CHROME:
+            self.browsers[process.identity] = []
+            return False
         if process.executable in TERMINALS:
             request_exit(process)
             return
@@ -309,24 +376,36 @@ def protected_processes(processes, names, tracked):
         descendants[process.parent].append(process.pid)
     # Keep observing children even after terminal windows and agents exit and
     # the desktop reparents their shells. A shell may still be flushing history.
-    live = matches | {p.pid for p in processes.values() if p.identity in tracked}
+    # A different, identifiable application starts its own process tree, even
+    # when a browser or terminal launched it. Its children belong to its own
+    # selection. A selected app nested further below is still a match.
+    excluded = {p.pid for p in processes.values() if p.executable in ALL_NAMES and p.pid not in matches}
+    remaining = deque(excluded)
+    while remaining:
+        for child in descendants[remaining.popleft()]:
+            if child not in matches and child not in excluded:
+                excluded.add(child)
+                remaining.append(child)
+    live = matches | {p.pid for p in processes.values() if p.pid not in excluded and p.identity in tracked}
     remaining = deque(live)
     while remaining:
         for child in descendants[remaining.popleft()]:
-            if child not in live:
+            if child not in live and child not in excluded:
                 live.add(child)
                 remaining.append(child)
     return matches, {processes[pid].identity for pid in live}
 
 
 def has_matching_ancestor(process, processes, matches):
-    # Launchers and supervisors can sit between two matching executables.
-    # Only signal the outer application until its process tree has separated.
+    # A selected browser may have started another independently selected app.
+    # Suppress only repeat requests within the same application's own tree.
+    products = (FIREFOX, GOOGLE_CHROME, CHROMIUM, TERMINALS)
+    own_names = next((product for product in products if process.executable in product), {process.executable})
     parent = process.parent
     visited = set()
     while parent in processes and parent not in visited:
-        if parent in matches:
-            return True
+        if processes[parent].executable in ALL_NAMES:
+            return parent in matches and processes[parent].executable in own_names
         visited.add(parent)
         parent = processes[parent].parent
     return False
@@ -364,18 +443,27 @@ def main(arguments):
         return 2
     if any(group not in GROUPS for group in arguments[1:]):
         return 2
-    names = set().union(*(GROUPS[group] for group in arguments[1:]))
+    selected = set().union(*(ALIASES.get(item, {item}) for item in arguments[1:]))
+    names = set().union(*(APPLICATIONS[item] for item in selected))
     if arguments[0] == "check":
-        return int(any(process.executable in names for process in snapshot().values()))
+        return int(any(process.executable in names for process in snapshot(names).values()))
     if arguments[0] == "recheck":
         # Empty, truncated or invalid state cannot authorize a second-pass
         # close. The caller owns the file; no path crosses into this helper.
         previous = json.load(sys.stdin)
+        # Bind the survivor list to the exact selection. Legacy temporary
+        # receipts apply only to callers still using the original group names.
+        if isinstance(previous, dict) and "applications" in previous:
+            if previous["applications"] != sorted(selected):
+                return 2
+        elif not all(item in ALIASES for item in arguments[1:]):
+            return 2
         if names & BROWSERS:
             # Only a first pass that verified every browser profile can write
             # this state. It may leave an orphaned helper or shell to wait for.
             if not isinstance(previous, dict) or previous.get("browser_profiles_verified") is not True:
                 return 4
+        if isinstance(previous, dict):
             previous = previous.get("survivors")
         if (not isinstance(previous, list) or not previous
                 or not all(isinstance(pair, list) and len(pair) == 2
@@ -384,9 +472,8 @@ def main(arguments):
         restarted = set()
 
         def scan_remaining():
-            processes = snapshot()
-            if names & BROWSERS:
-                restarted.update(browser_roots(processes))
+            processes = snapshot(names)
+            restarted.update(browser_roots(processes, names))
             return processes
 
         survivors = wait_until_closed(names, previous=map(tuple, previous), scan=scan_remaining, timeout=5)
@@ -395,15 +482,15 @@ def main(arguments):
 
     else:
         with ExitStack() as resources:
-            requests = ExitRequests(resources, watch_browsers=bool(names & BROWSERS))
+            requests = ExitRequests(resources, names)
             survivors = wait_until_closed(names, scan=requests.scan, send=requests.request)
             result = requests.status(survivors)
             if result in (3, 4):
                 return result
     if survivors:
-        state = sorted(survivors)
+        state = {"applications": sorted(selected), "survivors": sorted(survivors)}
         if names & BROWSERS:
-            state = {"browser_profiles_verified": True, "survivors": state}
+            state["browser_profiles_verified"] = True
         json.dump(state, sys.stdout)
         return 1
     return 0

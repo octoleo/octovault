@@ -181,8 +181,8 @@ sleep or screen lock to enable its corresponding offer to reopen.
 A vault closed manually before that event remains closed on return.
 If the desktop locks during sleep, OctoVault waits for screen unlock.
 .PP
-Under Applications to close before locking this vault, select browsers
-(Firefox, Chrome and Chromium), Ptyxis terminals, or both.
+Under Applications to close before locking this vault, select Firefox,
+Google Chrome, Chromium or Ptyxis individually.
 These choices apply to manual and automatic closes. They start disabled.
 The selection applies across the vault owner's account.
 OctoVault requests a normal window close for a verified local Firefox X11
@@ -192,9 +192,11 @@ record before proceeding.
 OctoVault waits for process exit and a five-second quiet period. If the
 applications stay open, the dependent vault stays mounted even when force
 closing was selected. A failed sleep guard prevents a normal systemd suspend.
-Shutdown may continue after a failed close. To configure both groups with the CLI, repeat
-.B --close-apps browsers --close-apps terminals
-on vault create, import or update. Supply an empty close_apps array in a
+Shutdown may continue after a failed close. To select Firefox and Ptyxis
+with the CLI, pass
+.B --close-apps firefox --close-apps ptyxis
+on vault create, import or update. Use chrome for Google Chrome and
+chromium for Chromium. Supply an empty close_apps array in a
 JSON request to clear the selection.
 .PP
 Create a passphrase-protected vault first, then choose Add FIDO2 security key

@@ -137,7 +137,7 @@ static void guided_vault_options(void)
 {
     gchar *args[] = { "vault", "create", "--name", "Personal files", "--directory", "/home/person/Vaults",
         "--size-gb", "2.5", "--use-existing-key", "--key-file", "/home/person/existing.key",
-        "--close-apps", "browsers", "--close-apps", "terminals" };
+        "--close-apps", "firefox", "--close-apps", "ptyxis" };
     GError *error = NULL;
     gchar *encoded = make_request(G_N_ELEMENTS(args), args, &error);
     g_assert_no_error(error);
@@ -149,8 +149,8 @@ static void guided_vault_options(void)
     g_assert_cmpstr(json_object_get_string_member(params, "key_file"), ==, "/home/person/existing.key");
     JsonArray *apps = json_object_get_array_member(params, "close_apps");
     g_assert_cmpuint(json_array_get_length(apps), ==, 2);
-    g_assert_cmpstr(json_array_get_string_element(apps, 0), ==, "browsers");
-    g_assert_cmpstr(json_array_get_string_element(apps, 1), ==, "terminals");
+    g_assert_cmpstr(json_array_get_string_element(apps, 0), ==, "firefox");
+    g_assert_cmpstr(json_array_get_string_element(apps, 1), ==, "ptyxis");
     g_assert_false(json_object_has_member(params, "password"));
     g_free(encoded);
     args[8] = "--no-use-existing-key";

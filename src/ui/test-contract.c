@@ -698,6 +698,25 @@ static GtkWindow *test_named_window(const char *title)
     return NULL;
 }
 
+static void test_close_application_names(void)
+{
+    const struct { const char *selection, *names; } cases[] = {
+        {"[]", ""},
+        {"[\"firefox\"]", "Firefox"},
+        {"[\"chrome\"]", "Google Chrome"},
+        {"[\"chromium\"]", "Chromium"},
+        {"[\"ptyxis\"]", "Ptyxis terminal"},
+        {"[\"terminals\",\"chrome\"]", "Google Chrome, Ptyxis terminal"},
+        {"[\"browsers\",\"firefox\"]", "Firefox, Google Chrome, Chromium"},
+        {"[\"browsers\",\"terminals\"]", "Firefox, Google Chrome, Chromium, Ptyxis terminal"}
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autoptr(JsonNode) saved = parse_json(cases[i].selection, NULL);
+        g_autofree char *names = close_application_names(saved);
+        g_assert_cmpstr(names, ==, cases[i].names);
+    }
+}
+
 static void test_native_vault_lock_settings(void)
 {
     if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) { g_test_skip("Native GTK test requires a display."); return; }
@@ -705,7 +724,7 @@ static void test_native_vault_lock_settings(void)
     gtk_init(); adw_init();
     App app = {.preview_instance = TRUE};
     app.window = GTK_WINDOW(gtk_window_new());
-    g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"system\",\"capabilities\":[\"vault.create\",\"vault.import\",\"vault.update\"]}", NULL);
+    g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"system\",\"capabilities\":[\"vault.create\",\"vault.import\",\"vault.update\",\"vault.close\"]}", NULL);
     access_apply(&app, json_node_get_object(grant));
     g_autoptr(JsonNode) saved = parse_json("{\"id\":\"saved\",\"name\":\"Work\",\"auth\":\"key\",\"key_file\":\"/tmp/vault.key\","
         "\"close_on\":[\"sleep\"],\"prompt_after_resume\":true,\"prompt_after_unlock\":true,\"close_apps\":[\"browsers\"]}", NULL);
@@ -731,8 +750,11 @@ static void test_native_vault_lock_settings(void)
         gtk_check_button_set_active(form->advanced, TRUE);
         g_assert_cmpint(gtk_widget_get_visible(wake->row), ==, editing);
         g_assert_false(gtk_widget_get_visible(unlock->row));
-        g_assert_cmpint(gtk_check_button_get_active(flag_button(apps, "browsers")), ==, editing);
-        g_assert_false(gtk_check_button_get_active(flag_button(apps, "terminals")));
+        const char *browsers[] = {"firefox", "chrome", "chromium"};
+        g_assert_cmpuint(apps->values->len, ==, 4);
+        for (guint j = 0; j < G_N_ELEMENTS(browsers); j++)
+            g_assert_cmpint(gtk_check_button_get_active(flag_button(apps, browsers[j])), ==, editing);
+        g_assert_false(gtk_check_button_get_active(flag_button(apps, "ptyxis")));
 
         gtk_check_button_set_active(flag_button(events, "screen-lock"), TRUE);
         gtk_check_button_set_active(flag_button(events, "sleep"), TRUE);
@@ -740,7 +762,10 @@ static void test_native_vault_lock_settings(void)
         g_assert_true(gtk_widget_get_visible(unlock->row));
         gtk_check_button_set_active(GTK_CHECK_BUTTON(wake->widget), TRUE);
         gtk_check_button_set_active(GTK_CHECK_BUTTON(unlock->widget), TRUE);
-        gtk_check_button_set_active(flag_button(apps, "terminals"), TRUE);
+        gtk_check_button_set_active(flag_button(apps, "firefox"), TRUE);
+        gtk_check_button_set_active(flag_button(apps, "chrome"), FALSE);
+        gtk_check_button_set_active(flag_button(apps, "chromium"), FALSE);
+        gtk_check_button_set_active(flag_button(apps, "ptyxis"), TRUE);
         gtk_check_button_set_active(flag_button(events, "sleep"), FALSE);
         g_assert_false(gtk_widget_get_visible(wake->row));
         gboolean valid;
@@ -748,8 +773,10 @@ static void test_native_vault_lock_settings(void)
         g_assert_true(valid);
         g_assert_false(json_object_get_boolean_member(params, "prompt_after_resume"));
         g_assert_true(json_object_get_boolean_member(params, "prompt_after_unlock"));
-        g_assert_true(string_array_has(json_object_get_member(params, "close_apps"), "terminals"));
-        g_assert_cmpint(string_array_has(json_object_get_member(params, "close_apps"), "browsers"), ==, editing);
+        JsonNode *selected = json_object_get_member(params, "close_apps");
+        g_assert_cmpuint(json_array_get_length(json_node_get_array(selected)), ==, 2);
+        g_assert_true(string_array_has(selected, "firefox"));
+        g_assert_true(string_array_has(selected, "ptyxis"));
         g_assert_false(boolean(params, "force_close"));
 
         gtk_check_button_set_active(form->advanced, FALSE);
@@ -757,10 +784,40 @@ static void test_native_vault_lock_settings(void)
         g_assert_true(valid);
         g_assert_cmpint(json_object_get_boolean_member(basic, "prompt_after_resume"), ==, editing);
         g_assert_false(json_object_get_boolean_member(basic, "prompt_after_unlock"));
-        g_assert_cmpint(string_array_has(json_object_get_member(basic, "close_apps"), "browsers"), ==, editing);
-        g_assert_false(string_array_has(json_object_get_member(basic, "close_apps"), "terminals"));
+        selected = json_object_get_member(basic, "close_apps");
+        g_assert_cmpuint(json_array_get_length(json_node_get_array(selected)), ==, editing ? 3 : 0);
+        for (guint j = 0; j < G_N_ELEMENTS(browsers); j++)
+            g_assert_cmpint(string_array_has(selected, browsers[j]), ==, editing);
         gtk_window_destroy(form->window);
     }
+    /* A saved terminal alias plus just Chrome must leave Firefox and Chromium alone. */
+    g_autoptr(JsonNode) mixed = parse_json("{\"id\":\"mixed\",\"name\":\"Work\",\"status\":\"open\","
+        "\"close_apps\":[\"chrome\",\"terminals\"]}", NULL);
+    JsonObject *record = json_node_get_object(mixed);
+    Form *edit = open_form(&app, "vault.update", "Vault settings", record);
+    g_assert_nonnull(edit);
+    Field *choices = find_field(edit, "close_apps");
+    g_assert_true(gtk_check_button_get_active(flag_button(choices, "chrome")));
+    g_assert_true(gtk_check_button_get_active(flag_button(choices, "ptyxis")));
+    g_assert_false(gtk_check_button_get_active(flag_button(choices, "chromium")));
+    g_assert_false(gtk_check_button_get_active(flag_button(choices, "firefox")));
+    gtk_window_destroy(edit->window);
+
+    Form *lock = open_form(&app, "vault.close", "Lock vault", record);
+    g_assert_nonnull(lock);
+    g_autoptr(GString) labels = g_string_new(NULL);
+    smoke_label_text(lock->content, labels);
+    g_assert_nonnull(strstr(labels->str, "Google Chrome, Ptyxis terminal"));
+    g_assert_null(strstr(labels->str, "Firefox"));
+    g_assert_null(strstr(labels->str, "Chromium"));
+    gtk_window_destroy(lock->window);
+
+    app.body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
+    gtk_window_set_child(app.window, GTK_WIDGET(app.body));
+    show_record(&app, record, 0);
+    g_string_truncate(labels, 0);
+    smoke_label_text(GTK_WIDGET(app.body), labels);
+    g_assert_nonnull(strstr(labels->str, "Applications to close before locking\nGoogle Chrome, Ptyxis terminal"));
     gtk_window_destroy(app.window);
     json_object_unref(app.access_state);
 }
@@ -1391,6 +1448,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/migration-recovery-contract",test_migration_recovery_contract);
     g_test_add_func("/ui/request-round-trip", test_request_round_trip);
     g_test_add_func("/ui/nested-policies", test_nested_policies);
+    g_test_add_func("/ui/close-application-names", test_close_application_names);
     g_test_add_func("/ui/restore-retention-contract", test_restore_and_retention_contract);
     g_test_add_func("/ui/readable-recovery", test_readable_recovery);
     g_test_add_func("/ui/openpgp-card-selection", test_openpgp_card_selection);

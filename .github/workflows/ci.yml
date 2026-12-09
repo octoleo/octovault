@@ -235,7 +235,8 @@ jobs:
       image: debian:trixie
       # Chromium's sandbox creates its own namespaces inside this disposable
       # job. The applications run as a dedicated, unprivileged desktop user.
-      options: --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+      # Both graphical browsers share this display and its /dev/shm mount.
+      options: --cap-add SYS_ADMIN --security-opt apparmor=unconfined --shm-size=1g
     timeout-minutes: 20
     steps:
       - name: Install the desktop applications and test dependencies

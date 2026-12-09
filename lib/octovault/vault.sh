@@ -8,9 +8,7 @@ ov_vault_field() { jq -r --arg key "$2" '.[$key] // empty' <<< "$1"; }
 # A missing selection in a pre-1.5.1 record means that no application is
 # closed. Reject a damaged selection even during an unattended safety lock.
 ov_vault_close_app_selection() {
-    jq -er 'if has("close_apps") then .close_apps else [] end |
-        select(type=="array" and length<=2 and length==(unique|length) and
-               all(.[]; IN("browsers","terminals"))) | join(" ")' <<< "$1"
+    jq -L "${BASH_SOURCE[0]%/*}" -er 'include "vault-close-apps"; close_app_ids | join(" ")' <<< "$1"
 }
 
 ov_vault_app_guard() {
@@ -20,33 +18,47 @@ ov_vault_app_guard() {
 }
 
 ov_vault_prepare_close_app() {
-    local family=$1 state=${2:-/dev/null}
-    case $family in browsers|terminals) ;; *) return 2 ;; esac
-    ov_vault_app_guard prepare "$family" </dev/null >"$state"
+    local app=$1 state=${2:-/dev/null}
+    case $app in firefox|chrome|chromium|ptyxis) ;; *) return 2 ;; esac
+    ov_vault_app_guard prepare "$app" </dev/null >"$state"
 }
 
 ov_vault_recheck_close_app() {
-    local family=$1 state=$2
-    case $family in browsers|terminals) ;; *) return 2 ;; esac
+    local app=$1 state=$2
+    case $app in firefox|chrome|chromium|ptyxis) ;; *) return 2 ;; esac
     [[ -s $state && ! -L $state ]] || return 2
-    ov_vault_app_guard recheck "$family" <"$state" >/dev/null
+    ov_vault_app_guard recheck "$app" <"$state" >/dev/null
 }
 
 ov_vault_guard_selected_apps() {
-    local operation=$1 record=$2 selection status=0
-    local -a families=()
+    local operation=$1 record=$2 selection app status=0
+    local -a apps=()
     selection=$(ov_vault_close_app_selection "$record") ||
         ov_fail invalid_vault 'The vault application-close selection is invalid. Review its settings before locking.'
     [[ -n $selection ]] || return 0
-    IFS=' ' read -r -a families <<< "$selection"
+    IFS=' ' read -r -a apps <<< "$selection"
     if [[ $operation == prepare ]]; then
-        if [[ " $selection " == *' browsers '* ]]; then
+        if [[ $selection != ptyxis ]]; then
             ov_progress applications 'Waiting for applications to finish. If a browser stays open, use its Quit command.' 20
         else
             ov_progress applications 'Waiting for the selected applications and their processes to finish.' 20
         fi
     fi
-    ov_vault_app_guard "$operation" "${families[@]}" </dev/null >/dev/null || status=$?
+    if [[ $operation == check && -n ${OV_EVENT_APP_FAILURE_FILE:-} ]]; then
+        # A new application may have appeared since the shared preparation.
+        # Attribute a failed final check to that application so the other
+        # vaults in this transition can still close independently.
+        for app in "${apps[@]}"; do
+            ov_vault_app_guard check "$app" </dev/null >/dev/null || status=$?
+            if ((status != 0)); then
+                printf '%s\n' "$app" > "$OV_EVENT_APP_FAILURE_FILE" ||
+                    ov_fail storage_error 'Could not record the failed application check.'
+                break
+            fi
+        done
+    else
+        ov_vault_app_guard "$operation" "${apps[@]}" </dev/null >/dev/null || status=$?
+    fi
     case $status in
         0) return 0 ;;
         1) ov_fail applications_busy 'A selected application or one of its processes is still running or restarted. The vault has not been closed.' ;;
@@ -827,7 +839,7 @@ ov_vault_validate_record() {
     local record=$1
     ov_record_scope "$record" >/dev/null
     ov_vault_validate_fido2 "$record"
-    ov_vault_close_app_selection "$record" >/dev/null || ov_fail invalid_vault 'Choose a supported application group only once.'
+    ov_vault_close_app_selection "$record" >/dev/null || ov_fail invalid_vault 'Choose only supported applications and list each selection once.'
     if [[ ${OV_EXECUTION_SCOPE:-system} == personal && $(ov_vault_field "$record" swap_policy) == disable ]]; then
         ov_fail admin_required "Configuring a vault to disable system swap requires administrator access."
     fi

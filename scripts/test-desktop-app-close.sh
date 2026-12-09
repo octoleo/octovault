@@ -31,7 +31,7 @@ else:
 PY
 
 guard() { /usr/bin/python3 -I /usr/lib/octovault/close-apps.py "$@"; }
-guard check browsers terminals || fail 'The disposable account must have no existing browser or terminal.'
+guard check firefox chrome chromium ptyxis || fail 'The disposable account must have no existing browser or terminal.'
 export XAUTHORITY=${XAUTHORITY:-"$HOME/.Xauthority"}
 fixture=$(mktemp -d)
 cleanup() {
@@ -47,9 +47,9 @@ export MOZ_ENABLE_WAYLAND=0 MOZ_CRASHREPORTER_DISABLE=1
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
 
 expect_running() {
-    local family=$1 rc=0
-    guard check "$family" || rc=$?
-    [[ $rc == 1 ]] || fail "The close guard did not identify the real $family application."
+    local app=$1 rc=0
+    guard check "$app" || rc=$?
+    [[ $rc == 1 ]] || fail "The close guard did not identify the real $app application."
 }
 wait_for_exit() {
     local pid=$1
@@ -95,51 +95,14 @@ for ((i=0; i<30; i++)); do
 done
 [[ -s $fixture/command-result && $(wc -l < "$fixture/bash-prompts") -ge 2 && ! -s $HOME/terminal.history ]] ||
     fail 'Bash did not complete the typed command and return to its prompt with history in memory.'
-expect_running terminals
-guard prepare terminals || fail 'The close guard could not close Ptyxis.'
+expect_running ptyxis
+guard prepare ptyxis || fail 'The close guard could not close Ptyxis.'
 wait_for_exit "$terminal_pid"
 wait "$terminal_pid" || true  # Ptyxis may return 143 after its shell flushes.
-guard check terminals
+guard check ptyxis
 grep -Fxq "$terminal_command" "$HOME/terminal.history" ||
     fail 'The Bash history entry was missing after closing Ptyxis.'
 echo 'Ptyxis closed and its Bash history was saved.'
-
-profile="$HOME/firefox-profile"
-mkdir "$profile"
-printf '<html><title>OctoVaultFirefoxCloseTest</title><body>Window close check</body></html>\n' > "$HOME/page.html"
-cat > "$profile/user.js" <<'PREFS'
-user_pref("browser.shell.checkDefaultBrowser", false);
-user_pref("browser.aboutwelcome.enabled", false);
-user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
-user_pref("browser.startup.firstrunSkipsHomepage", true);
-user_pref("browser.startup.homepage_override.mstone", "ignore");
-user_pref("browser.tabs.warnOnClose", false);
-PREFS
-firefox-esr --no-remote --profile "$profile" "file://$HOME/page.html" > "$fixture/firefox.log" 2>&1 &
-browser_pid=$!
-window=''
-for ((i=0; i<120; i++)); do
-    window=$(xdotool search --onlyvisible --name OctoVaultFirefoxCloseTest 2>/dev/null) && break
-    kill -0 "$browser_pid" 2>/dev/null || break
-    sleep 1
-done
-[[ -n $window ]] || { cat "$fixture/firefox.log" >&2; fail 'Firefox did not render the test page.'; }
-expect_running browsers
-guard prepare browsers || fail 'The close guard could not confirm Firefox shutdown.'
-wait_for_exit "$browser_pid"
-wait "$browser_pid" || fail 'Firefox did not exit normally.'
-guard check browsers
-python3 - "$profile/sessionCheckpoints.json" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as stream:
-    checkpoints = json.load(stream)
-for checkpoint in ("quit-application", "sessionstore-final-state-write-complete", "profile-before-change"):
-    if checkpoints.get(checkpoint) is not True:
-        sys.exit(f"Firefox did not complete {checkpoint}.")
-PY
-echo 'Firefox closed its rendered page, saved its session and finished shutting down the profile.'
 
 chromium_profile="$fixture/chromium-profile"
 chromium_page="$HOME/chromium-test.html"
@@ -155,7 +118,7 @@ open_chromium() {
         --no-first-run --no-default-browser-check "$@" >> "$fixture/chromium.log" 2>&1 &
     chromium_pid=$!
     while kill -0 "$chromium_pid" 2>/dev/null && ((SECONDS < deadline)); do
-        if xdotool search --onlyvisible --name 'OctoVaultChromiumCloseTest' >/dev/null 2>&1; then
+        if chromium_window=$(xdotool search --onlyvisible --limit 1 --name 'OctoVaultChromiumCloseTest' 2>/dev/null); then
             return
         fi
         sleep 1
@@ -165,13 +128,94 @@ open_chromium() {
 }
 
 close_chromium() {
-    expect_running browsers
-    guard prepare browsers || fail 'The close guard could not confirm Chromium shutdown.'
+    expect_running chromium
+    guard prepare chromium || fail 'The close guard could not confirm Chromium shutdown.'
     wait_for_exit "$chromium_pid"
     wait "$chromium_pid" || fail 'Chromium did not exit normally.'
-    guard check browsers
+    guard check chromium
 }
+assert_chromium_tab() {
+    local visible
+    kill -0 "$chromium_pid" 2>/dev/null || fail 'An unselected Chromium process exited.'
+    expect_running chromium
+    visible=$(xdotool search --onlyvisible --name 'OctoVaultChromiumCloseTest' 2>/dev/null) ||
+        fail 'The test tab disappeared from the unselected Chromium browser.'
+    grep -Fxq "$chromium_window" <<<"$visible" ||
+        fail 'The unselected Chromium browser lost its original window or test tab.'
+}
+
 open_chromium "file://$chromium_page"
+
+profile="$HOME/firefox-profile"
+mkdir "$profile"
+printf '<html><title>OctoVaultFirefoxCloseTest</title><body>Window close check</body></html>\n' > "$HOME/page.html"
+cat > "$profile/user.js" <<'PREFS'
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("browser.startup.firstrunSkipsHomepage", true);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.tabs.warnOnClose", false);
+PREFS
+firefox_url="file://$HOME/page.html"
+printf 'user_pref("browser.startup.page", 1);\nuser_pref("browser.startup.homepage", "%s");\n' "$firefox_url" >> "$profile/user.js"
+firefox-esr --no-remote --profile "$profile" --new-window "$firefox_url" > "$fixture/firefox.log" 2>&1 &
+browser_pid=$!
+window=''
+for ((i=0; i<120; i++)); do
+    window=$(xdotool search --onlyvisible --name OctoVaultFirefoxCloseTest 2>/dev/null) && break
+    kill -0 "$browser_pid" 2>/dev/null || break
+    sleep 1
+done
+if [[ -z $window ]]; then
+    {
+        echo 'Firefox version and final process state on the disposable desktop:'
+        firefox-esr --version || true
+        ps -u "$UID" -o pid,ppid,state,etimes,comm --forest || true
+        echo 'Mapped X11 windows on the private test display:'
+        while IFS= read -r xid; do
+            if command -v xprop >/dev/null; then
+                xprop -id "$xid" WM_CLASS WM_NAME _NET_WM_NAME _NET_WM_PID || true
+            else
+                printf 'window=%s title=%s pid=%s\n' "$xid" "$(xdotool getwindowname "$xid" 2>/dev/null || true)" \
+                    "$(xdotool getwindowpid "$xid" 2>/dev/null || true)"
+            fi
+        done < <(xdotool search --onlyvisible --name '.+' 2>/dev/null || true)
+        echo 'Files created in the disposable Firefox profile:'
+        find "$profile" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort
+        echo 'Firefox process output:'
+        cat "$fixture/firefox.log"
+    } >&2
+    fail 'Firefox did not render the test page.'
+fi
+expect_running firefox
+assert_chromium_tab
+guard check chrome || fail 'Google Chrome was reported running when Firefox and Chromium were open.'
+guard prepare chrome || fail 'Checking Google Chrome closure failed.'
+expect_running firefox
+assert_chromium_tab
+
+guard prepare firefox || fail 'The close guard could not confirm Firefox shutdown.'
+wait_for_exit "$browser_pid"
+wait "$browser_pid" || fail 'Firefox did not exit normally.'
+guard check firefox
+assert_chromium_tab
+python3 - "$profile/sessionCheckpoints.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    checkpoints = json.load(stream)
+for checkpoint in ("quit-application", "sessionstore-final-state-write-complete", "profile-before-change"):
+    if checkpoints.get(checkpoint) is not True:
+        sys.exit(f"Firefox did not complete {checkpoint}.")
+PY
+echo 'Firefox closed and saved its profile while Chromium kept its original process and rendered tab.'
+
+guard check chrome || fail 'Chromium alone was matched as Google Chrome.'
+guard prepare chrome || fail 'The Google Chrome close guard failed with only Chromium open.'
+assert_chromium_tab
+
 close_chromium
 python3 - "$chromium_profile/Default" "$chromium_page" <<'PY'
 import json

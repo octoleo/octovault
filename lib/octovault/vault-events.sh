@@ -62,36 +62,36 @@ ov_event_mark_closed() {
 ov_event_record_for_close() {
     local file=$1 id=$2
     [[ -f $file && ! -L $file && $id =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || return 1
-    jq -cse --arg id "$id" '
+    jq -L "${BASH_SOURCE[0]%/*}" -cse --arg id "$id" '
+       include "vault-close-apps";
        select(length == 1) | .[0] | select(type == "object" and .schema_version == 1 and .id == $id and
          ((.close_on // ["shutdown"]) | type == "array" and all(.[]; IN("screen-lock","sleep","shutdown","logout"))) and
-         ((if has("close_apps") then .close_apps else [] end) | type == "array" and length <= 2 and length == (unique|length) and all(.[]; IN("browsers","terminals"))) and
-         ((.force_close // false) | type == "boolean"))' "$file" 2>/dev/null
+         ((.force_close // false) | type == "boolean")) | close_app_ids as $apps | .close_apps = $apps' "$file" 2>/dev/null
 }
 
 # Report typed outcomes in private diagnostics. The public job only needs the
 # number of completed operations and whether a verified close had a warning.
 ov_event_close_report() {
-    local event=$1 id=$2 status=$3 code=$4
+    local event=$1 id=$2 status=$3 code=$4 app=${5:-}
     local message response name=''
     if [[ $code != invalid_record && -f $OV_ROOT/vaults/$id.json && ! -L $OV_ROOT/vaults/$id.json ]]; then
         name=$(jq -er '.name | select(type == "string") | gsub("[[:cntrl:]]"; " ") | .[:120]' "$OV_ROOT/vaults/$id.json" 2>/dev/null) || name=''
     fi
-    message="Vault ${name:+$name }($id) during $event: $status ($code)."
+    message="Vault ${name:+$name }($id) during $event: $status${app:+ [$app]} ($code)."
     case $code in
         browser_manual_quit_required) message+=" Use the browser's Quit command, then retry the vault close." ;;
         browser_shutdown_unverified) message+=" The browser did not confirm a clean shutdown. Check the browser before retrying the vault close." ;;
     esac
     ov_progress vault-event "A saved vault requires attention. See its private diagnostic report."
-    response=$(jq -nc --arg message "$message" --arg code "$code" --arg id "$id" --arg event "$event" --arg status "$status" \
-        '{ok:false,error:{code:$code,message:$message,stage:"automatic-close",vault_id:$id,event:$event,closure:$status}}') || return 1
+    response=$(jq -nc --arg message "$message" --arg code "$code" --arg id "$id" --arg event "$event" --arg status "$status" --arg app "$app" \
+        '{ok:false,error:({code:$code,message:$message,stage:"automatic-close",vault_id:$id,event:$event,closure:$status} + (if $app=="" then {} else {application:$app} end))}') || return 1
     ov_error_publish "$response" >/dev/null
 }
 
 ov_event_run_close() (
     local id=$1 record=$2 force
     # shellcheck disable=SC2034 # Used by the sourced vault adapter.
-    local OV_OP=vault.close OV_EXECUTION_SCOPE=system OV_EVENT_APPS_PREPARED=1
+    local OV_OP=vault.close OV_EXECUTION_SCOPE=system OV_EVENT_APPS_PREPARED=1 OV_EVENT_APP_FAILURE_FILE=$3
     force=$(jq -r '.force_close // false' <<<"$record")
     # shellcheck disable=SC2034 # Used by the sourced vault adapter.
     OV_PARAMS=$(jq -nc --arg id "$id" --argjson force "$force" '{id:$id,force:$force}')
@@ -119,7 +119,7 @@ ov_event_prepared() {
 }
 
 ov_event_close_batch() (
-    local event=$1 batch=$2 dir work family id record file state output code pass apps issue
+    local event=$1 batch=$2 dir work app id record file state output code pass apps issue failed_app blocked
     # shellcheck disable=SC2034 # Marks a policy close inside the vault adapter.
     local OV_CLOSE_EVENT=$event
     local failures=0 completed=0 warnings=0 damaged=0
@@ -152,15 +152,15 @@ ov_event_close_batch() (
                 continue ;;
         esac
         ids+=("$id"); records[$id]=$record; remaining[$id]=1
-        while read -r family; do [[ -z $family ]] || needed[$family]=1; done < <(jq -r '.close_apps[]?' <<<"$record")
+        while read -r app; do [[ -z $app ]] || needed[$app]=1; done < <(jq -r '.close_apps[]?' <<<"$record")
     done
 
-    # One request per family per owner. The grace periods run concurrently.
-    for family in "${!needed[@]}"; do
-        (ov_vault_prepare_close_app "$family" "$work/$family" || exit $?) >&2 & processes[$family]=$!
+    # One request per app per owner. The grace periods run concurrently.
+    for app in "${!needed[@]}"; do
+        (ov_vault_prepare_close_app "$app" "$work/$app" || exit $?) >&2 & processes[$app]=$!
     done
-    for family in "${!processes[@]}"; do
-        app_status[$family]=0; wait "${processes[$family]}" || app_status[$family]=$?
+    for app in "${!processes[@]}"; do
+        app_status[$app]=0; wait "${processes[$app]}" || app_status[$app]=$?
     done
     ov_event_prepared "$batch" || ov_fail event_incomplete 'The system close preparation did not finish.'
 
@@ -168,70 +168,83 @@ ov_event_close_batch() (
         if [[ $pass == 2 ]]; then
             # Retain original descendant identities even if their terminal has
             # exited. Verification never sends another quit request.
-            for family in "${!needed[@]}"; do
-                if [[ ${app_status[$family]} == 1 ]]; then
-                    (ov_vault_recheck_close_app "$family" "$work/$family" || exit $?) >&2 & processes[$family]=$!
-                else unset 'processes[$family]'; fi
+            for app in "${!needed[@]}"; do
+                if [[ ${app_status[$app]} == 1 ]]; then
+                    (ov_vault_recheck_close_app "$app" "$work/$app" || exit $?) >&2 & processes[$app]=$!
+                else unset 'processes[$app]'; fi
             done
-            for family in "${!processes[@]}"; do
-                app_status[$family]=0; wait "${processes[$family]}" || app_status[$family]=$?
+            for app in "${!processes[@]}"; do
+                app_status[$app]=0; wait "${processes[$app]}" || app_status[$app]=$?
             done
         fi
         for id in "${ids[@]}"; do
             [[ -v remaining[$id] ]] || continue
             record=${records[$id]}; issue=; code=
             apps=$(jq -r '.close_apps[]?' <<<"$record")
-            while read -r family; do
-                [[ -n $family ]] || continue
-                case ${app_status[$family]} in
-                    0) ;;
-                    1) issue=${issue:-apps_still_running} ;;
+            blocked=false
+            while read -r app; do
+                [[ -n $app ]] || continue
+                case ${app_status[$app]} in
+                    0) continue ;;
+                    1) issue=apps_still_running ;;
                     3) issue=browser_manual_quit_required ;;
                     4) issue=browser_shutdown_unverified ;;
-                    *) issue=${issue:-applications_unknown} ;;
+                    restarted) issue=applications_busy ;;
+                    *) issue=applications_unknown ;;
                 esac
+                blocked=true
+                if [[ $pass == 2 ]]; then
+                    ov_event_close_report "$event" "$id" 'closure unconfirmed after retry' "$issue" "$app" || true
+                fi
             done <<<"$apps"
-            if [[ -z $issue ]]; then
-                # Recover a worker that dies after Tomb detaches and before its
-                # completion marker is published. A later reader rechecks the
-                # kernel; explicit user actions discard both kinds of marker.
-                case $event in sleep|screen-lock)
-                    : > "$dir/$event/$id.closing" || ov_fail storage_error 'Could not record a pending automatic close.' ;;
-                esac
-                output=$(ov_event_run_close "$id" "$record") || true
-                if ! jq -e '.ok == true' <<<"$output" >/dev/null 2>&1; then
-                    code=$(jq -er '.error.code | select(type=="string" and test("^[a-zA-Z0-9_-]{1,128}$"))' <<<"$output" 2>/dev/null) || code=close_failed
-                fi
-                state=$(ov_event_close_state "$record")
-                if [[ $state == closed ]]; then
-                    ov_event_mark_closed "$dir" "$event" "$id" open || ov_fail storage_error 'Could not record a verified close.'
-                    completed=$((completed + 1)); unset 'remaining[$id]'
-                    if [[ -z $code ]]; then
-                        code=$(jq -r '.data.warnings[]?.code | select(type=="string" and test("^[a-zA-Z0-9_-]{1,128}$"))' <<<"$output" 2>/dev/null) || code=invalid_result
-                    fi
-                    if [[ -n $code ]]; then
-                        warnings=$((warnings + 1))
-                        while read -r issue; do
-                            ov_event_close_report "$event" "$id" 'closed with warning' "$issue" || true
-                        done <<<"$code"
-                    fi
-                    continue
-                fi
-                case $event in sleep|screen-lock) rm -f -- "$dir/$event/$id.closing" ;; esac
-                case $code in
-                    applications_busy|applications_unknown)
-                        # A new process appeared after preparation. The earlier
-                        # snapshot cannot establish a clean exit for this process.
-                        while read -r family; do [[ -z $family ]] || app_status[$family]=2; done <<<"$apps" ;;
-                    browser_manual_quit_required) app_status[browsers]=3 ;;
-                    browser_shutdown_unverified) app_status[browsers]=4 ;;
-                esac
-                issue=${code:-verification_failed}
-                if [[ $state == unknown ]]; then issue=state_unknown; fi
+            if [[ $blocked == true ]]; then
+                if [[ $pass == 2 ]]; then failures=$((failures + 1)); fi
+                continue
             fi
+            # Recover a worker that dies after Tomb detaches and before its
+            # completion marker is published. A later reader rechecks the
+            # kernel; explicit user actions discard both kinds of marker.
+            case $event in sleep|screen-lock)
+                : > "$dir/$event/$id.closing" || ov_fail storage_error 'Could not record a pending automatic close.' ;;
+            esac
+            rm -f -- "$work/failed-app"
+            output=$(ov_event_run_close "$id" "$record" "$work/failed-app") || true
+            if ! jq -e '.ok == true' <<<"$output" >/dev/null 2>&1; then
+                code=$(jq -er '.error.code | select(type=="string" and test("^[a-zA-Z0-9_-]{1,128}$"))' <<<"$output" 2>/dev/null) || code=close_failed
+            fi
+            state=$(ov_event_close_state "$record")
+            if [[ $state == closed ]]; then
+                ov_event_mark_closed "$dir" "$event" "$id" open || ov_fail storage_error 'Could not record a verified close.'
+                completed=$((completed + 1)); unset 'remaining[$id]'
+                if [[ -z $code ]]; then
+                    code=$(jq -r '.data.warnings[]?.code | select(type=="string" and test("^[a-zA-Z0-9_-]{1,128}$"))' <<<"$output" 2>/dev/null) || code=invalid_result
+                fi
+                if [[ -n $code ]]; then
+                    warnings=$((warnings + 1))
+                    while read -r issue; do
+                        ov_event_close_report "$event" "$id" 'closed with warning' "$issue" || true
+                    done <<<"$code"
+                fi
+                continue
+            fi
+            case $event in sleep|screen-lock) rm -f -- "$dir/$event/$id.closing" ;; esac
+            failed_app=
+            if [[ -s $work/failed-app ]]; then
+                read -r failed_app < "$work/failed-app" || failed_app=
+                if [[ -n $failed_app && -v app_status[$failed_app] ]]; then
+                    case $code in
+                        applications_busy) app_status[$failed_app]=restarted ;;
+                        applications_unknown) app_status[$failed_app]=2 ;;
+                        browser_manual_quit_required) app_status[$failed_app]=3 ;;
+                        browser_shutdown_unverified) app_status[$failed_app]=4 ;;
+                    esac
+                fi
+            fi
+            issue=${code:-verification_failed}
+            if [[ $state == unknown ]]; then issue=state_unknown; fi
             if [[ $pass == 2 ]]; then
                 failures=$((failures + 1))
-                ov_event_close_report "$event" "$id" 'closure unconfirmed after retry' "$issue" || true
+                ov_event_close_report "$event" "$id" 'closure unconfirmed after retry' "$issue" "$failed_app" || true
             fi
         done
     done

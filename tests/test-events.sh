@@ -6,6 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source lib/octovault/common.sh
+source lib/octovault/vault.sh
 source lib/octovault/events.sh
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -245,7 +246,7 @@ rm "$OV_ROOT/vaults/broken.json"
     terminal_quiet="$work/terminal-quiet"
     ov_vault_prepare_close_app() {
         printf 'prepare %s\n' "$1" >>"$log"; printf 'initial identities\n' > "$2"
-        [[ $1 == browsers ]]
+        [[ $1 != ptyxis ]]
     }
     ov_vault_recheck_close_app() {
         [[ -s $2 ]] || return 2
@@ -267,8 +268,8 @@ rm "$OV_ROOT/vaults/broken.json"
         ov_save vaults "$id" '{"test_open":true,"force_close":true,"close_on":["screen-lock"],"close_apps":["browsers","terminals"]}'
     done
     if (ov_event_close_batch screen-lock "" >"$work/rejected"); then exit 1; fi
-    [[ $(grep -Fxc 'prepare browsers' "$log") == 1 && $(grep -Fxc 'prepare terminals' "$log") == 1 ]]
-    [[ $(grep -Fxc 'recheck terminals' "$log") == 1 && $(grep -Fxc 'close once' "$log") == 2 ]]
+    for app in firefox chrome chromium ptyxis; do [[ $(grep -Fxc "prepare $app" "$log") == 1 ]]; done
+    [[ $(grep -Fxc 'recheck ptyxis' "$log") == 1 && $(grep -Fxc 'close once' "$log") == 2 ]]
     [[ $(grep -Fxc 'close hook' "$log") == 1 && -f $OV_LIFECYCLE_DIR/screen-lock/hook.closed ]]
     ! grep -Eq '^close (strict|forced)$' "$log"
     jq -se 'any(.[]; .error.closure=="closed with warning" and .error.vault_id=="hook") and
@@ -282,16 +283,38 @@ rm "$OV_ROOT/vaults/broken.json"
 for status in 3 4; do (
     OV_ROOT="$work/browser-status-$status"; OV_LIFECYCLE_DIR="$OV_ROOT/reasons"
     : > "$log"
-    ov_vault_prepare_close_app() { return "$status"; }
+    ov_vault_prepare_close_app() { if [[ $1 == firefox ]]; then return "$status"; fi; }
     ov_vault_recheck_close_app() { echo "unexpected browser recheck" >> "$log"; }
     ov_save vaults guarded '{"test_open":true,"force_close":true,"close_on":["sleep"],"close_apps":["browsers"]}'
-    ov_save vaults independent '{"test_open":true,"close_on":["sleep"]}'
+    ov_save vaults independent '{"test_open":true,"close_on":["sleep"],"close_apps":["chromium"]}'
     if (ov_event_close_batch sleep "" > "$work/rejected"); then exit 1; fi
     [[ -e $OV_ROOT/test-closed-independent && ! -e $OV_ROOT/test-closed-guarded ]]
     ! grep -Fq 'unexpected browser recheck' "$log"
     if [[ $status == 3 ]]; then code=browser_manual_quit_required; else code=browser_shutdown_unverified; fi
-    jq -se --arg code "$code" 'any(.[]; .error.vault_id=="guarded" and .error.code==$code)' "$OV_ROOT/diagnostics/"*.json >/dev/null
+    jq -se --arg code "$code" 'any(.[]; .error.vault_id=="guarded" and .error.code==$code and .error.application=="firefox") and all(.[]; .error.vault_id!="independent")' "$OV_ROOT/diagnostics/"*.json >/dev/null
 ); done
+# A late Firefox restart is discovered inside a vault's final check. A
+# Chromium-only vault still closes; a second Firefox vault stays protected.
+(
+    OV_ROOT="$work/late-app"; OV_LIFECYCLE_DIR="$OV_ROOT/reasons"; : > "$log"
+    ov_save vaults a_mixed '{"test_open":true,"close_on":["sleep"],"close_apps":["browsers","firefox"]}'
+    ov_save vaults b_chromium '{"test_open":true,"close_on":["sleep"],"close_apps":["chromium"]}'
+    ov_save vaults c_firefox '{"test_open":true,"close_on":["sleep"],"close_apps":["firefox"]}'
+    ov_vault_app_guard() {
+        printf 'final %s %s\n' "$1" "$2" >> "$log"
+        [[ $2 != firefox ]]
+    }
+    ov_vault_dispatch() {
+        local id; id=$(ov_require id)
+        ov_vault_check_close_apps "$(cat "$OV_ROOT/vaults/$id.json")"
+        touch "$OV_ROOT/test-closed-$id"; ov_ok '{"locked":true}'
+    }
+    if (ov_event_close_batch sleep "" > "$work/rejected"); then exit 1; fi
+    [[ -e $OV_ROOT/test-closed-b_chromium && ! -e $OV_ROOT/test-closed-a_mixed && ! -e $OV_ROOT/test-closed-c_firefox ]]
+    [[ $(grep -Fxc 'prepare firefox' "$log") == 1 && $(grep -Fxc 'final check firefox' "$log") == 1 ]]
+    jq -se '[.[]|select(.error.code=="applications_busy" and .error.application=="firefox")|.error.vault_id] |
+        sort==["a_mixed","c_firefox"]' "$OV_ROOT/diagnostics/"*.json >/dev/null
+)
 # The machine guard keeps an unrelated owner's configuration stable without
 # waiting on the backup lock held by that owner's independent active backup.
 (

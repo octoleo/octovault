@@ -7,15 +7,20 @@ cd "$(dirname "$0")/.."
 # shellcheck source=lib/octovault/vault.sh
 source lib/octovault/vault.sh
 [[ -z $(ov_vault_close_app_selection '{}') ]]
-[[ $(ov_vault_close_app_selection '{"close_apps":["browsers","terminals"]}') == 'browsers terminals' ]]
+[[ $(ov_vault_close_app_selection '{"close_apps":["browsers","terminals"]}') == 'firefox chrome chromium ptyxis' ]]
+[[ $(ov_vault_close_app_selection '{"close_apps":["terminals","ptyxis","firefox"]}') == 'firefox ptyxis' ]]
+[[ $(ov_vault_close_app_selection '{"close_apps":["chrome","browsers","chromium"]}') == 'firefox chrome chromium' ]]
+for app in firefox chrome chromium ptyxis; do
+    [[ $(ov_vault_close_app_selection "{\"close_apps\":[\"$app\"]}") == "$app" ]]
+done
 for invalid in null false '"browsers"' '["all"]' '["terminals","terminals"]'; do
     if ov_vault_close_app_selection "{\"close_apps\":$invalid}" >/dev/null; then exit 1; fi
 done
 ov_vault_app_guard() { printf '%s\n' "$@" >&2; return 0; }
 ov_progress() { :; }
 [[ -z $(ov_vault_prepare_close_apps '{}' 2>&1) ]]
-[[ $(ov_vault_prepare_close_apps '{"close_apps":["terminals","browsers"]}' 2>&1) == $'prepare\nterminals\nbrowsers' ]]
-[[ $(ov_vault_check_close_apps '{"close_apps":["browsers"]}' 2>&1) == $'check\nbrowsers' ]]
+[[ $(ov_vault_prepare_close_apps '{"close_apps":["terminals","browsers"]}' 2>&1) == $'prepare\nfirefox\nchrome\nchromium\nptyxis' ]]
+[[ $(ov_vault_check_close_apps '{"close_apps":["browsers"]}' 2>&1) == $'check\nfirefox\nchrome\nchromium' ]]
 
 /usr/bin/python3 -I - <<'PY'
 import io
@@ -60,6 +65,64 @@ def exercise(states, group="terminals", previous=(), timeout=4, settle=2, verify
     )
     return survivors, signalled, tick
 
+
+# A real package executable or the running Flatpak's app ID identifies a
+# binary named "chrome". Launcher-looking text in a home path is insufficient.
+with tempfile.TemporaryDirectory() as work:
+    root = Path(work) / "root"
+    root.mkdir()
+    directory = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        classify = lambda path: guard["executable_name"](path, directory)
+        for path in ("/opt/google/chrome/chrome", "/opt/google/chrome-beta/chrome",
+                     "/opt/google/chrome-unstable/chrome (deleted)"):
+            assert classify(path) == "google-chrome"
+        for path in ("/usr/lib/chromium/chrome", "/usr/lib64/chromium-browser/chrome",
+                     "/snap/chromium/3010/usr/lib/chromium-browser/chrome",
+                     "/var/lib/snapd/snap/chromium/3020/usr/lib/chromium-browser/chrome"):
+            assert classify(path) == "chromium"
+        assert classify("/home/test/opt/google/chrome/chrome") == guard["UNIDENTIFIED_CHROME"]
+        for app, name in (("org.chromium.Chromium", "chromium"), ("com.google.Chrome", "google-chrome"),
+                          ("other.app", guard["UNIDENTIFIED_CHROME"])):
+            (root / ".flatpak-info").write_text("[Application]\nname=" + app + "\n[Instance]\n")
+            assert classify("/app/extra/chrome") == name
+    finally:
+        os.close(directory)
+
+chrome = replace(firefox, executable="google-chrome", pid=110, started=1100)
+chromium = replace(firefox, executable="chromium", pid=111, started=1110)
+for selected, target, other in (("firefox", firefox, chrome), ("chrome", chrome, chromium),
+                                ("chromium", chromium, chrome), ("ptyxis", terminal, firefox)):
+    # Launching a separate, unselected browser must not adopt its renderer,
+    # background jobs or shutdown evidence when the selected app exits.
+    other = replace(other, parent=target.pid)
+    other_child = replace(editor, parent=other.pid)
+    survivors, sent, _ = exercise([[target, other, other_child], [other, other_child]], group=selected)
+    assert not survivors and sent == [target]
+    # A previously tracked helper may itself exec or move beneath that browser.
+    assert exercise([[other, other_child]], group=selected, previous=[other_child.identity],
+                    verify=True)[0] == set()
+    with patch.dict(guard["main"].__globals__, snapshot=lambda _names: {other.pid: other}):
+        assert guard["main"](["check", selected]) == 0
+
+# Selecting both products must independently request and verify both even if
+# one happened to start the other.
+nested = replace(chromium, parent=chrome.pid)
+assert exercise([[chrome, nested], []], group="browsers")[1] == [chrome, nested]
+
+with ExitStack() as resources:
+    for selected, other in (("firefox", chrome), ("chrome", chromium), ("chromium", chrome)):
+        requests = guard["ExitRequests"](resources, guard["GROUPS"][selected])
+        with patch.dict(requests.request.__globals__, browser_profiles=Mock(side_effect=AssertionError)):
+            requests.request(other)
+            assert requests.status(set()) == 0
+    unknown = replace(chrome, executable=guard["UNIDENTIFIED_CHROME"], catches_int=True)
+    for selected in ("chrome", "chromium", "browsers"):
+        requests = guard["ExitRequests"](resources, guard["GROUPS"][selected])
+        with patch.dict(requests.request.__globals__, request_exit=Mock(side_effect=AssertionError)):
+            requests.request(unknown)
+            assert requests.status({unknown.identity}) == 3
+            assert requests.status(set()) == 4
 
 # Shell and editor must finish even after the terminal parent exits. Never
 # send TERM to these children. An unrelated browser remains open.
@@ -141,7 +204,7 @@ with tempfile.TemporaryDirectory() as work:
 # native request. An owner-initiated clean quit within the same grace period
 # is accepted; a disappearing process with missing/unclean proof blocks.
 with ExitStack() as resources:
-    requests = guard["ExitRequests"](resources)
+    requests = guard["ExitRequests"](resources, guard["ALL_NAMES"])
     profile = Mock()
     profile.clean.return_value = False
     native = Mock(return_value=False)
@@ -163,7 +226,7 @@ with ExitStack() as resources:
         send.assert_called_once()
     with patch.dict(requests.request.__globals__, browser_profiles=lambda *args: [],
                     firefox_window_quit=native, request_exit=send):
-        requests = guard["ExitRequests"](resources)
+        requests = guard["ExitRequests"](resources, guard["ALL_NAMES"])
         assert requests.request(firefox) is False
         native.assert_called_once()
         send.assert_called_once()
@@ -172,15 +235,15 @@ with ExitStack() as resources:
 # A browser launched under a selected terminal is still a terminal descendant.
 # Selecting terminals alone must never request or diagnose a separate browser quit.
 with ExitStack() as resources:
-    terminal_only = guard["ExitRequests"](resources, watch_browsers=False)
-    with patch.dict(terminal_only.scan.__globals__, snapshot=lambda: {firefox.pid: firefox}):
+    terminal_only = guard["ExitRequests"](resources, guard["GROUPS"]["ptyxis"])
+    with patch.dict(terminal_only.scan.__globals__, snapshot=lambda _names: {firefox.pid: firefox}):
         terminal_only.scan()
         assert terminal_only.status({firefox.identity}) == 1
 
 # Never allow a PID list alone to clear an unverified browser on the batch
 # retry. Verified older children may disappear; a new browser root must then
 # get its own future preparation, even when it vanishes during the recheck.
-def recheck(state, processes):
+def recheck(state, processes, group="browsers"):
     def wait(_names, *, previous, scan, timeout):
         assert list(previous) == [shell.identity] and timeout == 5
         scan()
@@ -188,15 +251,21 @@ def recheck(state, processes):
 
     with patch("sys.stdin", io.StringIO(json.dumps(state))), patch.dict(
         guard["main"].__globals__, wait_until_closed=wait,
-        snapshot=lambda: {p.pid: p for p in processes}
+        snapshot=lambda _names: {p.pid: p for p in processes}
     ):
-        return guard["main"](["recheck", "browsers"])
+        return guard["main"](["recheck", group])
 
 
 assert recheck([shell.identity], []) == 4
 verified = {"browser_profiles_verified": True, "survivors": [shell.identity]}
 assert recheck(verified, []) == 0
 assert recheck(verified, [firefox]) == 3
+ff_state = {**verified, "applications": ["firefox"]}
+assert recheck(ff_state, [chromium], "firefox") == 0
+assert recheck(ff_state, [firefox], "firefox") == 3
+assert recheck(ff_state, [], "chrome") == 2
+assert recheck(verified, [], "chromium") == 2
+
 
 # Use a real pidfd only against our fixture and reject a stale process identity.
 with tempfile.TemporaryDirectory() as work:

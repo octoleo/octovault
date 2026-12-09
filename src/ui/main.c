@@ -1265,9 +1265,40 @@ static void refresh_all(App *app) {
 }
 static void refresh_clicked(GtkButton *b,gpointer data){(void)b;refresh_all(data);access_request_status(data,FALSE);}
 
+static gboolean string_array_has(JsonNode*n,const char*s){if(!n||!JSON_NODE_HOLDS_ARRAY(n))return FALSE;JsonArray*a=json_node_get_array(n);for(guint i=0;i<json_array_get_length(a);i++){JsonNode*v=json_array_get_element(a,i);if(JSON_NODE_HOLDS_VALUE(v)&&json_node_get_value_type(v)==G_TYPE_STRING&&!strcmp(json_node_get_string(v),s))return TRUE;}return FALSE;}
+
+typedef struct { const char *id, *name, *legacy_group; } CloseApplication;
+static const CloseApplication close_applications[] = {
+  {"firefox", "Firefox", "browsers"}, {"chrome", "Google Chrome", "browsers"},
+  {"chromium", "Chromium", "browsers"}, {"ptyxis", "Ptyxis terminal", "terminals"}
+};
+
+static gboolean close_application_selected(JsonNode *saved, const CloseApplication *app)
+{
+  return string_array_has(saved, app->id) || string_array_has(saved, app->legacy_group);
+}
+
+static char *close_application_names(JsonNode *saved)
+{
+  GString *names = g_string_new(NULL);
+  for (guint i = 0; i < G_N_ELEMENTS(close_applications); i++) {
+    const CloseApplication *app = &close_applications[i];
+    if (!close_application_selected(saved, app)) continue;
+    if (names->len) g_string_append(names, ", ");
+    g_string_append(names, app->name);
+  }
+  return g_string_free(names, FALSE);
+}
+
 /* Human-readable data display. Backend dictionaries are never shown as JSON. */
 static void detail_nodes(GtkBox *box,const char *name,JsonNode *node,int depth) {
   if(depth>5)return;
+  if (!g_strcmp0(name, "close_apps") && JSON_NODE_HOLDS_ARRAY(node)) {
+    g_autofree char *names = close_application_names(node);
+    append_text(box, "Applications to close before locking", "heading");
+    append_text(box, *names ? names : "None", NULL);
+    return;
+  }
   if(JSON_NODE_HOLDS_OBJECT(node)){
     JsonObject *object=json_node_get_object(node);GList *members=json_object_get_members(object);
     if(name&&*name){char *h=humanize(name);append_text(box,h,"heading");g_free(h);}
@@ -1374,7 +1405,7 @@ static void diagnostics_window(App *app,JsonNode *node){
  S("close_on","_Lock automatically","flags","screen-lock|logout|sleep|shutdown",NULL,FALSE), \
  S("prompt_after_unlock","Offer to reopen after _screen unlock","boolean",NULL,"Prompt for this vault once your desktop is unlocked.",FALSE), \
  S("prompt_after_resume","Offer to reopen after _waking from sleep","boolean",NULL,"Prompt for this vault after waking, once your desktop is unlocked.",FALSE), \
- S("close_apps","_Applications to close before locking this vault","flags","browsers|terminals","Save your work first. This includes windows outside the vault. You may need to quit Firefox manually before the vault can lock.",FALSE), \
+ S("close_apps","_Applications to close before locking this vault","flags","firefox|chrome|chromium|ptyxis","Save your work first. This includes windows outside the vault. You may need to quit Firefox manually before the vault can lock.",FALSE), \
  S("force_close","Allow _force closing processes that keep this vault busy","boolean",NULL,"Force closing can discard unsaved work in processes using the vault.",FALSE)
 static const Spec vault_create[]={
  S("name","Vault file _name","text",NULL,"The encrypted file uses exactly this name, including any extension you enter.",TRUE),
@@ -1531,7 +1562,6 @@ static Field *find_field(Form *form,const char *key){
   for(guint i=0;i<form->fields->len;i++){Field*f=g_ptr_array_index(form->fields,i);if(!strcmp(f->spec->key,key))return f;}
   return NULL;
 }
-static gboolean string_array_has(JsonNode*n,const char*s){if(!n||!JSON_NODE_HOLDS_ARRAY(n))return FALSE;JsonArray*a=json_node_get_array(n);for(guint i=0;i<json_array_get_length(a);i++){JsonNode*v=json_array_get_element(a,i);if(JSON_NODE_HOLDS_VALUE(v)&&json_node_get_value_type(v)==G_TYPE_STRING&&!strcmp(json_node_get_string(v),s))return TRUE;}return FALSE;}
 static const char *paired_close_event(const char *key)
 {
   if (!strcmp(key, "prompt_after_unlock")) return "screen-lock";
@@ -1907,8 +1937,8 @@ static char *choice_label(const char *s){
   if(!strcmp(s,"idle"))return g_strdup("When the computer is idle");
   if(!strcmp(s,"drive"))return g_strdup("When the selected drive appears");
   if(!strcmp(s,"token"))return g_strdup("When the security key appears");
-  if(!strcmp(s,"browsers"))return g_strdup("Web browsers (Firefox, Chrome and Chromium)");
-  if(!strcmp(s,"terminals"))return g_strdup("Ptyxis terminal");
+  for (guint i = 0; i < G_N_ELEMENTS(close_applications); i++)
+    if (!strcmp(s, close_applications[i].id)) return g_strdup(close_applications[i].name);
   if(!strcmp(s,"screen-lock"))return g_strdup("Screen locks");
   if(!strcmp(s,"sleep"))return g_strdup("Suspend or hibernate");
   if(!strcmp(s,"shutdown"))return g_strdup("Computer shuts down");
@@ -2199,6 +2229,16 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
   gboolean authorizing_unlock=!strcmp(operation,"vault.open")&&app->active&&!strcmp(app->active->op,"access.unlock")&&!app->priority_lock;
   if(!authorizing_unlock&&!foreground_available(app,permission)){error_window(app,"Operation in progress","Finish or cancel the current operation first.");return NULL;}
   Form*f=g_new0(Form,1);f->app=app;f->operation=g_strdup(operation);f->base=json_object_new();f->original=copy_object(record);f->fields=g_ptr_array_new_with_free_func(field_free);f->acknowledge=!strcmp(operation,"repository.create");f->automatic=app->automatic_prompt&&!strcmp(operation,"vault.open");
+  if (!strcmp(operation, "vault.update") && lookup(record, "close_apps")) {
+    /* Basic and Advanced editing use the same saved, expanded selection. */
+    JsonNode *saved = lookup(record, "close_apps");
+    JsonArray *apps = json_array_new();
+    for (guint i = 0; i < G_N_ELEMENTS(close_applications); i++)
+      if (close_application_selected(saved, &close_applications[i]))
+        json_array_add_string_element(apps, close_applications[i].id);
+    json_object_set_array_member(f->original, "close_apps", apps);
+    record = f->original;
+  }
   if(removing_fido){
     json_object_set_null_member(f->base,"fido2");
     json_object_set_string_member(f->base,"fido2_generation",vault_fido_generation(record));
@@ -2265,15 +2305,10 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
   else if(!strcmp(operation,"repository.recovery"))append_text(content,"This reveals repository access credentials. Continue only when you can save or inspect them privately.",NULL);
   else if(!strcmp(operation,"destination.save"))append_text(content,"Fill the connection settings for the selected destination type. When editing, empty secret fields keep the existing encrypted credentials.",NULL);
   else if (!strcmp(operation, "vault.close")) {
-    JsonNode *groups = lookup(record, "close_apps");
-    if (string_array_has(groups, "browsers") || string_array_has(groups, "terminals")) {
+    g_autofree char *names = close_application_names(lookup(record, "close_apps"));
+    if (*names) {
       append_text(content, "Save your work before locking. OctoVault will ask the following applications in your account to quit, including windows outside this vault.", NULL);
-      const char *available[] = {"browsers", "terminals"};
-      for (guint i = 0; i < G_N_ELEMENTS(available); i++) {
-        if (!string_array_has(groups, available[i])) continue;
-        g_autofree char *name = choice_label(available[i]);
-        append_text(content, name, "heading");
-      }
+      append_text(content, names, "heading");
     } else {
       append_text(content, "Lock this vault to hide its protected files. Close applications using those files first.", NULL);
     }
@@ -2620,6 +2655,11 @@ static void show_record(App*app,JsonObject*record,gint collection){
   if(*str(record,"id"))append_text(titles,!strcmp(str(record,"execution_scope"),"personal")?"Access: personal":"Access: management","dim-label");
   if(collection==0){
     const char *notice=vault_status_notice(record);if(notice)append_text(inside,notice,"dim-label");
+    g_autofree char *names = close_application_names(lookup(record, "close_apps"));
+    if (*names) {
+      g_autofree char *description = g_strdup_printf("Applications to close before locking\n%s", names);
+      append_text(inside, description, "dim-label");
+    }
     if(*str(record,"last_opened_at")){char*last=g_strdup_printf("Last opened %s by %s",str(record,"last_opened_at"),str(record,"last_opened_by"));append_text(inside,last,"dim-label");g_free(last);}
     JsonArray*locations=vault_protected_locations(record);
     if(!strcmp(str(record,"status"),"open")){
