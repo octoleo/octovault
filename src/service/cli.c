@@ -46,7 +46,7 @@ static void usage(void)
          "Use access status to inspect permissions; access grant|revoke --user LOGIN changes personal access.\n"
          "Approved personal access is used automatically. Use --system for administrator-managed resources.\n"
          "Authorization belongs to this command's connection and ends when it exits.\n"
-         "Repeat --source, --exclude, --include, --literal-path or --close-on for array values.\n"
+         "Repeat --source, --exclude, --include, --literal-path, --close-on or --close-apps for array values.\n"
          "Boolean options accept true/false, a bare --flag, or --no-flag.\n"
          "Secrets (for example --password or --secret-key) take NO value: they prompt\n"
          "securely on the terminal. Structured requests may supply secrets on stdin.\n"
@@ -177,7 +177,7 @@ static gchar *make_request(int argc, char **argv, GError **error)
     JsonObject *params = json_object_new();
     const gchar *boolean_keys[] = { "confirmed", "force", "force_close", "read_data", "dry_run", "one_file_system", "on_battery", "metered", "use_existing_key", "require_token", NULL };
     const gchar *number_keys[] = { "size_gb", "port", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "boot_delay_sec", "idle_sec", "idle_seconds", "upload_limit", "download_limit", "duration_seconds", "page_size", "offset", NULL };
-    const gchar *array_keys[] = { "sources", "excludes", "include", "literal_paths", "close_on", NULL };
+    const gchar *array_keys[] = { "sources", "excludes", "include", "literal_paths", "close_on", "close_apps", NULL };
     for (int i = 2; i < argc; i++) {
         if (!g_str_has_prefix(argv[i], "--") || strchr(argv[i], '=')) {
             g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Options use --name VALUE; credentials take no value."); break;

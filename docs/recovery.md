@@ -102,6 +102,8 @@ Current versions open the vault folder through the desktop file manager directly
 
 Close applications using the vault and retry normal locking. Requesting forced locking or enabling its policy requires management authorization and may terminate processes. An administrator-approved saved force-close policy can run independently of an open management session. Personal access cannot enable that policy or request forced closure. Check the actual mounted state after a failed close; a failed command must not be interpreted as a securely closed vault. Native engine tools remain available for diagnosis and recovery.
 
+If OctoVault reports that a selected browser or terminal is still running, save your work in that application, quit it and retry Lock. The vault settings list the selected groups under Advanced options. If Activity reports that the vault closed with a script warning, OctoVault has verified detachment and dispatched the configured close-triggered backup. Review the named script and check the backup result in Activity.
+
 ## Upgrades, removal, and machine migration
 
 Package upgrades retain private state under `/var/lib/octovault`, including personal access grants, and do not intentionally close vaults or remove repositories. A restarted service requires a new authorization session. Existing record execution scope remains unchanged; records without an explicit scope retain system access. Installing a newer compatible package upgrades the application through Debian's package manager. Removing or purging OctoVault retains encrypted data, secrets, and configuration. Generated backup timers are disabled so they do not repeatedly invoke missing software; reinstall and synchronize schedules to restore them.

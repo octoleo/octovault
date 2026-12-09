@@ -12,7 +12,7 @@ set -Eeuo pipefail
 }
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
-    ca-certificates build-essential pkg-config libglib2.0-dev tomb cryptsetup-bin jq rsync pinentry-curses \
+    ca-certificates build-essential pkg-config libglib2.0-dev libxcb1-dev libxcb-res0-dev libxau-dev tomb cryptsetup-bin jq rsync pinentry-curses \
     gnupg scdaemon steghide qrencode lsof systemd util-linux procps
 mkdir -p build
 cc -std=c11 -O2 -Wall -Wextra src/service/tomb-mount.c -o build/tomb-mount
@@ -21,11 +21,14 @@ cc -std=c11 -O2 -Wall -Wextra src/service/steghide.c -o build/steghide -lutil
 read -r -a glib_cflags <<<"$(pkg-config --cflags glib-2.0)"
 read -r -a glib_libs <<<"$(pkg-config --libs glib-2.0)"
 cc -std=c11 -O2 -Wall -Wextra "${glib_cflags[@]}" src/service/text-carrier.c -o build/text-carrier "${glib_libs[@]}"
+read -r -a close_cflags <<<"$(pkg-config --cflags glib-2.0 xcb xcb-res xau)"
+read -r -a close_libs <<<"$(pkg-config --libs glib-2.0 xcb xcb-res xau)"
+cc -std=c11 -O2 -Wall -Wextra "${close_cflags[@]}" src/session/close-window.c -o build/close-window "${close_libs[@]}"
 install -d /usr/lib/octovault /usr/libexec/octovault /usr/share/octovault/cloak-ciphers /dev/mapper
 install -m 0755 build/pinentry-octovault /usr/bin/pinentry-octovault
 install -m 0755 build/steghide /usr/libexec/octovault/steghide
-install -m 0755 build/text-carrier build/tomb-mount /usr/libexec/octovault/
-install -m 0644 lib/octovault/*.{sh,zsh,jq} /usr/lib/octovault/
+install -m 0755 build/text-carrier build/tomb-mount build/close-window /usr/libexec/octovault/
+install -m 0644 lib/octovault/*.{sh,zsh,jq} lib/octovault/close-apps.py /usr/lib/octovault/
 install -m 0644 data/cloak-ciphers/words /usr/share/octovault/cloak-ciphers/words
 test -c /dev/mapper/control || mknod /dev/mapper/control c 10 236
 bash scripts/test-tomb-capabilities.sh

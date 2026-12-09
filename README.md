@@ -29,19 +29,19 @@ Download the `.deb` and checksum manifest matching **your Ubuntu release and CPU
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu24.04
-sudo apt install ./octovault_1.5.0_ubuntu24.04_amd64.deb
+sudo apt install ./octovault_1.5.1_ubuntu24.04_amd64.deb
 ```
 
 **Ubuntu 26.04:**
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu26.04
-sudo apt install ./octovault_1.5.0_ubuntu26.04_amd64.deb
+sudo apt install ./octovault_1.5.1_ubuntu26.04_amd64.deb
 ```
 
 APT installs the required encryption, backup, desktop, and system-integration dependencies. The checksum detects damaged or changed downloads; it is not an independent publisher signature. A downloaded Debian package does not enroll the computer into an automatic update repository.
 
-After upgrading an existing installation, log out and back in once, then open OctoVault. This loads the updated desktop event observer and application; the package restarts a previously running system service. Existing vault registrations, backup plans, credentials, and protected data are retained.
+After upgrading from 1.5.0, log out and back in once, or restart the computer. This loads the updated desktop observer and enables configured unlock prompts before you open the dashboard. The old observer treats termination as a logout, so the installer leaves it running until you end the session. The package restarts a previously running system service and preserves vault registrations, backup plans, credentials, and protected data.
 
 Launch **OctoVault** from GNOME, or run `octovault-gtk`. Run both interfaces as your regular user. Running `sudo octovault` selects the root account's configuration, not your normal account; an administrator approving your request does not become the owner of your vaults or backups.
 
@@ -108,11 +108,15 @@ OctoVault chooses the folder where the unlocked contents appear automatically. T
 
 Keep a separate recovery copy of the generated key or carrier using **Export key**, together with the passphrase in your password manager. Automatic key management means you do not have to locate the key for everyday unlocking; the passphrase alone cannot recover a vault if its only key copy is lost. Software OpenPGP keys and hardware tokens need their own recovery arrangements.
 
-**Offer to unlock → After desktop login** opens a separate dialog for the configured vault. Enter its vault passphrase or use its configured token. A vault that requires operating-system authorization asks for it for this operation. Closing the dialog leaves the dashboard locked. Screen unlock and resume offers are configured separately. Each standalone prompt covers one vault.
+**Offer to unlock → After desktop login** opens a separate dialog when your desktop is active and unlocked. On GNOME, OctoVault waits for the session manager to report that startup has finished. Enter the vault passphrase, use the configured security key or choose the available recovery method. A system-managed vault may also ask for operating-system approval for this mount. The dashboard keeps its own authentication. When multiple vaults qualify, their dialogs appear one at a time. Cancel dismisses the current vault for that event. A temporary service or display interruption keeps the offer pending.
 
-Closing policies are independently selectable for screen lock, logout, sleep, and shutdown. Policies run through the background services even when the application window is closed. A busy vault is reported as busy; force closing is a separate explicit setting because it can terminate applications and lose unsaved work.
+In **Vault settings… → Advanced options → Lock automatically**, select the events that should close this vault. Selecting **Suspend or hibernate** makes the wake-up offer available. Selecting **Screen locks** makes the screen-unlock offer available. Leave either offer unchecked to reopen the vault manually. OctoVault remembers which vaults it closed. A vault you closed yourself before sleep stays closed on wake. If Ubuntu requires a screen login after sleep, the prompt waits until you unlock the desktop. A wake into an already unlocked desktop can show the prompt immediately.
 
-Unlock dialogs show the selected vault and its required authentication. Press **Enter** after entering a passphrase to unlock. Automatic prompts let you skip the current vault or cancel the remaining requests.
+Under **Applications to close before locking this vault**, select **Firefox**, **Google Chrome**, **Chromium**, or **Ptyxis** individually. For example, if the vault holds only your Firefox profile, select Firefox alone. The same choices are available in **Advanced options** when creating or importing a vault. All four start unchecked for new vaults and vaults upgraded from 1.5.0. Save your work first. Selecting an application can close all its windows in the vault owner's account, including windows working outside the vault.
+
+For Firefox, OctoVault can ask a single verified local X11 or XWayland window to close. Multiple windows or a native Wayland session may require you to choose **Firefox → Quit**. When OctoVault cannot verify the browser saved its profile, it leaves the affected vault open and records the reason. You can still lock the vault after quitting the browser manually.
+
+Manual Lock and automatic close policies use the saved selection. OctoVault requests a graceful exit, allows up to 60 seconds for processes to finish, then checks for five quiet seconds. It checks again before unmounting. If a selected application is still running, that vault stays open, including when force closing is enabled. Other eligible vaults can finish locking. A failed sleep guard stops a normal systemd suspend. During shutdown, OctoVault runs before filesystem unmounting, but the operating system can continue shutting down after a failed close. Activity’s saved diagnostic reports identify failed automatic closes. The separate force-close setting can terminate processes using the mount and discard unsaved work.
 
 To protect an existing folder or file:
 

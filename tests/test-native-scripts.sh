@@ -87,3 +87,60 @@ ov_vault_is_exposed() { return 1; }
 if (change "$request") >/dev/null 2>&1; then exit 1; fi
 [[ ! -e $mountpoint/exec-hooks ]]
 printf 'ok - portable native scripts, open/close arguments, copy failures, partial updates and custom hook preservation\n'
+
+# An engine error can arrive after detachment. Only the kernel state decides
+# whether a close transition and its backup can be published.
+(
+    OV_ROOT="$work/close-state"; OV_PARAMS='{"id":"fixture"}'; OV_OP=vault.close
+    # shellcheck disable=SC2034 # Consumed by the sourced event adapter.
+    OV_LIFECYCLE_DIR="$work/event-memory"
+    # shellcheck source=lib/octovault/events.sh
+    source "$project/lib/octovault/events.sh"
+    OV_VAULT_TEMP_DIR="$work/close-hooks"; mkdir -p "$OV_VAULT_TEMP_DIR"
+    record='{"id":"fixture","file":"/unused","execution_scope":"system"}'
+    ov_save vaults fixture "$record"
+    ov_save plans selected '{"vault_id":"fixture","trigger":"vault-close"}'
+    ov_save plans other '{"vault_id":"another","trigger":"vault-close"}'
+    ov_vault_active_mount() { echo "$work/engine"; }
+    ov_vault_engine_mount() { echo "$work/engine"; }
+    ov_vault_is_open() { [[ ! -f $work/detached ]]; }
+    ov_vault_attached() { return "$fixture_attachment"; }
+    ov_vault_unpin() { :; }
+    ov_resource_lock() { :; }
+    ov_vault_selector() { echo verified-mapper; }
+    ov_vault_hook_context() { rm -f -- "$OV_VAULT_TEMP_DIR/hook-error"; }
+    ov_vault_tomb() {
+        if [[ $native_error == true ]]; then touch "$OV_VAULT_TEMP_DIR/hook-error"; fi
+        if [[ $fixture_attachment == 1 ]]; then touch "$work/detached"; fi
+        return "$engine_rc"
+    }
+    ov_vault_status() { printf '{"status":"closed"}\n'; }
+    ov_vault_after_close() { echo after >> "$work/transitions"; return "$after_rc"; }
+    ov_event_queue_plan() { echo "queued $1" >> "$work/transitions"; }
+    for origin in manual sleep; do
+        OV_CLOSE_EVENT=; OV_EVENT_RUNNING=0
+        if [[ $origin == sleep ]]; then OV_CLOSE_EVENT="$origin"; OV_EVENT_RUNNING=1; fi
+        rm -f -- "$work/detached"; : > "$work/transitions"
+        fixture_attachment=1; engine_rc=1; native_error=true; after_rc=1
+        result=$(ov_vault_dispatch 2>/dev/null)
+        jq -e '.ok and .data.status=="closed" and
+          [.data.warnings[].code]==["native_close_hook_failed","after_close_hook_failed"]' <<< "$result" >/dev/null
+        # A duplicated request for the already closed mount does nothing.
+        ov_vault_dispatch >/dev/null 2>&1
+        [[ $(cat "$work/transitions") == $'after\nqueued selected' ]]
+    done
+    rm -f -- "$work/detached"; : > "$work/transitions"
+    engine_rc=1; native_error=false; after_rc=0
+    result=$(ov_vault_dispatch 2>/dev/null)
+    jq -e '.ok and [.data.warnings[].code]==["tomb_close_warning"]' <<< "$result" >/dev/null
+    [[ $(cat "$work/transitions") == $'after\nqueued selected' ]]
+    rm -f -- "$work/detached"; : > "$work/transitions"
+    native_error=true
+    for fixture_attachment in 0 2; do
+        if result=$(ov_vault_dispatch 2>/dev/null); then exit 1; fi
+        if [[ $fixture_attachment == 0 ]]; then code=hook_failed; else code=state_unknown; fi
+        jq -e --arg code "$code" '.ok==false and .error.code==$code' <<< "$result" >/dev/null
+        [[ ! -s $work/transitions ]]
+    done
+)
+printf 'ok - verified close warning preserves exactly one backup transition for manual and automatic locks\n'

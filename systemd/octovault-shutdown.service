@@ -10,5 +10,7 @@ ExecStart=/usr/libexec/octovault/event-system shutdown
 User=root
 UMask=0077
 LimitCORE=0
-TimeoutStartSec=120s
+# event-system bounds preparation and supervises each owner using the number
+# of selected vaults and the per-vault hook deadlines.
+TimeoutStartSec=infinity
 NoNewPrivileges=yes

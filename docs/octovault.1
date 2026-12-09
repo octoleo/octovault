@@ -1,4 +1,4 @@
-.TH OCTOVAULT 1 "December 2026" "OctoVault 1.5.0" "User Commands"
+.TH OCTOVAULT 1 "December 2026" "OctoVault 1.5.1" "User Commands"
 .SH NAME
 octovault \- manage encrypted local vaults and independent backups
 .SH SYNOPSIS
@@ -169,12 +169,35 @@ The vault option
 .B --swap-policy secure
 requires verified swap whenever the vault handles keys.
 .SH DESKTOP UNLOCKING
-A saved login unlock policy opens a dedicated dialog for each configured vault.
-The dialog closes after mounting the selected vault. Required operating-system
-approval is scoped to the mount. The application's dashboard stays locked. Offers after screen unlock and waking
-from sleep are independently selectable. Already open vaults are skipped.
+A saved login unlock policy opens a separate dialog for each eligible vault
+when the local graphical session is ready, active and unlocked.
+On GNOME, the observer waits for the session manager to finish startup.
+Enter the vault passphrase or use the configured token. Required
+operating-system approval applies only to the mount. Dashboard access
+requires its own authorization. Cancel dismisses the current offer.
 .PP
-Press Enter in the passphrase field to submit the unlock dialog. Dismiss a standalone dialog to skip its vault.
+In Vault settings, open Advanced options and select Lock automatically on
+sleep or screen lock to enable its corresponding offer to reopen.
+A vault closed manually before that event remains closed on return.
+If the desktop locks during sleep, OctoVault waits for screen unlock.
+.PP
+Under Applications to close before locking this vault, select Firefox,
+Google Chrome, Chromium or Ptyxis individually.
+These choices apply to manual and automatic closes. They start disabled.
+The selection applies across the vault owner's account.
+OctoVault requests a normal window close for a verified local Firefox X11
+or XWayland window. Native Wayland or multiple Firefox windows can require
+the owner to choose Quit. OctoVault checks the browser profile shutdown
+record before proceeding.
+OctoVault waits for process exit and a five-second quiet period. If the
+applications stay open, the dependent vault stays mounted even when force
+closing was selected. A failed sleep guard prevents a normal systemd suspend.
+Shutdown may continue after a failed close. To select Firefox and Ptyxis
+with the CLI, pass
+.B --close-apps firefox --close-apps ptyxis
+on vault create, import or update. Use chrome for Google Chrome and
+chromium for Chromium. Supply an empty close_apps array in a
+JSON request to clear the selection.
 .PP
 Create a passphrase-protected vault first, then choose Add FIDO2 security key
 in its ready dialog or vault menu. The FIDO2 method requires the hmac-secret

@@ -352,6 +352,38 @@ static void access_resolve_session(Pending *p);
 static gboolean task_operation(const gchar *op);
 static void task_prepare(Pending *p);
 
+static const gchar *access_polkit_failure(gboolean current, gboolean dismissed, gboolean challenge,
+                                         GError *error, const gchar **message)
+{
+    g_autofree gchar *remote = error ? g_dbus_error_get_remote_error(error) : NULL;
+    if (dismissed || g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
+        (remote && g_str_has_suffix(remote, ".Cancelled"))) {
+        *message = "Authentication was cancelled. No authorization was retained.";
+        return "AUTH_CANCELLED";
+    }
+    if (!current) {
+        *message = "Authorization ended because the session or access policy changed.";
+        return "AUTH_REVOKED";
+    }
+    if (error && (g_strrstr(error->message, "No authentication agent found") ||
+                  (remote && g_str_has_suffix(remote, ".NoAuthenticationAgent")))) {
+        *message = "The desktop authentication agent is unavailable. Start your desktop's PolicyKit agent and try again.";
+        return "AUTH_AGENT_UNAVAILABLE";
+    }
+    if (error && !g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED) &&
+        !g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_AUTH_FAILED) &&
+        !(remote && g_str_has_suffix(remote, ".NotAuthorized"))) {
+        *message = "The system authorization service could not complete authentication.";
+        return "AUTH_SERVICE_UNAVAILABLE";
+    }
+    if (!error && challenge) {
+        *message = "Authentication was not completed. Unlock OctoVault when you are ready to authenticate.";
+        return "AUTH_REQUIRED";
+    }
+    *message = "Authentication was not authorized.";
+    return "AUTH_DENIED";
+}
+
 static void access_polkit_done(GObject *bus, GAsyncResult *result, gpointer user_data)
 {
     Pending *p = user_data;
@@ -369,23 +401,11 @@ static void access_polkit_done(GObject *bus, GAsyncResult *result, gpointer user
         if (error && !p->availability_reason) p->availability_reason = g_strdup("The system authorization service is unavailable.");
         g_clear_error(&error); access_send_status(p); return;
     }
-    if (!access_pending_current(p)) {
-        g_clear_error(&error); access_error(p, "AUTH_REVOKED", "Authorization was cancelled because the session or access policy changed."); return;
-    }
-    if (!authorized) {
-        gchar *remote = error ? g_dbus_error_get_remote_error(error) : NULL;
-        const gchar *code = "AUTH_DENIED", *message = "Authentication was not authorized.";
-        if (dismissed || (remote && g_str_has_suffix(remote, ".Cancelled"))) {
-            code = "AUTH_CANCELLED"; message = "Authentication was cancelled. No authorization was retained.";
-        } else if (error && (g_strrstr(error->message, "No authentication agent found") ||
-                   (remote && g_str_has_suffix(remote, ".NoAuthenticationAgent")))) {
-            code = "AUTH_AGENT_UNAVAILABLE"; message = "The desktop authentication agent is unavailable. Start your desktop's PolicyKit agent and try again.";
-        } else if (error) {
-            code = "AUTH_SERVICE_UNAVAILABLE"; message = "The system authorization service could not complete authentication.";
-        } else if (challenge) {
-            code = "AUTH_REQUIRED"; message = "Authentication was not completed. Unlock OctoVault when you are ready to authenticate.";
-        }
-        g_free(remote); g_clear_error(&error); access_error(p, code, message); return;
+    gboolean current = access_pending_current(p);
+    if (!authorized || !current) {
+        const gchar *message;
+        const gchar *code = access_polkit_failure(current, dismissed, challenge, error, &message);
+        g_clear_error(&error); access_error(p, code, message); return;
     }
     g_clear_error(&error); p->auth_completed = TRUE;
     access_resolve_session(p);
@@ -872,16 +892,30 @@ static void access_session_ready(Pending *p)
     }
     json_object_unref(store); access_require_lease(p);
 }
-static void access_authorize(Pending *p)
+static void access_begin_request(Pending *p)
 {
     access_runtime_init();
     if (!g_hash_table_contains(access_sender_revisions, p->sender))
         g_hash_table_insert(access_sender_revisions, g_strdup(p->sender), g_new0(guint64, 1));
-    p->policy_revision = access_policy_revision; p->sender_revision = access_revision(access_sender_revisions, p->sender);
     if (!strcmp(p->op, "access.lock")) {
-        access_revoke_sender(p->sender); p->sender_revision = access_revision(access_sender_revisions, p->sender);
-        access_resolve_session(p); return;
+        access_revoke_sender(p->sender);
+    } else if (!strcmp(p->op, "access.unlock")) {
+        AccessLease *old = g_hash_table_lookup(access_leases, p->sender);
+        /* Expiry is immediate, even between timer ticks. Invalidate the old
+         * generation before binding a fresh authentication to this sender.
+         * Like a renewal, this mustn't notify the caller to dismiss its new
+         * unlock dialog. Independent session locks and revocations still do. */
+        if (old && old->expires <= g_get_monotonic_time())
+            access_invalidate_sender(p->sender, FALSE);
     }
+    p->policy_revision = access_policy_revision;
+    p->sender_revision = access_revision(access_sender_revisions, p->sender);
+}
+
+static void access_authorize(Pending *p)
+{
+    access_begin_request(p);
+    if (!strcmp(p->op, "access.lock")) { access_resolve_session(p); return; }
     if (connection && (!access_monitor || g_file_monitor_is_cancelled(access_monitor)) && strcmp(p->op, "event.session")) {
         access_revoke_all();
         access_error(p, "ACCESS_STORAGE_ERROR", "The service cannot monitor administrator access settings safely. Restart the OctoVault service after repairing its state directory."); return;
@@ -900,6 +934,8 @@ static void access_signal(GDBusConnection *bus, const gchar *sender, const gchar
     (void)bus; (void)sender; (void)data;
     if (!strcmp(interface, "org.freedesktop.DBus")) {
         const gchar *name, *old, *current; g_variant_get(parameters, "(&s&s&s)", &name, &old, &current);
+        if (*old && strcmp(old, current) && !strcmp(name, "org.freedesktop.login1"))
+            preparing_for_sleep = preparing_for_shutdown = FALSE;
         if (*old && strcmp(old, current) && (!strcmp(name, "org.freedesktop.login1") || !strcmp(name, "org.freedesktop.PolicyKit1"))) access_revoke_all();
         if (*old && !*current && *name == ':' && g_hash_table_contains(access_sender_revisions, name)) {
             access_revoke_sender(name); g_hash_table_remove(access_sender_revisions, name);
@@ -925,7 +961,11 @@ static void access_signal(GDBusConnection *bus, const gchar *sender, const gchar
         access_revoke_session(user_path); g_hash_table_remove(access_session_revisions, user_path); return;
     }
     if (!strcmp(signal, "PrepareForSleep") || !strcmp(signal, "PrepareForShutdown")) {
-        gboolean preparing; g_variant_get(parameters, "(b)", &preparing); if (preparing) access_revoke_all(); return;
+        gboolean preparing;
+        g_variant_get(parameters, "(b)", &preparing);
+        update_power_close(signal, preparing);
+        if (preparing) access_revoke_all();
+        return;
     }
     if (!strcmp(signal, "Lock")) { access_revoke_session(path); return; }
     if (!strcmp(signal, "PropertiesChanged")) {
@@ -993,6 +1033,17 @@ static void access_initialize(void)
         "PropertiesChanged", NULL, "org.freedesktop.login1.Session", G_DBUS_SIGNAL_FLAGS_NONE, access_signal, NULL, NULL);
     access_subscriptions[2] = g_dbus_connection_signal_subscribe(connection, "org.freedesktop.login1", "org.freedesktop.login1.Manager",
         NULL, "/org/freedesktop/login1", NULL, G_DBUS_SIGNAL_FLAGS_NONE, access_signal, NULL, NULL);
+    /* The service can be activated after logind's initial signal. Subscribe
+     * first and take a snapshot before accepting the first job. */
+    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(connection, "org.freedesktop.login1",
+        "/org/freedesktop/login1", "org.freedesktop.DBus.Properties", "GetAll",
+        g_variant_new("(s)", "org.freedesktop.login1.Manager"), G_VARIANT_TYPE("(a{sv})"),
+        G_DBUS_CALL_FLAGS_NO_AUTO_START, 1500, NULL, NULL);
+    if (reply) {
+        g_autoptr(GVariant) props = g_variant_get_child_value(reply, 0);
+        g_variant_lookup(props, "PreparingForSleep", "b", &preparing_for_sleep);
+        g_variant_lookup(props, "PreparingForShutdown", "b", &preparing_for_shutdown);
+    }
     access_subscriptions[3] = g_dbus_connection_signal_subscribe(connection, "org.freedesktop.login1", "org.freedesktop.login1.Session",
         "Lock", NULL, NULL, G_DBUS_SIGNAL_FLAGS_NONE, access_signal, NULL, NULL);
     access_subscriptions[4] = g_dbus_connection_signal_subscribe(connection, "org.freedesktop.PolicyKit1", "org.freedesktop.PolicyKit1.Authority",

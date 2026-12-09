@@ -103,8 +103,8 @@ done
 [[ $ready == true ]]
 stage='CLI version and typed request framing'
 "$work/cli" --version | grep -q OctoVault
-output=$("$work/cli" --json vault create --size-gb 1.5 --name 'My documents' --close-on sleep --close-on shutdown --force-close false)
-jq -e --arg uid "$(id -u)" '.ok and .data.uid == $uid and .data.request.params.size_gb == "1.5" and .data.request.params.close_on == ["sleep","shutdown"] and .data.request.params.force_close == false' <<<"$output" >/dev/null
+output=$("$work/cli" --json vault create --size-gb 1.5 --name 'My documents' --close-on sleep --close-on shutdown --close-apps browsers --close-apps terminals --force-close false)
+jq -e --arg uid "$(id -u)" '.ok and .data.uid == $uid and .data.request.params.size_gb == "1.5" and .data.request.params.close_on == ["sleep","shutdown"] and .data.request.params.close_apps == ["browsers","terminals"] and .data.request.params.force_close == false' <<<"$output" >/dev/null
 stage='delivering isolated vault credentials over an anonymous descriptor'
 for request in '{"op":"vault.update","params":{"id":"sample","password":"fixture-original","fido2":null}}' \
     '{"op":"task.open","params":{"id":"sample","fido2_pin":"fixture-pin","fido2_credential":"key","fido2_generation":"current"}}'; do

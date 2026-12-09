@@ -165,7 +165,8 @@ else
     install -Dm 0755 "$work/fido-device" /usr/libexec/octovault/fido2
     install -Dm 0755 build/octovaultd /usr/libexec/octovault/daemon
     install -Dm 0755 build/octovault /usr/bin/octovault
-    make build/pinentry-octovault build/tomb-mount
+    make build/pinentry-octovault build/tomb-mount build/close-window
+    install -Dm 0755 build/close-window /usr/libexec/octovault/close-window
     install -Dm 0755 build/pinentry-octovault /usr/bin/pinentry-octovault
     # Docker supplies a private /dev. The runner has loaded loop and the device-mapper crypto target.
     if [[ $(systemd-detect-virt --container || true) == docker ]]; then
@@ -177,7 +178,7 @@ else
     install -Dm 0755 lib/octovault/backend /usr/libexec/octovault/backend
     install -Dm 0755 lib/octovault/priority-backend /usr/libexec/octovault/priority-backend
     install -d /usr/lib/octovault
-    install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh lib/octovault/*.jq /usr/lib/octovault/
+    install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh lib/octovault/*.jq lib/octovault/close-apps.py /usr/lib/octovault/
     install -Dm 0644 data/io.vdm.octovault.policy /usr/share/polkit-1/actions/io.vdm.octovault.policy
     install -Dm 0644 data/io.vdm.OctoVault1.conf /usr/share/dbus-1/system.d/io.vdm.OctoVault1.conf
     install -Dm 0644 data/io.vdm.OctoVault1.service /usr/share/dbus-1/system-services/io.vdm.OctoVault1.service

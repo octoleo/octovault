@@ -20,6 +20,7 @@ typedef struct {
     gchar *login_path;
     gboolean automatic, busy, renew, closing;
     guint expiry;
+    OvPromptExit outcome;
 } Prompt;
 
 typedef struct {
@@ -45,6 +46,40 @@ static void request_free(gpointer data)
 {
     Request *r = data;
     clear_text(r->secret); g_free(r->secret); g_free(r);
+}
+
+static GIOErrorEnum task_error(const gchar *code)
+{
+    if (!strcmp(code, "TASK_CREDENTIAL_DENIED")) return G_IO_ERROR_PERMISSION_DENIED;
+    if (!strcmp(code, "AUTH_CANCELLED")) return G_IO_ERROR_CANCELLED;
+    static const gchar *const retryable[] = {
+        "TASK_OFFER_EXPIRED", "TASK_UNAVAILABLE", "TASK_BUSY", "TASK_RETRY", "AUTH_REVOKED", "AUTH_SESSION_UNAVAILABLE",
+        "AUTH_SERVICE_UNAVAILABLE", "AUTH_AGENT_UNAVAILABLE", NULL
+    };
+    return g_strv_contains(retryable, code) ? G_IO_ERROR_WOULD_BLOCK : G_IO_ERROR_FAILED;
+}
+
+static gboolean retryable_transport(GError *error)
+{
+    if (!error) return FALSE;
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CLOSED) ||
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CONNECTION_CLOSED)) return TRUE;
+    if (error->domain == G_DBUS_ERROR) {
+        switch (error->code) {
+        case G_DBUS_ERROR_NO_REPLY: case G_DBUS_ERROR_DISCONNECTED:
+        case G_DBUS_ERROR_SERVICE_UNKNOWN: case G_DBUS_ERROR_NAME_HAS_NO_OWNER:
+        case G_DBUS_ERROR_TIMEOUT: case G_DBUS_ERROR_TIMED_OUT:
+            return TRUE;
+        default:
+            break;
+        }
+    }
+    g_autofree gchar *remote = g_dbus_error_get_remote_error(error);
+    static const gchar *const transient[] = {
+        OV_INTERFACE ".Busy", OV_INTERFACE ".Unavailable", OV_INTERFACE ".NotFound", NULL
+    };
+    return remote && g_strv_contains(transient, remote);
 }
 
 static JsonObject *perform(Prompt *p, const gchar *op, JsonObject *params, GError **error)
@@ -74,9 +109,8 @@ static JsonObject *perform(Prompt *p, const gchar *op, JsonObject *params, GErro
             }
             JsonObject *problem = json_object_get_object_member(result, "error");
             const gchar *message = field(problem, "message");
-            GIOErrorEnum err = g_str_equal(field(problem, "code"), "TASK_CREDENTIAL_DENIED") ?
-                G_IO_ERROR_PERMISSION_DENIED : G_IO_ERROR_FAILED;
-            g_set_error_literal(error, G_IO_ERROR, err, *message ? message : "The unlock did not complete.");
+            g_set_error_literal(error, G_IO_ERROR, task_error(field(problem, "code")),
+                                *message ? message : "The unlock did not complete.");
             return NULL;
         }
         g_usleep(125000);
@@ -153,13 +187,13 @@ static void credentials_changed(GtkCheckButton *check, gpointer data)
     if (!gpg) gtk_widget_grab_focus(p->secret);
 }
 
-static gboolean close_prompt(GtkWindow *window, gpointer data);
+static void finish_prompt(Prompt *p, OvPromptExit outcome);
 
 static gboolean expire_prompt(gpointer data)
 {
     Prompt *p = data;
     p->expiry = 0;
-    close_prompt(NULL, p);
+    finish_prompt(p, OV_PROMPT_RETRY);
     return G_SOURCE_REMOVE;
 }
 
@@ -177,20 +211,36 @@ static void completed(GObject *source, GAsyncResult *async, gpointer data)
         return;
     }
     if (!result) {
+        if (p->automatic && (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK) ||
+                             retryable_transport(error))) {
+            g_clear_error(&error);
+            finish_prompt(p, OV_PROMPT_RETRY);
+            return;
+        }
+        if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_clear_error(&error);
+            finish_prompt(p, OV_PROMPT_DISMISSED);
+            return;
+        }
         gtk_label_set_text(p->message, error->message);
         p->renew = r->submit && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
         g_error_free(error);
+        /* Keep a genuine error on screen until it is acknowledged. Retrying a
+         * failed credential is always a separate user action with fresh input. */
+        if (p->expiry) { g_source_remove(p->expiry); p->expiry = 0; }
+        p->outcome = p->renew ? OV_PROMPT_DISMISSED : OV_PROMPT_ACTION_REQUIRED;
         if (p->renew) gtk_button_set_label(GTK_BUTTON(p->submit), "Try again");
         gtk_widget_set_sensitive(p->submit, p->renew);
         gtk_widget_set_sensitive(p->secret, FALSE);
         gtk_widget_set_sensitive(p->recovery, FALSE);
         return;
     }
-    if (r->submit) { json_object_unref(result); g_main_loop_quit(p->loop); return; }
+    if (r->submit) { json_object_unref(result); finish_prompt(p, OV_PROMPT_OPENED); return; }
     g_clear_pointer(&p->details, json_object_unref); p->details = result;
     gtk_button_set_label(GTK_BUTTON(p->submit), "_Unlock");
     gtk_widget_set_sensitive(p->submit, TRUE); gtk_widget_set_sensitive(p->recovery, TRUE);
     gtk_widget_set_sensitive(p->secret, TRUE);
+    p->outcome = OV_PROMPT_DISMISSED;
     if (p->expiry) g_source_remove(p->expiry);
     p->expiry = g_timeout_add_seconds(300, expire_prompt, p);
     const gchar *name = field(result, "name");
@@ -220,6 +270,9 @@ static void start(Prompt *p, gboolean submit)
     r->prompt = p; r->submit = submit; r->fido = hardware; r->secret = g_strdup(value);
     gtk_editable_set_text(GTK_EDITABLE(p->secret), "");
     if (submit) {
+        /* Once submitted, the service decides whether the ticket was still
+         * valid. Its time limit must not cancel an already authorized mount. */
+        if (p->expiry) { g_source_remove(p->expiry); p->expiry = 0; }
         gtk_label_set_text(p->message, hardware ? "Touch your security key when it flashes…" : "Unlocking…");
         gtk_widget_set_sensitive(p->submit, FALSE); gtk_widget_set_sensitive(p->secret, FALSE);
         gtk_widget_set_sensitive(p->recovery, FALSE);
@@ -231,18 +284,24 @@ static void start(Prompt *p, gboolean submit)
 
 static void submit(GtkWidget *widget, gpointer data) { (void)widget; start(data, TRUE); }
 
-static gboolean close_prompt(GtkWindow *window, gpointer data)
+static void finish_prompt(Prompt *p, OvPromptExit outcome)
 {
-    (void)window;
-    Prompt *p = data;
-    if (p->closing) return TRUE;
+    if (p->closing) return;
     p->closing = TRUE;
+    p->outcome = outcome;
     if (p->expiry) { g_source_remove(p->expiry); p->expiry = 0; }
     gtk_editable_set_text(GTK_EDITABLE(p->secret), "");
     gtk_label_set_text(p->name, "Unlock a vault");
     gtk_widget_set_visible(GTK_WIDGET(p->window), FALSE);
     g_cancellable_cancel(p->cancel);
     if (!p->busy) g_main_loop_quit(p->loop);
+}
+
+static gboolean close_prompt(GtkWindow *window, gpointer data)
+{
+    (void)window;
+    Prompt *p = data;
+    finish_prompt(p, p->outcome);
     return TRUE;
 }
 
@@ -254,7 +313,7 @@ static void session_signal(GDBusConnection *bus, const gchar *sender, const gcha
     (void)bus; (void)sender; (void)path; (void)iface; (void)signal;
     gboolean active;
     g_variant_get(args, "(b)", &active);
-    if (active) close_prompt(NULL, data);
+    if (active) finish_prompt(data, OV_PROMPT_RETRY);
 }
 
 static void login_changed(GDBusConnection *bus, const gchar *sender, const gchar *path,
@@ -273,7 +332,7 @@ static void login_changed(GDBusConnection *bus, const gchar *sender, const gchar
         ((g_variant_lookup(props, "Active", "b", &active) && !active) ||
          (g_variant_lookup(props, "LockedHint", "b", &locked) && locked) ||
          (g_variant_lookup(props, "State", "&s", &state) && !strcmp(state, "closing")) ||
-         g_variant_n_children(missing))) close_prompt(NULL, data);
+         g_variant_n_children(missing))) finish_prompt(p, OV_PROMPT_RETRY);
     g_variant_unref(props); g_variant_unref(missing);
 }
 
@@ -283,7 +342,7 @@ static void service_changed(GDBusConnection *bus, const gchar *sender, const gch
     (void)bus; (void)sender; (void)path; (void)iface; (void)signal;
     const gchar *name, *old_owner, *new_owner;
     g_variant_get(args, "(&s&s&s)", &name, &old_owner, &new_owner);
-    if (*old_owner && strcmp(old_owner, new_owner)) close_prompt(NULL, data);
+    if (*old_owner && strcmp(old_owner, new_owner)) finish_prompt(data, OV_PROMPT_RETRY);
 }
 
 static void show_prompt(Prompt *p)
@@ -322,10 +381,11 @@ int main(int argc, char **argv)
     if (argc != 3 || (strcmp(argv[1], "--offer") && strcmp(argv[1], "--unlock"))) return 2;
     const struct rlimit core = {0,0};
     if (setrlimit(RLIMIT_CORE, &core) || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) return 1;
-    gtk_init(); g_set_application_name("OctoVault");
-    Prompt p = {0};
+    if (!gtk_init_check()) { g_printerr("The desktop display is unavailable.\n"); return OV_PROMPT_RETRY; }
+    g_set_application_name("OctoVault");
+    Prompt p = { .outcome = OV_PROMPT_DISMISSED };
     p.bus = ov_client_connect(NULL);
-    if (!p.bus) { g_printerr("The OctoVault service is unavailable.\n"); return 1; }
+    if (!p.bus) { g_printerr("The OctoVault service is unavailable.\n"); return OV_PROMPT_RETRY; }
     p.automatic = !strcmp(argv[1], "--offer"); p.ref = argv[2]; p.loop = g_main_loop_new(NULL, FALSE); p.cancel = g_cancellable_new();
     GDBusConnection *desktop = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
     if (desktop) g_dbus_connection_signal_subscribe(desktop, "org.gnome.ScreenSaver", "org.gnome.ScreenSaver",
@@ -355,5 +415,5 @@ int main(int argc, char **argv)
     g_clear_object(&desktop);
     g_clear_object(&p.bus);
     g_main_loop_unref(p.loop);
-    return 0;
+    return p.outcome;
 }

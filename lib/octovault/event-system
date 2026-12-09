@@ -1,30 +1,53 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Fail a required pre-sleep unit if any managed owner cannot close their vaults.
+# The same root-owned worker prepares and closes each owner's vaults while
+# holding that owner's locks. Release all owners after everyone has prepared.
 set -euo pipefail
+umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [[ $EUID -eq 0 && $# -eq 1 ]] || exit 64
 case "$1" in sleep|shutdown) ;; *) exit 64 ;; esac
 export OV_INTERNAL=1
-failed=0
+install -d -m 0700 /run/octovault
+directory=$(mktemp -d /run/octovault/batch-XXXXXXXXXX)
+trap 'rm -rf -- "$directory"' EXIT
+declare -A workers=()
+prepare_deadline=$((SECONDS + 120))
+request=$(jq -nc --arg event "$1" --arg batch "${directory##*/}" '{op:"event.handle",params:{event:$event,batch:$batch}}')
 for state in /var/lib/octovault/users/[0-9]*; do
-    [[ -d "$state" ]] || continue
-    owner=${state##*/}
-    [[ $owner =~ ^[0-9]+$ ]] || continue
-    # Stop only the owner's scheduled backups, and only if this event has a
-    # configured lock policy. A bounded stop releases Restic locks normally;
-    # systemd kills the remaining cgroup after TimeoutStopSec if necessary.
-    needs_lock=0
+    [[ -d $state && ! -L $state ]] || continue
+    owner=${state##*/}; [[ $owner =~ ^[0-9]+$ ]] || continue
+    worker=/usr/libexec/octovault/backend
+    selected=0
     for vault in "$state/vaults/"*.json; do
-        [[ -f "$vault" && ! -L "$vault" ]] || continue
-        if jq -e --arg event "$1" '(.close_on // ["shutdown"]) | index($event) != null' "$vault" >/dev/null; then
-            needs_lock=1; break
+        [[ -f $vault && ! -L $vault ]] || continue
+        if jq -e --arg event "$1" '(.close_on // ["shutdown"]) | index($event) != null' "$vault" >/dev/null 2>&1; then
+            worker=/usr/libexec/octovault/priority-backend
+            selected=$((selected + 1))
         fi
     done
-    worker=/usr/libexec/octovault/backend
-    if ((needs_lock)); then worker=/usr/libexec/octovault/priority-backend; fi
-    if ! jq -nc --arg event "$1" '{op:"event.handle",params:{event:$event}}' | "$worker" "$owner"; then
-        printf 'OctoVault: event %s did not finish for user %s.\n' "$1" "$owner" >&2
+    # The shared preparation is bounded separately. Each selected vault's
+    # two passes may each run a 60-second native hook and a 60-second external
+    # hook. Give their worker a corresponding budget and supervise its group.
+    budget=$((150 + 300 * selected))
+    timeout --signal=TERM --kill-after=5s "${budget}s" "$worker" "$owner" <<<"$request" &
+    workers[$owner]=$!
+done
+
+failed=0
+for owner in "${!workers[@]}"; do
+    while [[ ! -f $directory/ready-$owner ]] && kill -0 "${workers[$owner]}" 2>/dev/null && ((SECONDS < prepare_deadline)); do
+        sleep 0.1
+    done
+    if [[ ! -f $directory/ready-$owner ]]; then
+        failed=1
+        kill -TERM "${workers[$owner]}" 2>/dev/null || true
+    fi
+done
+: > "$directory/commit"
+for owner in "${!workers[@]}"; do
+    if ! wait "${workers[$owner]}"; then
+        printf 'OctoVault: %s closure was incomplete for account %s. Check the saved diagnostic reports.\n' "$1" "$owner" >&2
         failed=1
     fi
 done

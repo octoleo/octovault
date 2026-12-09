@@ -30,6 +30,9 @@ version=$(dpkg-deb --field "$package" Version)
 test -x /usr/bin/octovault-gtk
 test -x /usr/libexec/octovault/daemon
 test -f /usr/share/applications/io.vdm.OctoVault.desktop
+chmod 0711 "$temp"
+install -m 0644 "$(dirname -- "$0")/../tests/test-desktop-delivery.py" "$temp/test-desktop-delivery.py"
+runuser -u nobody -- /usr/bin/python3 "$temp/test-desktop-delivery.py"
 cmp "$temp/expected" /var/lib/octovault/users/12345/plans/lifecycle.json
 test "$(stat -c %a /var/lib/octovault/users/12345/plans/lifecycle.json)" = 600
 apt-get remove --yes octovault

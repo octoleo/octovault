@@ -1060,6 +1060,24 @@ static void collection_refresh_complete(App *app,guint collection,JsonNode *payl
   if(collection==0&&app->window&&!app->smoke)watch_open_vaults(app,json_node_get_array(loaded));
   if(collection==1&&app->window)import_destinations_loaded(app,json_node_get_array(loaded));
 }
+static char *vault_close_warning_message(JsonNode *payload) {
+  if(!payload || !JSON_NODE_HOLDS_OBJECT(payload))return NULL;
+  JsonNode *warnings=json_object_get_member(json_node_get_object(payload),"warnings");
+  if(!warnings || !JSON_NODE_HOLDS_ARRAY(warnings))return NULL;
+  JsonArray *array=json_node_get_array(warnings);
+  GString *message=g_string_new(NULL);
+  for(guint i=0;i<json_array_get_length(array);i++){
+    JsonNode *warning=json_array_get_element(array,i);
+    if(!warning || !JSON_NODE_HOLDS_OBJECT(warning))continue;
+    const char *detail=str(json_node_get_object(warning),"message");
+    if(!*detail)continue;
+    if(message->len)g_string_append_c(message,'\n');
+    g_string_append(message,detail);
+  }
+  if(!message->len){g_string_free(message,TRUE);return NULL;}
+  return g_string_free(message,FALSE);
+}
+
 static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
   (void)source;Operation *o=data;App *app=o->app;GError *error=NULL;
   JsonNode *response=g_task_propagate_pointer(G_TASK(result),&error);
@@ -1149,10 +1167,13 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
     render_page(app);
     if(o->collection==0)g_idle_add(drain_unlocks,app);
   }else{
-    char *message;
-    if((!strcmp(o->op,"migration.add")||!strcmp(o->op,"migration.recover"))&&payload&&JSON_NODE_HOLDS_OBJECT(payload))message=g_strdup(!strcmp(str(json_node_get_object(payload),"stage"),"rolled_back")?"Original files restored. These files are not protected by the vault.":"Files protected in the encrypted vault.");
-    else message=g_strdup_printf("%s completed",o->title);
-    add_activity(app,message);notify(app,"OctoVault",message);g_free(message);
+    char *message=!strcmp(o->op,"vault.close")?vault_close_warning_message(payload):NULL;
+    const char *notification=message?"Vault locked with a warning":"OctoVault";
+    if(!message){
+      if((!strcmp(o->op,"migration.add")||!strcmp(o->op,"migration.recover"))&&payload&&JSON_NODE_HOLDS_OBJECT(payload))message=g_strdup(!strcmp(str(json_node_get_object(payload),"stage"),"rolled_back")?"Original files restored. These files are not protected by the vault.":"Files protected in the encrypted vault.");
+      else message=g_strdup_printf("%s completed",o->title);
+    }
+    add_activity(app,message);notify(app,notification,message);g_free(message);
     if(payload&&(!strcmp(o->op,"repository.create")||!strcmp(o->op,"repository.password"))){
       const char *id=JSON_NODE_HOLDS_OBJECT(payload)?str(json_node_get_object(payload),"id"):"";
       if(!*id)id=o->record_id;
@@ -1244,9 +1265,40 @@ static void refresh_all(App *app) {
 }
 static void refresh_clicked(GtkButton *b,gpointer data){(void)b;refresh_all(data);access_request_status(data,FALSE);}
 
+static gboolean string_array_has(JsonNode*n,const char*s){if(!n||!JSON_NODE_HOLDS_ARRAY(n))return FALSE;JsonArray*a=json_node_get_array(n);for(guint i=0;i<json_array_get_length(a);i++){JsonNode*v=json_array_get_element(a,i);if(JSON_NODE_HOLDS_VALUE(v)&&json_node_get_value_type(v)==G_TYPE_STRING&&!strcmp(json_node_get_string(v),s))return TRUE;}return FALSE;}
+
+typedef struct { const char *id, *name, *legacy_group; } CloseApplication;
+static const CloseApplication close_applications[] = {
+  {"firefox", "Firefox", "browsers"}, {"chrome", "Google Chrome", "browsers"},
+  {"chromium", "Chromium", "browsers"}, {"ptyxis", "Ptyxis terminal", "terminals"}
+};
+
+static gboolean close_application_selected(JsonNode *saved, const CloseApplication *app)
+{
+  return string_array_has(saved, app->id) || string_array_has(saved, app->legacy_group);
+}
+
+static char *close_application_names(JsonNode *saved)
+{
+  GString *names = g_string_new(NULL);
+  for (guint i = 0; i < G_N_ELEMENTS(close_applications); i++) {
+    const CloseApplication *app = &close_applications[i];
+    if (!close_application_selected(saved, app)) continue;
+    if (names->len) g_string_append(names, ", ");
+    g_string_append(names, app->name);
+  }
+  return g_string_free(names, FALSE);
+}
+
 /* Human-readable data display. Backend dictionaries are never shown as JSON. */
 static void detail_nodes(GtkBox *box,const char *name,JsonNode *node,int depth) {
   if(depth>5)return;
+  if (!g_strcmp0(name, "close_apps") && JSON_NODE_HOLDS_ARRAY(node)) {
+    g_autofree char *names = close_application_names(node);
+    append_text(box, "Applications to close before locking", "heading");
+    append_text(box, *names ? names : "None", NULL);
+    return;
+  }
   if(JSON_NODE_HOLDS_OBJECT(node)){
     JsonObject *object=json_node_get_object(node);GList *members=json_object_get_members(object);
     if(name&&*name){char *h=humanize(name);append_text(box,h,"heading");g_free(h);}
@@ -1349,6 +1401,12 @@ static void diagnostics_window(App *app,JsonNode *node){
 #define S(k,l,t,o,h,r) {k,l,t,o,h,r}
 #define END {NULL,NULL,NULL,NULL,NULL,FALSE}
 #define VAULT_SWAP_SETTING S("swap_policy","When system _swap is active","choice","ask|secure|ignore|disable","Require secure swap to verify this computer before using the vault. Configure system swap in Settings.",FALSE)
+#define VAULT_LOCK_SETTINGS \
+ S("close_on","_Lock automatically","flags","screen-lock|logout|sleep|shutdown",NULL,FALSE), \
+ S("prompt_after_unlock","Offer to reopen after _screen unlock","boolean",NULL,"Prompt for this vault once your desktop is unlocked.",FALSE), \
+ S("prompt_after_resume","Offer to reopen after _waking from sleep","boolean",NULL,"Prompt for this vault after waking, once your desktop is unlocked.",FALSE), \
+ S("close_apps","_Applications to close before locking this vault","flags","firefox|chrome|chromium|ptyxis","Save your work first. This includes windows outside the vault. You may need to quit Firefox manually before the vault can lock.",FALSE), \
+ S("force_close","Allow _force closing processes that keep this vault busy","boolean",NULL,"Force closing can discard unsaved work in processes using the vault.",FALSE)
 static const Spec vault_create[]={
  S("name","Vault file _name","text",NULL,"The encrypted file uses exactly this name, including any extension you enter.",TRUE),
  S("directory","_Folder for the encrypted vault file","folder",NULL,"The encrypted container stays here when locked and unlocked. This is separate from the folders you want to protect.",TRUE),
@@ -1364,10 +1422,7 @@ static const Spec vault_create[]={
  S("password","_Passphrase","password",NULL,"Remember this passphrase for recovery. An optional FIDO2 setup can protect an encrypted copy with your security key.",TRUE),
  S("_confirm_password","_Confirm passphrase","password",NULL,NULL,TRUE),
  S("open_on","_Offer to unlock","choice","login|manual|drive|token",NULL,FALSE),S("drive_uuid","Key drive _UUID","text",NULL,"Used for drive-triggered unlocking.",FALSE),
- S("prompt_after_unlock","Also offer after _screen unlock","boolean",NULL,"Show the unlock prompt when you return to your locked desktop.",FALSE),
- S("prompt_after_resume","Also offer after _waking from sleep","boolean",NULL,"Show the unlock prompt after the computer wakes, once the desktop is unlocked.",FALSE),
- S("close_on","_Lock automatically","flags","screen-lock|logout|sleep|shutdown",NULL,FALSE),
- S("force_close","Allow force close of _busy applications","boolean",NULL,"Force closing can discard unsaved application work.",FALSE),END};
+ VAULT_LOCK_SETTINGS,END};
 static const Spec vault_import[]={
  S("name","_Display name","text",NULL,"A label shown in OctoVault. This does not rename the existing container or its files.",TRUE),S("file","_Existing encrypted vault","file",NULL,"Choose the existing encrypted vault file to register.",TRUE),
  S("auth","_How to unlock","choice","key|token|gpg|image|text","Select the method used by the existing key or carrier below.",TRUE),
@@ -1375,11 +1430,8 @@ static const Spec vault_import[]={
  S("recipient","OpenPGP _encryption key","text",NULL,"Software OpenPGP keys and compatible YubiKeys are supported.",FALSE),
  S("cipher_file","Text cipher _file (optional)","file",NULL,"Choose the original cipher for a custom text carrier; otherwise leave blank.",FALSE),
  S("open_on","_Offer to unlock","choice","login|manual|drive|token",NULL,FALSE),S("drive_uuid","Key drive _UUID","text",NULL,"Used for drive-triggered unlocking.",FALSE),
- S("prompt_after_unlock","Also offer after _screen unlock","boolean",NULL,"Show the unlock prompt when you return to your locked desktop.",FALSE),
- S("prompt_after_resume","Also offer after _waking from sleep","boolean",NULL,"Show the unlock prompt after the computer wakes, once the desktop is unlocked.",FALSE),
- S("close_on","_Lock automatically","flags","screen-lock|logout|sleep|shutdown",NULL,FALSE),
  VAULT_SWAP_SETTING,
- S("force_close","Allow force close of _busy applications","boolean",NULL,"Force closing can discard unsaved application work.",FALSE),
+ VAULT_LOCK_SETTINGS,
  S("trust_native_hooks","Trust _scripts stored inside this vault","boolean",NULL,"Allows executable hooks from the vault to run as your account. Leave disabled for untrusted imported vaults.",FALSE),END};
 static const Spec vault_settings[]={
  S("name","_Display name","text",NULL,"Changing this label does not rename the encrypted container or your protected folders.",TRUE),
@@ -1388,14 +1440,13 @@ static const Spec vault_settings[]={
  S("recipient","OpenPGP _recipient","text",NULL,NULL,FALSE),S("cipher_file","Text cipher _file","file",NULL,"Leave blank to use OctoVault's included word-list cipher. Existing text keys need their original cipher.",FALSE),
  S("open_on","_Offer to unlock","choice","login|manual|drive|token",NULL,FALSE),
  S("drive_uuid","Key drive _UUID","text",NULL,NULL,FALSE),
- S("prompt_after_unlock","Also offer after _screen unlock","boolean",NULL,NULL,FALSE),
- S("prompt_after_resume","Also offer after _waking from sleep","boolean",NULL,NULL,FALSE),S("close_on","_Lock automatically","flags","screen-lock|logout|sleep|shutdown",NULL,FALSE),
  VAULT_SWAP_SETTING,
- S("force_close","Allow force close of _busy applications","boolean",NULL,"Applications holding this vault open may be terminated.",FALSE),
+ VAULT_LOCK_SETTINGS,
  S("trust_native_hooks","Trust _scripts stored inside this vault","boolean",NULL,"Allows the vault's own executable hooks to run as your account. Enable only for a vault whose scripts you trust.",FALSE),
  S("native_scripts.open","After _opening script","file",NULL,"Choose a script to copy inside this vault. Tomb runs it on the next unlock. Clear this field to remove it.",FALSE),
  S("native_scripts.close","Before _closing script","file",NULL,"Choose a script to copy inside this vault. Tomb runs it before unmounting. Clear this field to remove it.",FALSE),
  S("hooks.after_close","After confirmed _lock script","file",NULL,"Runs only after the vault has been verified closed.",FALSE),END};
+#undef VAULT_LOCK_SETTINGS
 #undef VAULT_SWAP_SETTING
 #define VAULT_SWAP_PROMPT S("swap_policy","System _swap is active","choice","secure|ignore|disable","Require secure swap to check every active area. If verification fails, configure system swap in Settings. Ignoring the check can expose vault data. Disabling swap turns it off for everyone.",TRUE)
 static const Spec vault_open[]={
@@ -1511,11 +1562,34 @@ static Field *find_field(Form *form,const char *key){
   for(guint i=0;i<form->fields->len;i++){Field*f=g_ptr_array_index(form->fields,i);if(!strcmp(f->spec->key,key))return f;}
   return NULL;
 }
+static const char *paired_close_event(const char *key)
+{
+  if (!strcmp(key, "prompt_after_unlock")) return "screen-lock";
+  if (!strcmp(key, "prompt_after_resume")) return "sleep";
+  return NULL;
+}
+static GtkCheckButton *flag_button(Field *field, const char *name)
+{
+  GtkWidget *button = gtk_widget_get_first_child(field->widget);
+  for (guint i = 0; i < field->values->len; i++) {
+    if (!strcmp(g_ptr_array_index(field->values, i), name)) return GTK_CHECK_BUTTON(button);
+    button = gtk_widget_get_next_sibling(button);
+  }
+  return NULL;
+}
+static gboolean form_closes_on(Form *form, const char *event)
+{
+  if (form->advanced && !gtk_check_button_get_active(form->advanced))
+    return string_array_has(lookup(form->original, "close_on"), event);
+  Field *field = find_field(form, "close_on");
+  GtkCheckButton *button = field ? flag_button(field, event) : NULL;
+  return button && gtk_check_button_get_active(button);
+}
 static gboolean advanced_field(const char*operation,const char*key){
   if(!strcmp(operation,"migration.add"))return !strcmp(key,"relative");
   if(!strcmp(key,"swap_policy"))return !strcmp(operation,"vault.create")||!strcmp(operation,"vault.import")||!strcmp(operation,"vault.update");
   if(g_str_has_prefix(operation,"vault.")){
-    if(!strcmp(key,"open_on")||!strcmp(key,"prompt_after_unlock")||!strcmp(key,"prompt_after_resume")||!strcmp(key,"close_on")||!strcmp(key,"force_close")||!strcmp(key,"trust_native_hooks")||g_str_has_prefix(key,"hooks.")||g_str_has_prefix(key,"native_scripts."))return TRUE;
+    if(!strcmp(key,"open_on")||!strcmp(key,"prompt_after_unlock")||!strcmp(key,"prompt_after_resume")||!strcmp(key,"close_on")||!strcmp(key,"close_apps")||!strcmp(key,"force_close")||!strcmp(key,"trust_native_hooks")||g_str_has_prefix(key,"hooks.")||g_str_has_prefix(key,"native_scripts."))return TRUE;
     if(!strcmp(key,"cipher_file"))return TRUE;
     if(!strcmp(operation,"vault.close")&&!strcmp(key,"force"))return TRUE;
   }
@@ -1626,6 +1700,8 @@ static void update_form_visibility(GObject *object,GParamSpec *pspec,gpointer da
     }
     if(!strcmp(form->operation,"vault.create"))visible=vault_create_field_visible(k,auth,existing);
     if(*format&&!strcmp(k,"cipher_file"))visible=!strcmp(format,"text");
+    const char *close_event = paired_close_event(k);
+    if (close_event) visible = form_closes_on(form, close_event);
     if(*open&&!strcmp(k,"drive_uuid"))visible=!strcmp(open,"drive");
     if(!strcmp(form->operation,"backup.save")){
       if(!strcmp(k,"calendar")||!strcmp(k,"_calendar_expression"))visible=!strcmp(trigger,"calendar");
@@ -1861,6 +1937,8 @@ static char *choice_label(const char *s){
   if(!strcmp(s,"idle"))return g_strdup("When the computer is idle");
   if(!strcmp(s,"drive"))return g_strdup("When the selected drive appears");
   if(!strcmp(s,"token"))return g_strdup("When the security key appears");
+  for (guint i = 0; i < G_N_ELEMENTS(close_applications); i++)
+    if (!strcmp(s, close_applications[i].id)) return g_strdup(close_applications[i].name);
   if(!strcmp(s,"screen-lock"))return g_strdup("Screen locks");
   if(!strcmp(s,"sleep"))return g_strdup("Suspend or hibernate");
   if(!strcmp(s,"shutdown"))return g_strdup("Computer shuts down");
@@ -1871,7 +1949,6 @@ static char *choice_label(const char *s){
   if(!strcmp(s,"closed-container"))return g_strdup("Closed encrypted container");
   return humanize(s);
 }
-static gboolean string_array_has(JsonNode*n,const char*s){if(!n||!JSON_NODE_HOLDS_ARRAY(n))return FALSE;JsonArray*a=json_node_get_array(n);for(guint i=0;i<json_array_get_length(a);i++){JsonNode*v=json_array_get_element(a,i);if(JSON_NODE_HOLDS_VALUE(v)&&json_node_get_value_type(v)==G_TYPE_STRING&&!strcmp(json_node_get_string(v),s))return TRUE;}return FALSE;}
 static void size_changed(GtkSpinButton*spin,gpointer data){
   long double requested=(long double)gtk_spin_button_get_value(spin)*1000000000.0L/1048576.0L;
   guint64 mib=(guint64)requested;if((long double)mib<requested)mib++;
@@ -1998,7 +2075,9 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
     }
     if(!gtk_widget_get_visible(field->row)){
       json_node_free(n);
-      if(field->context_visible&&advanced_field(f->operation,s->key))set_nested(params,s->key,hidden_advanced_value(f,s));
+      if (!field->context_visible && paired_close_event(s->key))
+        json_object_set_boolean_member(params, s->key, FALSE);
+      else if(field->context_visible&&advanced_field(f->operation,s->key))set_nested(params,s->key,hidden_advanced_value(f,s));
       continue;
     }
     if(!strcmp(s->kind,"boolean")){
@@ -2150,6 +2229,16 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
   gboolean authorizing_unlock=!strcmp(operation,"vault.open")&&app->active&&!strcmp(app->active->op,"access.unlock")&&!app->priority_lock;
   if(!authorizing_unlock&&!foreground_available(app,permission)){error_window(app,"Operation in progress","Finish or cancel the current operation first.");return NULL;}
   Form*f=g_new0(Form,1);f->app=app;f->operation=g_strdup(operation);f->base=json_object_new();f->original=copy_object(record);f->fields=g_ptr_array_new_with_free_func(field_free);f->acknowledge=!strcmp(operation,"repository.create");f->automatic=app->automatic_prompt&&!strcmp(operation,"vault.open");
+  if (!strcmp(operation, "vault.update") && lookup(record, "close_apps")) {
+    /* Basic and Advanced editing use the same saved, expanded selection. */
+    JsonNode *saved = lookup(record, "close_apps");
+    JsonArray *apps = json_array_new();
+    for (guint i = 0; i < G_N_ELEMENTS(close_applications); i++)
+      if (close_application_selected(saved, &close_applications[i]))
+        json_array_add_string_element(apps, close_applications[i].id);
+    json_object_set_array_member(f->original, "close_apps", apps);
+    record = f->original;
+  }
   if(removing_fido){
     json_object_set_null_member(f->base,"fido2");
     json_object_set_string_member(f->base,"fido2_generation",vault_fido_generation(record));
@@ -2215,7 +2304,15 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
   else if(!strcmp(operation,"repository.prune"))append_text(content,"Pruning permanently removes data no longer referenced by retained snapshots. Other jobs for this repository must finish first.",NULL);
   else if(!strcmp(operation,"repository.recovery"))append_text(content,"This reveals repository access credentials. Continue only when you can save or inspect them privately.",NULL);
   else if(!strcmp(operation,"destination.save"))append_text(content,"Fill the connection settings for the selected destination type. When editing, empty secret fields keep the existing encrypted credentials.",NULL);
-  else if(!strcmp(operation,"vault.close"))append_text(content,"Lock this vault to hide its protected files. Close applications using those files first.",NULL);
+  else if (!strcmp(operation, "vault.close")) {
+    g_autofree char *names = close_application_names(lookup(record, "close_apps"));
+    if (*names) {
+      append_text(content, "Save your work before locking. OctoVault will ask the following applications in your account to quit, including windows outside this vault.", NULL);
+      append_text(content, names, "heading");
+    } else {
+      append_text(content, "Lock this vault to hide its protected files. Close applications using those files first.", NULL);
+    }
+  }
   else if(removing_fido){
     append_text(content,"Remove this vault’s FIDO2 security key?","heading");
     append_text(content,"Removal deletes the encrypted copy of the Tomb passphrase from this vault’s current OctoVault record. The existing Tomb key file and passphrase will still open the vault. Earlier backups may retain the old enrollment.",NULL);
@@ -2239,6 +2336,11 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
   }
   if(!strcmp(operation,"migration.add")){f->location_preview=GTK_LABEL(label("","dim-label"));gtk_label_set_selectable(f->location_preview,TRUE);gtk_box_append(content,GTK_WIDGET(f->location_preview));g_signal_connect(find_field(f,"source")->widget,"changed",G_CALLBACK(update_protection_preview),f);g_signal_connect(find_field(f,"relative")->widget,"changed",G_CALLBACK(update_protection_preview),f);update_protection_preview(GTK_EDITABLE(find_field(f,"source")->widget),f);}
   for(guint i=0;i<f->fields->len;i++){Field*field=g_ptr_array_index(f->fields,i);if(!strcmp(field->spec->key,"_shared_key"))g_signal_connect(field->widget,"notify::selected",G_CALLBACK(shared_key_selected),f);if(!strcmp(field->spec->key,"_use_passphrase"))g_signal_connect(field->widget,"notify::active",G_CALLBACK(update_form_visibility),f);if(GTK_IS_DROP_DOWN(field->widget))g_signal_connect(field->widget,"notify::selected",G_CALLBACK(update_form_visibility),f);if(!strcmp(field->spec->key,"use_existing_key"))g_signal_connect(field->widget,"notify::active",G_CALLBACK(update_form_visibility),f);if(creating&&(!strcmp(field->spec->key,"name")||!strcmp(field->spec->key,"directory")))g_signal_connect(field->widget,"changed",G_CALLBACK(update_location_preview),f);}
+  Field *close_events = find_field(f, "close_on");
+  if (close_events) {
+    for (GtkWidget *button = gtk_widget_get_first_child(close_events->widget); button; button = gtk_widget_get_next_sibling(button))
+      g_signal_connect(button, "notify::active", G_CALLBACK(update_form_visibility), f);
+  }
   update_form_visibility(NULL,NULL,f);
   if(creating)update_location_preview(NULL,f);
   f->error=GTK_LABEL(label("","error"));gtk_box_append(root,GTK_WIDGET(f->error));
@@ -2553,6 +2655,11 @@ static void show_record(App*app,JsonObject*record,gint collection){
   if(*str(record,"id"))append_text(titles,!strcmp(str(record,"execution_scope"),"personal")?"Access: personal":"Access: management","dim-label");
   if(collection==0){
     const char *notice=vault_status_notice(record);if(notice)append_text(inside,notice,"dim-label");
+    g_autofree char *names = close_application_names(lookup(record, "close_apps"));
+    if (*names) {
+      g_autofree char *description = g_strdup_printf("Applications to close before locking\n%s", names);
+      append_text(inside, description, "dim-label");
+    }
     if(*str(record,"last_opened_at")){char*last=g_strdup_printf("Last opened %s by %s",str(record,"last_opened_at"),str(record,"last_opened_by"));append_text(inside,last,"dim-label");g_free(last);}
     JsonArray*locations=vault_protected_locations(record);
     if(!strcmp(str(record,"status"),"open")){

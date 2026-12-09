@@ -302,6 +302,28 @@ ov_init() {
     install -d -m 0700 /run/octovault
     export OV_UID OV_USER OV_HOME OV_ROOT
 }
+# An unrelated user's backup can continue throughout a power transition.
+# Establish this under operation.lock so a concurrent edit cannot add a rule
+# between checking it and finishing the guard. Release before falling back to
+# the standard backup-then-operation lock order for any affected owner.
+ov_event_lock_unaffected_owner() {
+    local event=$1 file unaffected=true
+    exec {OV_LOCK_FD}>"$OV_ROOT/operation.lock" || return 1
+    if flock -x -w 300 "$OV_LOCK_FD"; then
+        for file in "$OV_ROOT/vaults/"*.json; do
+            [[ -e $file || -L $file ]] || continue
+            if [[ ! -f $file || -L $file ]] || ! jq -e --arg event "$event" \
+                'type == "object" and .schema_version == 1 and ((.close_on // ["shutdown"]) |
+                 type == "array" and index($event) == null)' "$file" >/dev/null 2>&1; then
+                unaffected=false; break
+            fi
+        done
+        [[ $unaffected == false ]] || return 0
+    fi
+    exec {OV_LOCK_FD}>&-
+    unset OV_LOCK_FD
+    return 1
+}
 # shellcheck disable=SC2034 # Busy state is consumed by the sourced vault adapter.
 ov_operation_lock() {
     local operation=$1
@@ -309,6 +331,14 @@ ov_operation_lock() {
     case "$operation" in
         destination.list|repository.list|backup.list|system.secure-swap-status|system.secure-swap-enable|system.secure-swap-undo) return ;;
         event.handle|event.session) operation+=".$(ov_param event)" ;;
+    esac
+
+    # The per-owner desktop only acknowledges power transitions. The root
+    # guard holds the operation locks while applying the saved close policy.
+    case "$operation" in
+        event.session.sleep|event.session.shutdown) return ;;
+        event.handle.sleep|event.handle.shutdown)
+            if ov_event_lock_unaffected_owner "${operation##*.}"; then return; fi ;;
     esac
 
     # Backups and vault opens can overlap. Configuration changes take both

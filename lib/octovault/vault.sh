@@ -5,6 +5,72 @@
 
 ov_vault_field() { jq -r --arg key "$2" '.[$key] // empty' <<< "$1"; }
 
+# A missing selection in a pre-1.5.1 record means that no application is
+# closed. Reject a damaged selection even during an unattended safety lock.
+ov_vault_close_app_selection() {
+    jq -L "${BASH_SOURCE[0]%/*}" -er 'include "vault-close-apps"; close_app_ids | join(" ")' <<< "$1"
+}
+
+ov_vault_app_guard() {
+    # The caller's closed stdin and the user identity matter: the observer
+    # cannot read worker credentials, and the kernel limits whom it can signal.
+    ov_as_user /usr/bin/python3 -I "${BASH_SOURCE[0]%/*}/close-apps.py" "$@"
+}
+
+ov_vault_prepare_close_app() {
+    local app=$1 state=${2:-/dev/null}
+    case $app in firefox|chrome|chromium|ptyxis) ;; *) return 2 ;; esac
+    ov_vault_app_guard prepare "$app" </dev/null >"$state"
+}
+
+ov_vault_recheck_close_app() {
+    local app=$1 state=$2
+    case $app in firefox|chrome|chromium|ptyxis) ;; *) return 2 ;; esac
+    [[ -s $state && ! -L $state ]] || return 2
+    ov_vault_app_guard recheck "$app" <"$state" >/dev/null
+}
+
+ov_vault_guard_selected_apps() {
+    local operation=$1 record=$2 selection app status=0
+    local -a apps=()
+    selection=$(ov_vault_close_app_selection "$record") ||
+        ov_fail invalid_vault 'The vault application-close selection is invalid. Review its settings before locking.'
+    [[ -n $selection ]] || return 0
+    IFS=' ' read -r -a apps <<< "$selection"
+    if [[ $operation == prepare ]]; then
+        if [[ $selection != ptyxis ]]; then
+            ov_progress applications 'Waiting for applications to finish. If a browser stays open, use its Quit command.' 20
+        else
+            ov_progress applications 'Waiting for the selected applications and their processes to finish.' 20
+        fi
+    fi
+    if [[ $operation == check && -n ${OV_EVENT_APP_FAILURE_FILE:-} ]]; then
+        # A new application may have appeared since the shared preparation.
+        # Attribute a failed final check to that application so the other
+        # vaults in this transition can still close independently.
+        for app in "${apps[@]}"; do
+            ov_vault_app_guard check "$app" </dev/null >/dev/null || status=$?
+            if ((status != 0)); then
+                printf '%s\n' "$app" > "$OV_EVENT_APP_FAILURE_FILE" ||
+                    ov_fail storage_error 'Could not record the failed application check.'
+                break
+            fi
+        done
+    else
+        ov_vault_app_guard "$operation" "${apps[@]}" </dev/null >/dev/null || status=$?
+    fi
+    case $status in
+        0) return 0 ;;
+        1) ov_fail applications_busy 'A selected application or one of its processes is still running or restarted. The vault has not been closed.' ;;
+        3) ov_fail browser_manual_quit_required 'Quit the selected browsers using their Quit command, wait for their processes to finish, then lock the vault again.' ;;
+        4) ov_fail browser_shutdown_unverified 'The browser exited, but its saved session could not be verified. Check the browser session and quit it normally before locking the vault again.' ;;
+        *) ov_fail applications_unknown 'The selected applications could not be checked safely. The vault has not been closed.' ;;
+    esac
+}
+
+ov_vault_prepare_close_apps() { ov_vault_guard_selected_apps prepare "$1"; }
+ov_vault_check_close_apps() { ov_vault_guard_selected_apps check "$1"; }
+
 ov_vault_temporary() {
     if [[ -z ${OV_VAULT_TEMP_DIR:-} ]]; then
         install -d -m 0700 /run/octovault
@@ -72,7 +138,10 @@ ov_vault_expose() {
     if [[ -n $(find "/proc/self/fd/$descriptor/" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
         exec {descriptor}<&-; return 1
     fi
-    mount --no-canonicalize --bind "$engine" "/proc/self/fd/$descriptor" >&2 || rc=$?
+    # util-linux's move_mount path can reject this procfs magic-link target.
+    # Use mount(2) for this bind so it reaches the already checked directory.
+    LIBMOUNT_FORCE_MOUNT2=always mount --no-canonicalize --bind \
+        "$engine" "/proc/self/fd/$descriptor" >&2 || rc=$?
     exec {descriptor}<&-
     ((rc==0)) || return "$rc"
     [[ $(stat -Lc '%d:%i' -- "$mountpoint") == $(stat -Lc '%d:%i' -- "$engine") ]] &&
@@ -770,6 +839,7 @@ ov_vault_validate_record() {
     local record=$1
     ov_record_scope "$record" >/dev/null
     ov_vault_validate_fido2 "$record"
+    ov_vault_close_app_selection "$record" >/dev/null || ov_fail invalid_vault 'Choose only supported applications and list each selection once.'
     if [[ ${OV_EXECUTION_SCOPE:-system} == personal && $(ov_vault_field "$record" swap_policy) == disable ]]; then
         ov_fail admin_required "Configuring a vault to disable system swap requires administrator access."
     fi
@@ -1082,9 +1152,16 @@ ov_vault_open_record() {
     fi
 }
 
+ov_vault_close_warning() {
+    OV_VAULT_CLOSE_WARNINGS=$(jq -c --arg code "$1" --arg message "$2" \
+        '. + [{code:$code,message:$message}]' <<< "$OV_VAULT_CLOSE_WARNINGS")
+    ov_progress close_warning "$2"
+}
+
 ov_vault_close_record() {
-    local record=$1 force=${2:-false} id name
+    local record=$1 force=${2:-false} internal=${3:-false} id name
     local -x OV_TOMB_RECORD OV_TOMB_PUBLIC OV_TOMB_TRUST OV_TOMB_HOME
+    OV_VAULT_CLOSE_WARNINGS='[]'
     if [[ ${OV_EXECUTION_SCOPE:-system} == personal && $force == true ]]; then
         ov_fail admin_required 'Force close requires administrator access.'
     fi
@@ -1092,25 +1169,51 @@ ov_vault_close_record() {
     OV_VAULT_ENGINE_MOUNT=$(ov_vault_active_mount "$record")
     if ! ov_vault_is_open "$record"; then
         ov_vault_require_closed "$record"
+        if [[ $internal == false && -z ${OV_CLOSE_EVENT:-} ]] && declare -F ov_event_forget_vault >/dev/null; then
+            ov_event_forget_vault "$id" || ov_fail storage_error 'The vault is closed but its desktop reopen request could not be cleared.'
+        fi
         return 0
     fi
     name=$(ov_vault_selector "$record") || ov_fail verification_failed "The mounted vault's unique identity could not be established."
+    if [[ $internal == false && ${OV_EVENT_APPS_PREPARED:-0} != 1 ]]; then
+        ov_vault_prepare_close_apps "$record"
+    fi
     ov_progress lock "Closing the vault" 30
     ov_vault_hook_context "$record"
-    local action=close rc=0
+    local action=close rc=0 attachment=0
     [[ $force != true ]] || action=slam
+    if [[ $internal == false ]]; then ov_vault_check_close_apps "$record"; fi
     ov_vault_tomb "$action" "$name" || rc=$?
-    [[ ! -e $OV_VAULT_TEMP_DIR/hook-error ]] || ov_fail hook_failed "The native close hook failed. The vault is still open."
-    ((rc == 0)) || ov_fail busy "Tomb could not close the vault."
-    ov_vault_require_closed "$record"
+    # Verify the backing device even when Tomb or its hook failed. Some engine
+    # versions finish detaching before returning the nonzero status.
+    ov_vault_attached "$record" || attachment=$?
+    case $attachment in
+        0)
+            [[ ! -e $OV_VAULT_TEMP_DIR/hook-error ]] || ov_fail hook_failed 'The native close hook failed and the vault is still attached.'
+            ov_fail busy 'The vault is still attached. Close applications using it and try again.' ;;
+        1) ;;
+        *) ov_fail state_unknown 'Could not verify whether the encrypted vault device detached.' ;;
+    esac
+    if [[ -e $OV_VAULT_TEMP_DIR/hook-error ]]; then
+        ov_vault_close_warning native_close_hook_failed 'The vault is closed, but its native close hook failed.'
+    elif ((rc != 0)); then
+        ov_vault_close_warning tomb_close_warning 'The vault is closed, but Tomb reported an error during closure.'
+    fi
     ov_vault_unpin "$record" || ov_fail cleanup_failed "The vault is closed, but its temporary container reference could not be detached."
     rmdir -- "$(ov_vault_engine_mount "$record")" 2>/dev/null || true
     record=$(jq --arg time "$(ov_now)" '.last_closed_at=$time | .updated_at=$time' <<< "$record")
     ov_save vaults "$id" "$record"
     OV_RECORD=$record
-    ov_vault_after_close "$record" || ov_fail hook_failed "The vault is closed, but the after-lock script failed."
-    if [[ ${OV_EVENT_RUNNING:-0} != 1 ]] && declare -F ov_event_vault_transition >/dev/null; then
+    if [[ $internal == false && -z ${OV_CLOSE_EVENT:-} ]] && declare -F ov_event_forget_vault >/dev/null; then
+        ov_event_forget_vault "$id" || ov_fail storage_error 'The vault is closed but its desktop reopen request could not be cleared.'
+    fi
+    ov_vault_after_close "$record" || ov_vault_close_warning after_close_hook_failed 'The vault is closed, but its after-lock script failed.'
+    # Only migration's explicit internal close is temporary. Automatic closes
+    # use this same verified transition; an idempotent retry returns above.
+    if [[ $internal == false ]] && declare -F ov_event_vault_transition >/dev/null; then
         ov_event_vault_transition vault-close "$id" >&2 || true
+    elif [[ $internal == true && $OV_VAULT_CLOSE_WARNINGS != '[]' ]]; then
+        ov_fail hook_failed 'The verification close detached the vault, but a lifecycle step reported an error.'
     fi
 }
 
@@ -1131,6 +1234,7 @@ ov_vault_new_record() {
         recipient:($p.recipient//""),require_token:($p.require_token//false),cipher_file:(if ($p.cipher_file//"")=="" then "/usr/share/octovault/cloak-ciphers/words" else $p.cipher_file end),size_gb:($p.size_gb//null),
         swap_policy:($p|if has("swap_policy") then .swap_policy else "ask" end),
         open_on:($p.open_on//"login"),prompt_after_unlock:($p.prompt_after_unlock//false),prompt_after_resume:($p.prompt_after_resume//false),drive_uuid:($p.drive_uuid//""),close_on:($p.close_on//["shutdown"]),
+        close_apps:(if ($p|has("close_apps")) then $p.close_apps else [] end),
         force_close:($p.force_close//false),trust_native_hooks:(if ($p|has("trust_native_hooks")) then $p.trust_native_hooks else $trust_default end),hooks:($p.hooks//{}),created_at:$time,updated_at:$time}' <<< "$OV_PARAMS")
     ov_vault_validate_record "$OV_RECORD"
     ov_as_user install -d -m 0700 -- "$mountpoint" || ov_fail permission_denied "Could not create the vault mountpoint."
@@ -1312,7 +1416,7 @@ ov_vault_update() {
     jq -e 'has("file") or has("mountpoint")' <<< "$OV_PARAMS" >/dev/null &&
         ov_fail immutable "Container and mountpoint paths cannot be changed on a registered vault."
     record=$(printf '%s\n%s\n' "$OV_PARAMS" "$record" | jq -s --arg time "$(ov_now)" '
-        .[0] as $p | .[1] as $record | $record + ($p | with_entries(select(.key|IN("name","key_file","auth","recipient","require_token","cipher_file","swap_policy","open_on","prompt_after_unlock","prompt_after_resume","fido2","drive_uuid","close_on","force_close","trust_native_hooks")))) |
+        .[0] as $p | .[1] as $record | $record + ($p | with_entries(select(.key|IN("name","key_file","auth","recipient","require_token","cipher_file","swap_policy","open_on","prompt_after_unlock","prompt_after_resume","fido2","drive_uuid","close_on","close_apps","force_close","trust_native_hooks")))) |
         .hooks=(($record.hooks // {}) + ($p.hooks // {})) | .updated_at=$time')
     if [[ $(ov_vault_field "$record" key_file) != "$(ov_vault_field "$OV_RECORD" key_file)" ||
           $(ov_vault_field "$record" auth) != "$(ov_vault_field "$OV_RECORD" auth)" ||
@@ -1754,7 +1858,7 @@ ov_migration_finish() {
     fi
     if [[ $stage == mapped ]]; then
         ov_progress check_lock "Testing that the vault locks safely" 70
-        ov_vault_close_record "$record" false
+        ov_vault_close_record "$record" false true
         ov_migration_stage "$record" "$migration" closed; migration=$OV_MIGRATION; stage=closed
     fi
     if [[ $stage == closed ]]; then
@@ -1946,7 +2050,13 @@ ov_vault_dispatch() {
                         ov_vault_open_record "$record"
                     fi
                     ov_ok "$(ov_vault_status "$OV_RECORD")" ;;
-                vault.close) ov_vault_close_record "$record" "$(ov_param force false)"; ov_ok "$(ov_vault_status "$OV_RECORD")" ;;
+                vault.close)
+                    ov_vault_close_record "$record" "$(ov_param force false)"
+                    result=$(ov_vault_status "$OV_RECORD")
+                    if [[ $OV_VAULT_CLOSE_WARNINGS != '[]' ]]; then
+                        result=$(jq -c --argjson warnings "$OV_VAULT_CLOSE_WARNINGS" '.warnings=$warnings' <<< "$result")
+                    fi
+                    ov_ok "$result" ;;
                 vault.remove)
                     ov_vault_require_closed "$record"
                     [[ $(ov_migration_list "$id" | jq '[.[]|select(.stage!="complete" and .stage!="rolled_back")]|length') == 0 ]] || ov_fail recovery_needed "Complete or recover pending migrations first."
