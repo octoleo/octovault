@@ -29,14 +29,14 @@ Download the `.deb` and checksum manifest matching **your Ubuntu release and CPU
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu24.04
-sudo apt install ./octovault_1.5.1_ubuntu24.04_amd64.deb
+sudo apt install ./octovault_1.5.2_ubuntu24.04_amd64.deb
 ```
 
 **Ubuntu 26.04:**
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu26.04
-sudo apt install ./octovault_1.5.1_ubuntu26.04_amd64.deb
+sudo apt install ./octovault_1.5.2_ubuntu26.04_amd64.deb
 ```
 
 APT installs the required encryption, backup, desktop, and system-integration dependencies. The checksum detects damaged or changed downloads; it is not an independent publisher signature. A downloaded Debian package does not enroll the computer into an automatic update repository.
@@ -148,11 +148,13 @@ Storage can be a local directory, an S3-compatible endpoint and bucket, an SFTP 
 
 Create a repository within that destination, or register an existing repository with its password. A new repository receives a generated password. Save the recovery information into your own password manager when it is shown: it includes the repository address and the credentials needed to access and decrypt it. The explicit **Recovery** action requires fresh authentication: your own authentication when using personal access to a personal repository, administrator authentication when using management access. Keep that copy outside this computer; encrypted local credential files alone are not a portable recovery kit.
 
-The **Advanced options** checkbox exposes optional tuning when needed, including exclusions, filesystem boundaries, vault integration, power and network preferences, and retention. Leaving advanced options hidden uses the normal defaults for new records and preserves existing settings when editing. Retention keeps all snapshots until you choose a policy; pruning is a separate action.
+The **Advanced options** checkbox exposes exclusions, filesystem boundaries, encrypted container backups, power and network preferences, and retention. You can collapse these options without losing changes you made to the plan. Retention keeps all snapshots until you choose a policy; pruning is a separate action.
 
 Plans can run manually, on a calendar, after boot, while idle, after a configured drive arrives, or following a vault opening or closing. Schedule-specific fields appear when that schedule is selected. Calendar schedules offer hourly, daily, weekly and monthly choices; custom calendar expressions are available under Advanced options. Power and metered-network preferences apply to automatic runs. Timed plans become systemd units, so scheduling does not require leaving the GUI open. Experienced users can also manage destinations, repositories and plans separately.
 
-For an open-vault plan, back up the accessible plaintext content: Restic encrypts it independently in the repository. For a closed-vault plan, back up the closed encrypted container. Do not copy a changing, mounted container and assume that copy is consistent. Application databases also need their own quiescing or application-consistent export when a consistent transaction boundary matters.
+To back up files when a Tomb opens, add their usual paths under **Files and folders**, choose **Run backup → After the linked vault opens**, then select the Tomb under **Linked vault**. You can select the open vault’s mount folder, a folder mounted into your home through a bind hook, unrelated files, or any combination. No additional mapping is required. Restic backs up those paths while the vault remains open. If it locks during the backup, OctoVault stops the run.
+
+To back up selected paths after the Tomb closes, choose **After the linked vault locks**. OctoVault reads what is visible at those paths while the vault is locked and stops the run if it reopens. At a bind-hook location, that can mean the underlying folder. To copy the encrypted Tomb file itself, explicitly choose **Advanced options → Vault backup mode → Closed encrypted container**. Application databases may need an application-consistent export for recovery.
 
 Choose **Restore files…** on a backup plan. On another computer, use **Connect existing backup…** with the destination and the saved repository credentials. You can recover directly from the original computer’s dated snapshots without creating a plan.
 

@@ -1,3 +1,12 @@
+octovault (1.5.2) unstable; urgency=medium
+
+  * Run backups of the selected files and folders when a linked vault opens
+    or closes, including sources outside the vault and bind-mounted paths.
+  * Keep the backup plan's saved permissions and interrupt the backup if
+    the linked vault changes state.
+
+ -- Vast Development Method <octoleo@users.noreply.github.com>  Thu, 10 Dec 2026 23:00:00 +0200
+
 octovault (1.5.1) unstable; urgency=medium
 
   * Offer to unlock configured vaults when the desktop is ready and retry

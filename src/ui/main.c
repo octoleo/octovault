@@ -1487,13 +1487,14 @@ static const Spec repository_password[]={S("password","_New repository password"
 static const Spec repository_copy[]={S("target_id","_Target repository","reference","2",NULL,TRUE),S("snapshot","_Snapshot","text","latest",NULL,TRUE),END};
 static const Spec plan_fields[]={
  S("name","Backup plan _name","text",NULL,NULL,TRUE),S("repository_id","_Repository","reference","2",NULL,TRUE),
- S("sources","_Files and folders","paths",NULL,"One absolute path per line. System-owned sources are backed up with approved administrative access.",TRUE),
- S("excludes","_Exclude patterns","lines",NULL,"One pattern per line.",FALSE),S("one_file_system","Stay on each source _filesystem","boolean",NULL,NULL,FALSE),
- S("vault_id","Linked _vault","reference","0",NULL,FALSE),S("vault_mode","Vault backup _mode","choice","none|open-files|closed-container","Open-files requires every source to be inside or mapped from the linked vault. For independent sources reacting to a vault event, choose None. Closed-container requires verified closure.",FALSE),
+ S("sources","_Files and folders","paths",NULL,"Choose the paths to back up. You can include vault mount points, folders mounted from a vault, and ordinary files together.",TRUE),
  S("trigger","_Run backup","choice","manual|calendar|boot|idle|vault-open|vault-close|drive",NULL,TRUE),
+ S("vault_id","Linked _vault","reference","0","Choose the vault to watch.",FALSE),
+ S("vault_mode","Vault backup _mode","choice","none|open-files|closed-container","Leave this at Selected files for a vault event. Choose Closed encrypted container only to back up the vault file itself.",FALSE),
  S("calendar","_How often","schedule","daily|hourly|weekly|monthly",NULL,FALSE),
  S("_calendar_expression","Custom calendar _schedule","text",NULL,"Optional: enter a systemd calendar expression, such as Mon..Fri 20:00. Leave blank to use the frequency selected above.",FALSE),
  S("boot_delay_sec","Seconds after _boot","integer","3600",NULL,FALSE),S("idle_sec","Idle _seconds","integer","900",NULL,FALSE),S("drive_uuid","Trigger drive _UUID","text",NULL,NULL,FALSE),
+ S("excludes","_Exclude patterns","lines",NULL,"One pattern per line.",FALSE),S("one_file_system","Stay on each source _filesystem","boolean",NULL,NULL,FALSE),
  S("on_battery","Allow running on _battery power","boolean",NULL,NULL,FALSE),S("metered","Allow _metered connections","boolean",NULL,NULL,FALSE),
  S("retention.keep_daily","Keep _daily snapshots","integer","0","All zero keeps every snapshot. Nonzero retention removes older snapshots after successful backups.",FALSE),S("retention.keep_weekly","Keep _weekly snapshots","integer","0",NULL,FALSE),S("retention.keep_monthly","Keep _monthly snapshots","integer","0",NULL,FALSE),END};
 static const Spec swap_consent[]={
@@ -1548,7 +1549,7 @@ static const char *selected_value(Form *form,const char *key){
   for(guint i=0;i<form->fields->len;i++){
     Field*f=g_ptr_array_index(form->fields,i);
     if(!strcmp(f->spec->key,key)&&GTK_IS_DROP_DOWN(f->widget)){
-      if(form->advanced&&!gtk_check_button_get_active(form->advanced)&&advanced_field(form->operation,key)){
+      if(strcmp(form->operation,"backup.save")&&form->advanced&&!gtk_check_button_get_active(form->advanced)&&advanced_field(form->operation,key)){
         JsonNode*n=lookup(form->original,key);if(n&&JSON_NODE_HOLDS_VALUE(n)&&json_node_get_value_type(n)==G_TYPE_STRING)return json_node_get_string(n);
         return f->values->len?g_ptr_array_index(f->values,0):"";
       }
@@ -1678,6 +1679,12 @@ static void update_form_visibility(GObject *object,GParamSpec *pspec,gpointer da
   const char*type=selected_value(form,"type"),*auth=selected_value(form,"auth");
   const char*trigger=selected_value(form,"trigger"),*open=selected_value(form,"open_on");
   const char*mode=selected_value(form,"vault_mode"),*format=selected_value(form,"format");
+  if(!strcmp(trigger,"vault-close")&&!strcmp(mode,"open-files")){
+    /* A lock event backs up the selected paths while the vault is locked. */
+    Field *field=find_field(form,"vault_mode");
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(field->widget),0);
+    mode=selected_value(form,"vault_mode");
+  }
   Field*existing_field=find_field(form,"use_existing_key");
   gboolean existing=existing_field&&gtk_check_button_get_active(GTK_CHECK_BUTTON(existing_field->widget));
   for(guint i=0;i<form->fields->len;i++){
@@ -1708,7 +1715,13 @@ static void update_form_visibility(GObject *object,GParamSpec *pspec,gpointer da
       if(!strcmp(k,"boot_delay_sec"))visible=!strcmp(trigger,"boot");
       if(!strcmp(k,"idle_sec"))visible=!strcmp(trigger,"idle");
       if(!strcmp(k,"drive_uuid"))visible=!strcmp(trigger,"drive");
-      if(!strcmp(k,"vault_id"))visible=strcmp(mode,"none")!=0||!strcmp(trigger,"vault-open")||!strcmp(trigger,"vault-close");
+      if(!strcmp(k,"vault_id")){
+        gboolean on_open=!strcmp(trigger,"vault-open"),on_close=!strcmp(trigger,"vault-close");
+        visible=strcmp(mode,"none")!=0||on_open||on_close;
+        gtk_label_set_text(f->hint,on_open?"The backup starts when this vault opens and stops if it locks.":
+                            on_close?"The backup starts when this vault locks and stops if it reopens.":
+                            "Choose the vault to watch.");
+      }
       if(!strcmp(k,"sources"))visible=strcmp(mode,"closed-container")!=0;
     }
     if(!strcmp(form->operation,"vault.open")){
@@ -1945,7 +1958,7 @@ static char *choice_label(const char *s){
   if(!strcmp(s,"logout"))return g_strdup("Desktop session ends");
   if(!strcmp(s,"vault-open"))return g_strdup("After the linked vault opens");
   if(!strcmp(s,"vault-close"))return g_strdup("After the linked vault locks");
-  if(!strcmp(s,"open-files"))return g_strdup("Files inside an open vault");
+  if(!strcmp(s,"open-files"))return g_strdup("Selected files while the vault is open");
   if(!strcmp(s,"closed-container"))return g_strdup("Closed encrypted container");
   return humanize(s);
 }
@@ -1980,7 +1993,7 @@ static Field *create_field(Form*form,const Spec*spec,JsonObject*record,GtkBox*co
       gtk_string_list_append(model,spec->required?"Select…":"None");g_ptr_array_add(f->values,g_strdup(""));
       guint index=(guint)atoi(spec->options);JsonNode*n=form->app->collections[index];
       if(n&&JSON_NODE_HOLDS_ARRAY(n)){JsonArray*a=json_node_get_array(n);for(guint i=0;i<json_array_get_length(a);i++){JsonNode*item=json_array_get_element(a,i);if(!JSON_NODE_HOLDS_OBJECT(item))continue;JsonObject*o=json_node_get_object(item);gtk_string_list_append(model,str(o,"name"));g_ptr_array_add(f->values,g_strdup(str(o,"id")));if(existing&&!strcmp(initial,str(o,"id")))selected=f->values->len-1;}}
-    }else{gboolean matched=FALSE;char**options=g_strsplit(spec->options,"|",-1);for(guint i=0;options[i];i++){char*t=!strcmp(spec->key,"auth")&&!strcmp(options[i],"token")?g_strdup("OpenPGP security key"):choice_label(options[i]);gtk_string_list_append(model,t);g_free(t);g_ptr_array_add(f->values,g_strdup(options[i]));if(existing&&!strcmp(initial,options[i])){selected=i;matched=TRUE;}}g_strfreev(options);if(!strcmp(kind,"schedule")&&existing&&*initial&&!matched){char*t=g_strdup_printf("Custom: %s",initial);gtk_string_list_append(model,t);g_free(t);g_ptr_array_add(f->values,g_strdup(initial));selected=f->values->len-1;}}
+    }else{gboolean matched=FALSE;char**options=g_strsplit(spec->options,"|",-1);for(guint i=0;options[i];i++){char*t=!strcmp(spec->key,"auth")&&!strcmp(options[i],"token")?g_strdup("OpenPGP security key"):!strcmp(spec->key,"vault_mode")&&!strcmp(options[i],"none")?g_strdup("Selected files"):choice_label(options[i]);gtk_string_list_append(model,t);g_free(t);g_ptr_array_add(f->values,g_strdup(options[i]));if(existing&&!strcmp(initial,options[i])){selected=i;matched=TRUE;}}g_strfreev(options);if(!strcmp(kind,"schedule")&&existing&&*initial&&!matched){char*t=g_strdup_printf("Custom: %s",initial);gtk_string_list_append(model,t);g_free(t);g_ptr_array_add(f->values,g_strdup(initial));selected=f->values->len-1;}}
     f->widget=gtk_drop_down_new(G_LIST_MODEL(model),NULL);gtk_drop_down_set_selected(GTK_DROP_DOWN(f->widget),selected);gtk_box_append(row,f->widget);
   }else if(!strcmp(kind,"number")||!strcmp(kind,"integer")){
     f->widget=gtk_spin_button_new_with_range(!strcmp(kind,"number")?0.001:0,100000000, !strcmp(kind,"number")?0.1:1);gtk_spin_button_set_digits(GTK_SPIN_BUTTON(f->widget),!strcmp(kind,"number")?3:0);gtk_spin_button_set_value(GTK_SPIN_BUTTON(f->widget),g_ascii_strtod(initial,NULL));gtk_box_append(row,f->widget);
@@ -2073,7 +2086,7 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
       }else json_node_free(n);
       g_free(value);continue;
     }
-    if(!gtk_widget_get_visible(field->row)){
+    if(!gtk_widget_get_visible(field->row)&&!(field->context_visible&&!strcmp(f->operation,"backup.save"))){
       json_node_free(n);
       if (!field->context_visible && paired_close_event(s->key))
         json_object_set_boolean_member(params, s->key, FALSE);
@@ -2110,7 +2123,7 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
   }
   if(valid){
     Field*custom_schedule=find_field(f,"_calendar_expression");
-    if(custom_schedule&&gtk_widget_get_visible(custom_schedule->row)){char*value=field_text(custom_schedule);if(*value)json_object_set_string_member(params,"calendar",value);g_free(value);}
+    if(custom_schedule&&custom_schedule->context_visible){char*value=field_text(custom_schedule);if(*value)json_object_set_string_member(params,"calendar",value);g_free(value);}
     for(guint i=0;i<f->fields->len;i++){
       Field*field=g_ptr_array_index(f->fields,i);
       if(!strcmp(field->spec->key,"_confirm_password")&&gtk_widget_get_visible(field->row)){
@@ -2120,7 +2133,7 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
       }
     }
     if(!strcmp(f->operation,"backup.save")&&(!strcmp(str(params,"trigger"),"vault-open")||!strcmp(str(params,"trigger"),"vault-close")||(*str(params,"vault_mode")&&strcmp(str(params,"vault_mode"),"none")))&&!*str(params,"vault_id")){
-      gtk_label_set_text(f->error,"Select the vault used by this backup's event or source mode.");valid=FALSE;
+      gtk_label_set_text(f->error,"Choose the vault to watch in Linked vault.");valid=FALSE;
     }
     if(!strcmp(f->operation,"backup.save")&&!strcmp(str(params,"vault_mode"),"closed-container")){
       const char*id=str(params,"vault_id");JsonArray*sources=json_array_new();JsonNode*collection=f->app->collections[0];
@@ -2130,6 +2143,9 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
       }
       json_object_set_array_member(params,"sources",sources);
       if(!*id){gtk_label_set_text(f->error,"Select the vault whose encrypted container should be backed up.");valid=FALSE;}
+      else if(!strcmp(str(params,"trigger"),"vault-open")){
+        gtk_label_set_text(f->error,"An open vault's container is still changing. Choose Selected files to back up when it opens, or run the container backup after it locks.");valid=FALSE;
+      }
     }
     if(g_str_has_prefix(f->operation,"vault."))normalize_vault_auth(params);
     if(!strcmp(f->operation,"vault.rename")){const char*error=vault_filename_error(str(params,"filename"));if(error){gtk_label_set_text(f->error,error);valid=FALSE;}}
