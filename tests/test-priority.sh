@@ -49,7 +49,8 @@ for ((attempt=0; attempt<100; attempt++)); do
     [[ ! -f $work/observed-close ]] || break
     command sleep 0.05
 done
-[[ -f $work/observed-close ]] && kill -0 "$close_worker"
+[[ -f $work/observed-close ]]
+kill -0 "$close_worker"
 ov_priority_leave
 wait "$close_worker"
 # The system pre-sleep/shutdown guard must still defer the same job.

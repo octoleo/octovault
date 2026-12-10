@@ -114,7 +114,14 @@ ov_backup_child() {
     unset RESTIC_REST_USERNAME RESTIC_REST_PASSWORD SSH_AUTH_SOCK
     for item in "${OV_RESTIC_ENV[@]}"; do export "${item?}"; done
     [[ -z ${OV_RESTIC_PASSWORD_FILE:-} ]] || export RESTIC_PASSWORD_FILE="$OV_RESTIC_PASSWORD_FILE"
-    if [[ $OV_BACKUP_DIRECT == true ]]; then exec "$@"; fi
+    if [[ $OV_BACKUP_DIRECT == true ]]; then
+        # The worker owns the locks. An SSH transport surviving a failed
+        # repository connection must not keep the vault or queue locked.
+        if [[ ${OV_RESOURCE_FD:-} =~ ^[0-9]+$ ]]; then exec {OV_RESOURCE_FD}>&-; fi
+        if [[ ${OV_LOCK_FD:-} =~ ^[0-9]+$ ]]; then exec {OV_LOCK_FD}>&-; fi
+        if [[ ${OV_BACKUP_LOCK_FD:-} =~ ^[0-9]+$ ]]; then exec {OV_BACKUP_LOCK_FD}>&-; fi
+        exec "$@"
+    fi
     "$@"
 }
 
@@ -291,7 +298,8 @@ ov_backup_restic_process() {
 # managed opposite transition announces its intent and waits on that lock.
 # External Tomb changes have no such handshake, so verify live state too.
 ov_backup_guarded_restic() {
-    local result=0 stopping=false saved_term
+    local parser=$1 result=0 stopping=false saved_term
+    shift
     saved_term=$(trap -p TERM)
     # systemd stops the entire scheduled worker group for a priority close.
     # Remain alive long enough to reap the reader and record this attempt.
@@ -351,7 +359,7 @@ ov_backup_execute() {
     parser=$!
     ov_progress "$stage" 'Starting the backup engine.' 0
     if [[ $stage == backup && -n ${OV_BACKUP_REQUIRED_STATE:-} ]]; then
-        ov_backup_guarded_restic "$@" || result=$?
+        ov_backup_guarded_restic "$parser" "$@" || result=$?
     else
         ov_backup_restic_process "$@" >"$OV_BACKUP_TMP/progress" 2>"$OV_BACKUP_TMP/errors" || result=$?
     fi
@@ -367,7 +375,20 @@ ov_backup_execute() {
 ov_backup_check_result() {
     case ${OV_RESTIC_STATUS:-1} in
         0) return 0 ;;
-        3) ov_fail partial 'Some files could not be read or removed.' ;;
+        3)
+            local paths=''
+            if [[ ${OV_STAGE:-} == backup ]]; then
+                # Only display paths identified as source items by Restic.
+                # Raw error text can contain credentials for remote backends.
+                paths=$(jq -Rnr --args '[limit(5; inputs | fromjson? |
+                    select(.message_type == "error" and (.during == "scan" or .during == "archival")) |
+                    .item | strings | . as $path | select(any($ARGS.positional[];
+                        . as $root | $path == $root or ($path | startswith(($root | rtrimstr("/")) + "/")))))] |
+                    unique | map(@json) | join(", ")' -- "${OV_BACKUP_SOURCES[@]}" <"$OV_BACKUP_TMP/errors") || paths=''
+            fi
+            if [[ -n $paths ]]; then ov_fail partial "Restic could not read these backup paths: $paths"; fi
+            ov_fail partial 'Some files could not be read or removed.'
+            ;;
         10) ov_fail repository_missing 'The backup repository does not exist at the configured location.' ;;
         11) ov_fail repository_locked 'The backup repository is locked.' ;;
         12) ov_fail incorrect_password 'The repository password is incorrect.' ;;
