@@ -272,21 +272,50 @@ ov_old_secret_fd() {
 ov_validate_path() {
     [[ $1 == /* && $1 != *$'\n'* && $1 != *$'\r'* ]] || ov_fail invalid_path 'Use an absolute path without line breaks.'
 }
-ov_resource_lock() {
+ov_resource_lock_path() {
     local identity
-    [[ -z ${OV_RESOURCE_FD-} ]] || return 0
-    install -d -m 0700 /run/octovault/locks
+    install -d -m 0700 /run/octovault/locks || return 1
     if [[ -e $1 ]]; then
-        identity=$(stat -Lc '%d_%i' -- "$1") || ov_fail unavailable 'Cannot identify the vault container.'
+        identity=$(stat -Lc '%d_%i' -- "$1") || return 1
     else
-        identity=$(realpath -m -- "$1" | sha256sum | cut -d' ' -f1)
+        identity=$(realpath -m -- "$1" | sha256sum | cut -d' ' -f1) || return 1
     fi
-    exec {OV_RESOURCE_FD}>"/run/octovault/locks/$identity.lock"
+    printf '%s\n' "/run/octovault/locks/$identity.lock"
+}
+# One shared lease per requested state. Several callers can wait for the
+# same transition, and a killed caller releases its intent automatically.
+ov_resource_announce() {
+    # transition_fd belongs to the caller. It stays open until the lock that
+    # prevents the state change has been acquired.
+    exec {transition_fd}>"$1.$2"
+    flock -s "$transition_fd" || ov_fail busy 'Could not announce the vault state change.'
+}
+ov_resource_lock() {
+    local transition_fd
+    [[ -z ${OV_RESOURCE_FD-} ]] || return 0
+    OV_RESOURCE_LOCK_PATH=$(ov_resource_lock_path "$1") || ov_fail unavailable 'Cannot identify the vault container.'
+    if [[ -n ${3:-} ]]; then ov_resource_announce "$OV_RESOURCE_LOCK_PATH" "$3"; fi
+    exec {OV_RESOURCE_FD}>"$OV_RESOURCE_LOCK_PATH"
     flock -w "${2:-0}" "$OV_RESOURCE_FD" || ov_fail busy 'The vault container is in use.'
+    if [[ -n ${transition_fd:-} ]]; then exec {transition_fd}>&-; fi
+}
+ov_resource_transition_pending() {
+    local opposite
+    case $1 in open) opposite=closed ;; closed) opposite=open ;; *) return 0 ;; esac
+    [[ -n ${OV_RESOURCE_LOCK_PATH:-} && -e $OV_RESOURCE_LOCK_PATH.$opposite ]] || return 1
+    ! flock -xn "$OV_RESOURCE_LOCK_PATH.$opposite" true
 }
 ov_resource_unlock() {
     if [[ ${OV_RESOURCE_FD-} =~ ^[0-9]+$ ]]; then exec {OV_RESOURCE_FD}>&-; fi
-    unset OV_RESOURCE_FD
+    unset OV_RESOURCE_FD OV_RESOURCE_LOCK_PATH
+}
+ov_validate_close_request() {
+    jq -e 'has("force") | not' <<< "$OV_PARAMS" >/dev/null ||
+        jq -e '.force | type == "boolean"' <<< "$OV_PARAMS" >/dev/null ||
+        ov_fail invalid_request 'Force locking must be a true or false choice.'
+    if [[ ${OV_EXECUTION_SCOPE:-system} == personal && $(ov_param force false) == true ]]; then
+        ov_fail admin_required 'Force close requires administrator access.'
+    fi
 }
 ov_init() {
     [[ $EUID == 0 ]] || ov_fail permission_denied 'The OctoVault worker must run through the system service.'
@@ -326,7 +355,7 @@ ov_event_lock_unaffected_owner() {
 }
 # shellcheck disable=SC2034 # Busy state is consumed by the sourced vault adapter.
 ov_operation_lock() {
-    local operation=$1
+    local operation=$1 transition_fd path
     OV_VAULT_INVENTORY_BUSY=false
     case "$operation" in
         destination.list|repository.list|backup.list|system.secure-swap-status|system.secure-swap-enable|system.secure-swap-undo) return ;;
@@ -347,12 +376,23 @@ ov_operation_lock() {
         vault.list|vault.get|vault.auth-check|vault.open|event.session.login|event.session.screen-unlock|event.session.resume|event.session.drive|event.session.token|event.session.idle) ;;
         *)
             exec {OV_BACKUP_LOCK_FD}>"$OV_ROOT/backup.lock"
+            if [[ $operation == vault.close ]] && ! flock -n "$OV_BACKUP_LOCK_FD"; then
+                # A standalone backup can already hold backup.lock and the
+                # linked vault lock. Notify its monitor before waiting on it.
+                ov_validate_close_request
+                ov_load vaults "$(ov_require id)"
+                ov_scope_require_record "$OV_RECORD"
+                path=$(ov_resource_lock_path "$(jq -er '.file' <<< "$OV_RECORD")") ||
+                    ov_fail unavailable 'Cannot identify the vault container.'
+                ov_resource_announce "$path" closed
+            fi
             if [[ $operation == event.handle.timer ]]; then
                 # systemd can cancel queued plans on shutdown or priority close.
                 flock "$OV_BACKUP_LOCK_FD" || ov_fail busy 'Backup queue unavailable.'
             else
                 flock -w 300 "$OV_BACKUP_LOCK_FD" || ov_fail busy 'Another backup or configuration change is running.'
             fi
+            if [[ -n ${transition_fd:-} ]]; then exec {transition_fd}>&-; fi
             if [[ $operation == backup.run || $operation == event.handle.timer ]]; then
                 return 0
             fi

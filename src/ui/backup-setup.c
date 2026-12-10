@@ -403,8 +403,10 @@ static GtkWindow *backup_setup_test_form(App *app, const char *operation) {
 }
 
 static void backup_setup_smoke(App *app) {
+  JsonNode *old_vaults = app->collections[0];
   JsonNode *old_destinations = app->collections[1];
   JsonNode *old_repositories = app->collections[2];
+  app->collections[0] = NULL;
   app->collections[1] = NULL;
   app->collections[2] = NULL;
   open_backup_setup(app);
@@ -455,6 +457,7 @@ static void backup_setup_smoke(App *app) {
   gtk_window_destroy(setup->window);
   g_assert_null(app->backup_setup);
 
+  backup_setup_cache(app, 0, "setup-test-vault", "Work vault");
   backup_setup_cache(app, 2, "setup-test-repository", "Encrypted family storage");
   open_backup_setup(app);
   setup = app->backup_setup;
@@ -473,6 +476,23 @@ static void backup_setup_smoke(App *app) {
   g_assert_cmpstr(str(params, "trigger"), ==, "calendar");
   g_assert_cmpstr(str(params, "calendar"), ==, "daily");
   json_object_unref(params);
+
+  Field *trigger = find_field(form, "trigger"), *vault = find_field(form, "vault_id");
+  guint open;
+  g_assert_true(g_ptr_array_find_with_equal_func(trigger->values, "vault-open", g_str_equal, &open));
+  gtk_drop_down_set_selected(GTK_DROP_DOWN(trigger->widget), open);
+  g_assert_true(gtk_widget_get_visible(vault->row));
+  gtk_drop_down_set_selected(GTK_DROP_DOWN(vault->widget), 1);
+  gtk_check_button_set_active(form->advanced, TRUE);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(find_field(form, "retention.keep_daily")->widget), 3);
+  gtk_check_button_set_active(form->advanced, FALSE);
+  params = form_parameters(form, &accepted);
+  g_assert_true(accepted);
+  g_assert_cmpstr(str(params, "vault_id"), ==, "setup-test-vault");
+  g_assert_cmpstr(str(params, "vault_mode"), ==, "none");
+  g_assert_cmpstr(json_array_get_string_element(json_object_get_array_member(params, "sources"), 0), ==, g_get_home_dir());
+  g_assert_cmpint(json_node_get_int(lookup(params, "retention.keep_daily")), ==, 3);
+  json_object_unref(params);
   form->submitted = TRUE;
   gtk_window_destroy(form_window);
   g_object_unref(form_window);
@@ -486,8 +506,10 @@ static void backup_setup_smoke(App *app) {
   g_assert_cmpstr(setup->plan_id, ==, "setup-test-plan");
   g_assert_null(app->active);
   gtk_window_destroy(setup->window);
+  g_clear_pointer(&app->collections[0], json_node_free);
   g_clear_pointer(&app->collections[1], json_node_free);
   g_clear_pointer(&app->collections[2], json_node_free);
+  app->collections[0] = old_vaults;
   app->collections[1] = old_destinations;
   app->collections[2] = old_repositories;
 }

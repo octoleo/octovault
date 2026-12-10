@@ -1,4 +1,4 @@
-.TH OCTOVAULT 1 "December 2026" "OctoVault 1.5.1" "User Commands"
+.TH OCTOVAULT 1 "December 2026" "OctoVault 1.5.2" "User Commands"
 .SH NAME
 octovault \- manage encrypted local vaults and independent backups
 .SH SYNOPSIS
@@ -135,6 +135,11 @@ be resumed. Locking an empty or unlinked vault does not hide ordinary folders.
 Vault protection does not create a versioned backup. Preserve the encrypted
 container and its separate encrypted key or carrier, plus the authentication
 material needed to unlock it, in an independent recovery arrangement.
+.PP
+A vault-open or vault-close backup watches the selected vault and reads the
+paths chosen for the plan. These may include the vault mount, bind-hook
+locations, and ordinary files. The run stops if the vault changes state.
+Only closed-container mode selects the encrypted Tomb file itself.
 .PP
 Secret options such as --password, --old-password, --secret-key,
 --ssh-private-key, and --ssh-passphrase take no argument and prompt on the

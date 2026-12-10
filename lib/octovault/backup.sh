@@ -6,13 +6,31 @@
 # or target choice from their environment.
 OV_RESTORE_TARGET_HELPER=/usr/libexec/octovault/restore-target
 OV_RESTORE_TARGET=
+OV_BACKUP_GUARDED_PID=
+OV_BACKUP_DIRECT=false
 
 # shellcheck source=lib/octovault/restore.sh
 source "${BASH_SOURCE[0]%/*}/restore.sh"
 # shellcheck source=lib/octovault/recovery-list.sh
 source "${BASH_SOURCE[0]%/*}/recovery-list.sh"
 
+# This PID is the backup engine (or runuser, which forwards TERM and reaps the
+# personal engine). Keep it in the worker's process group for daemon shutdown.
+ov_backup_stop_engine() {
+    local pid=$OV_BACKUP_GUARDED_PID i
+    [[ -n $pid ]] || return 0
+    kill -TERM "$pid" 2>/dev/null || :
+    for ((i=0; i<50; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1 || :
+    done
+    if (( i == 50 )); then kill -KILL "$pid" 2>/dev/null || :; fi
+    wait "$pid" 2>/dev/null || :
+    OV_BACKUP_GUARDED_PID=
+}
+
 ov_backup_cleanup() {
+    ov_backup_stop_engine
     [[ -z ${OV_BACKUP_TMP:-} ]] || rm -rf -- "$OV_BACKUP_TMP"
     [[ -z ${OV_BACKUP_IO:-} || ${OV_BACKUP_IO:-} == "${OV_BACKUP_TMP:-}" ]] || rm -rf -- "$OV_BACKUP_IO"
     unset OV_BACKUP_TMP OV_BACKUP_IO OV_BACKUP_WORKSPACE_SCOPE
@@ -55,12 +73,18 @@ ov_backup_use_record() {
 }
 
 ov_backup_require_record() {
+    local actual expected=${OV_BACKUP_SCOPE:-${OV_EXECUTION_SCOPE:-system}} name
     ov_scope_require_record "$1"
-    [[ $(ov_record_scope "$1") == "${OV_BACKUP_SCOPE:-${OV_EXECUTION_SCOPE:-system}}" ]] ||
-        ov_fail scope_mismatch 'Personal and system backup resources cannot be combined. Select resources with the same access scope.'
+    actual=$(ov_record_scope "$1")
+    if [[ $actual != "$expected" ]]; then
+        name=$(jq -r '.name // .id' <<<"$1")
+        ov_fail scope_mismatch "${2^} '$name' is configured for $actual access. This backup uses $expected access. Choose a $expected $2."
+    fi
 }
 
-ov_backup_process() (
+ov_backup_process() ( ov_backup_child "$@"; )
+
+ov_backup_child() {
     local item path descriptor name owner_user=$OV_USER owner_home=$OV_HOME owner_uid=$OV_UID
     local target_helper=$OV_RESTORE_TARGET_HELPER
     if [[ ${OV_BACKUP_SCOPE:-system} == personal ]]; then
@@ -94,8 +118,16 @@ ov_backup_process() (
     unset RESTIC_REST_USERNAME RESTIC_REST_PASSWORD SSH_AUTH_SOCK
     for item in "${OV_RESTIC_ENV[@]}"; do export "${item?}"; done
     [[ -z ${OV_RESTIC_PASSWORD_FILE:-} ]] || export RESTIC_PASSWORD_FILE="$OV_RESTIC_PASSWORD_FILE"
+    if [[ $OV_BACKUP_DIRECT == true ]]; then
+        # The worker owns the locks. An SSH transport surviving a failed
+        # repository connection must not keep the vault or queue locked.
+        if [[ ${OV_RESOURCE_FD:-} =~ ^[0-9]+$ ]]; then exec {OV_RESOURCE_FD}>&-; fi
+        if [[ ${OV_LOCK_FD:-} =~ ^[0-9]+$ ]]; then exec {OV_LOCK_FD}>&-; fi
+        if [[ ${OV_BACKUP_LOCK_FD:-} =~ ^[0-9]+$ ]]; then exec {OV_BACKUP_LOCK_FD}>&-; fi
+        exec "$@"
+    fi
     "$@"
-)
+}
 
 ov_backup_string() {
     local value=$1 label=$2
@@ -141,7 +173,7 @@ ov_backup_save_record() {
 ov_backup_get_destination() {
     ov_load destinations "$1"
     OV_DESTINATION=$OV_RECORD
-    ov_backup_require_record "$OV_DESTINATION"
+    ov_backup_require_record "$OV_DESTINATION" destination
 }
 
 ov_backup_url() {
@@ -181,7 +213,7 @@ ov_backup_secret_file() {
 
 ov_backup_prepare_destination() {
     local destination=$1 prefix=${2:-primary} kind reference value key_file known_file pass_file config_file host
-    ov_backup_require_record "$destination"
+    ov_backup_require_record "$destination" destination
     ov_backup_workspace
     kind=$(jq -r .type <<<"$destination")
     OV_RESTIC_OPTIONS=()
@@ -241,7 +273,7 @@ ov_backup_prepare_destination() {
 
 ov_backup_prepare_repository() {
     local record=$1 prefix=${2:-primary}
-    ov_backup_require_record "$record"
+    ov_backup_require_record "$record" repository
     ov_backup_require_tools
     ov_backup_get_destination "$(jq -r .destination_id <<<"$record")"
     ov_backup_prepare_destination "$OV_DESTINATION" "$prefix"
@@ -252,15 +284,65 @@ ov_backup_prepare_repository() {
 
 # env arguments are populated by the shell, and would otherwise expose secrets
 # in /proc/.../cmdline. Export only inside this short-lived subshell instead.
-ov_backup_restic_process() (
+ov_backup_restic_process() {
+    local runner=ov_backup_process
+    # Already in the one child being watched. Avoid an intermediate shell
+    # which would take the signal while leaving Restic reading the sources.
+    if [[ $OV_BACKUP_DIRECT == true ]]; then runner=ov_backup_child; fi
     local -a cmd=(restic --json --no-cache --repo "$OV_RESTIC_REPOSITORY" "${OV_RESTIC_OPTIONS[@]}" "$@")
     if [[ -n ${OV_RESTORE_TARGET:-} ]]; then
-        ov_backup_process "$OV_RESTORE_TARGET_HELPER" "$OV_RESTORE_LOCATION" "$OV_RESTORE_TARGET" \
+        "$runner" "$OV_RESTORE_TARGET_HELPER" "$OV_RESTORE_LOCATION" "$OV_RESTORE_TARGET" \
             "$OV_RESTORE_GUARD" "${cmd[@]}"
     else
-        ov_backup_process "${cmd[@]}"
+        "$runner" "${cmd[@]}"
     fi
-)
+}
+
+# Retain the container lock in the parent until the reader has exited. A
+# managed opposite transition announces its intent and waits on that lock.
+# External Tomb changes have no such handshake, so verify live state too.
+ov_backup_guarded_restic() {
+    local parser=$1 result=0 stopping=false saved_term
+    shift
+    saved_term=$(trap -p TERM)
+    # systemd stops the entire scheduled worker group for a priority close.
+    # Remain alive long enough to reap the reader and record this attempt.
+    trap 'stopping=true' TERM
+    if ov_resource_transition_pending "$OV_BACKUP_REQUIRED_STATE" ||
+        ! ov_backup_vault_state_matches "$OV_BACKUP_VAULT_RECORD" "$OV_BACKUP_REQUIRED_STATE"; then
+        OV_BACKUP_INTERRUPTED=true
+    fi
+    if [[ $stopping == true || $OV_BACKUP_INTERRUPTED == true ]]; then
+        # There will be no writer to wake the progress parser.
+        kill -TERM "$parser" 2>/dev/null || :
+    else
+        OV_BACKUP_DIRECT=true ov_backup_restic_process "$@" >"$OV_BACKUP_TMP/progress" 2>"$OV_BACKUP_TMP/errors" &
+        OV_BACKUP_GUARDED_PID=$!
+        while kill -0 "$OV_BACKUP_GUARDED_PID" 2>/dev/null; do
+            if [[ $stopping == true ]]; then ov_backup_stop_engine; break; fi
+            if ov_resource_transition_pending "$OV_BACKUP_REQUIRED_STATE" ||
+                ! ov_backup_vault_state_matches "$OV_BACKUP_VAULT_RECORD" "$OV_BACKUP_REQUIRED_STATE"; then
+                if [[ $stopping != true ]]; then OV_BACKUP_INTERRUPTED=true; fi
+                ov_backup_stop_engine
+                break
+            fi
+            sleep 0.25 || :
+        done
+        if [[ -n $OV_BACKUP_GUARDED_PID ]]; then
+            wait "$OV_BACKUP_GUARDED_PID" || result=$?
+            if [[ $stopping == true ]]; then ov_backup_stop_engine; fi
+            OV_BACKUP_GUARDED_PID=
+        fi
+        if [[ $stopping != true && $OV_BACKUP_INTERRUPTED != true ]] &&
+            ! ov_backup_vault_state_matches "$OV_BACKUP_VAULT_RECORD" "$OV_BACKUP_REQUIRED_STATE"; then
+            OV_BACKUP_INTERRUPTED=true
+        fi
+    fi
+    if [[ -n $saved_term ]]; then eval "$saved_term"; else trap - TERM; fi
+    if [[ $stopping == true ]]; then return 143; fi
+    if [[ $OV_BACKUP_INTERRUPTED == true ]]; then return 130; fi
+    return "$result"
+}
 
 ov_backup_execute() {
     local stage=$1 line percent parser result=0
@@ -280,7 +362,11 @@ ov_backup_execute() {
     ) &
     parser=$!
     ov_progress "$stage" 'Starting the backup engine.' 0
-    ov_backup_restic_process "$@" >"$OV_BACKUP_TMP/progress" 2>"$OV_BACKUP_TMP/errors" || result=$?
+    if [[ $stage == backup && -n ${OV_BACKUP_REQUIRED_STATE:-} ]]; then
+        ov_backup_guarded_restic "$parser" "$@" || result=$?
+    else
+        ov_backup_restic_process "$@" >"$OV_BACKUP_TMP/progress" 2>"$OV_BACKUP_TMP/errors" || result=$?
+    fi
     wait "$parser" || :
     rm -f "$OV_BACKUP_TMP/progress"
     OV_RESTIC_STATUS=$result
@@ -293,7 +379,20 @@ ov_backup_execute() {
 ov_backup_check_result() {
     case ${OV_RESTIC_STATUS:-1} in
         0) return 0 ;;
-        3) ov_fail partial 'Some files could not be read or removed.' ;;
+        3)
+            local unreadable_items=''
+            if [[ ${OV_STAGE:-} == backup ]]; then
+                # Only display paths identified as source items by Restic.
+                # Raw error text can contain credentials for remote backends.
+                unreadable_items=$(jq -Rnr --args '[limit(5; inputs | fromjson? |
+                    select(.message_type == "error" and (.during == "scan" or .during == "archival")) |
+                    .item | strings | . as $path | select(any($ARGS.positional[];
+                        . as $root | $path == $root or ($path | startswith(($root | rtrimstr("/")) + "/")))))] |
+                    unique | map(@json) | join(", ")' -- "${OV_BACKUP_SOURCES[@]}" <"$OV_BACKUP_TMP/errors") || unreadable_items=''
+            fi
+            if [[ -n $unreadable_items ]]; then ov_fail partial "Restic could not read these backup paths: $unreadable_items"; fi
+            ov_fail partial 'Some files could not be read or removed.'
+            ;;
         10) ov_fail repository_missing 'The backup repository does not exist at the configured location.' ;;
         11) ov_fail repository_locked 'The backup repository is locked.' ;;
         12) ov_fail incorrect_password 'The repository password is incorrect.' ;;
@@ -501,7 +600,7 @@ ov_repository_create() {
 
 ov_repository_recovery() {
     local record=$1 destination result key reference value
-    ov_backup_require_record "$record"
+    ov_backup_require_record "$record" repository
     ov_backup_get_destination "$(jq -r .destination_id <<<"$record")"; destination=$OV_DESTINATION
     # Secret values enter jq through stdin, never its argv. jq --rawfile reads
     # only transient files whose names contain no secret information.
@@ -612,39 +711,38 @@ ov_backup_plan_save() {
     repository_id=$(jq -r '.repository_id // empty' <<<"$record")
     ov_load repositories "$repository_id"
     if [[ $existing == false ]]; then ov_backup_use_record "$OV_RECORD"; fi
-    ov_backup_require_record "$OV_RECORD"
+    ov_backup_require_record "$OV_RECORD" repository
     ov_backup_get_destination "$(jq -r .destination_id <<< "$OV_RECORD")"
     jq -e '(.sources | type == "array" and length > 0 and all(.[]; type == "string" and length > 0)) and (.excludes | type == "array" and all(.[]; type == "string")) and (.one_file_system | type == "boolean") and (.on_battery | type == "boolean") and (.metered | type == "boolean")' >/dev/null <<<"$record" || ov_fail invalid_plan 'Select at least one source path and valid backup options.'
+    mode=$(jq -r .vault_mode <<<"$record")
+    trigger=$(jq -r .trigger <<<"$record")
     while IFS= read -r -d '' source; do
         ov_backup_absolute "$source"
-        if [[ $OV_BACKUP_SCOPE == personal ]]; then
-            ov_as_user test -r "$source" || ov_fail permission_denied 'A selected backup source is not readable by your account. Choose your own files or ask an administrator to configure a system backup.'
+        # Event sources can appear or disappear when Tomb changes state.
+        if [[ $OV_BACKUP_SCOPE == personal && $mode == none && $trigger != vault-open && $trigger != vault-close ]]; then
+            ov_as_user test -r "$source" || ov_fail permission_denied "Your account cannot read the selected backup source: $source"
         fi
     done < <(jq -j '.sources[] | ., "\u0000"' <<<"$record")
-    mode=$(jq -r .vault_mode <<<"$record")
     case $mode in
-        none) ;;
-        open-files|closed-container)
-            vault=$(jq -r '.vault_id // empty' <<<"$record")
-            ov_load vaults "$vault"
-            ov_backup_require_record "$OV_RECORD"
-            ;;
+        none|open-files|closed-container) ;;
         *) ov_fail invalid_mode 'Vault mode must be none, open-files or closed-container.' ;;
     esac
-    trigger=$(jq -r .trigger <<<"$record")
+    if [[ $mode != none || $trigger == vault-open || $trigger == vault-close ]]; then
+        vault=$(jq -r '.vault_id // empty' <<<"$record")
+        [[ -n $vault ]] || ov_fail invalid_trigger 'Select the vault whose state should control this backup.'
+        # The owner may observe a vault in their own inventory without gaining
+        # the vault's management privileges. Explicit container backups still
+        # use the container itself as a source and retain its scope check.
+        ov_load vaults "$vault"
+        if [[ $mode == closed-container ]]; then ov_backup_require_record "$OV_RECORD" vault; fi
+    fi
     case $trigger in
         manual|calendar|boot|idle|drive|vault-open|vault-close) ;;
         *) ov_fail invalid_trigger 'Unsupported backup trigger.' ;;
     esac
     case $trigger in
-        vault-open|vault-close)
-            vault=$(jq -r '.vault_id // empty' <<<"$record")
-            [[ -n $vault ]] || ov_fail invalid_trigger 'Select the vault whose event should start this backup.'
-            ov_load vaults "$vault"
-            ov_backup_require_record "$OV_RECORD"
-            if [[ $trigger == vault-open && $mode == closed-container ]] || [[ $trigger == vault-close && $mode == open-files ]]; then
-                ov_fail invalid_trigger 'The selected trigger conflicts with the required vault state. Use vault-open for unlocked files or vault-close for the closed container.'
-            fi
+        vault-open)
+            [[ $mode != closed-container ]] || ov_fail invalid_trigger 'An encrypted container backup needs the vault closed. Choose the vault-close trigger or select files to back up.'
             ;;
         calendar)
             value=$(jq -r '.calendar // empty' <<<"$record")
@@ -666,36 +764,50 @@ ov_backup_plan_save() {
     ov_ok "$OV_RECORD"
 }
 
+# The event controls when selected paths are read. Legacy open-files plans
+# on other schedules still require an open vault, and explicit container plans
+# only ever read a closed encrypted volume.
+ov_backup_required_vault_state() {
+    jq -r 'if .trigger == "vault-open" then "open"
+           elif .trigger == "vault-close" or .vault_mode == "closed-container" then "closed"
+           elif .vault_mode == "open-files" then "open" else empty end' <<<"$1"
+}
+
+ov_backup_vault_state_matches() {
+    local rc=0
+    case $2 in
+        open) ov_vault_is_open "$1" ;;
+        closed)
+            ov_vault_attached "$1" || rc=$?
+            (( rc == 1 ))
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 ov_backup_vault_guard() {
-    local plan=$1 mode vault source container attached_status=0 expected_device source_device
+    local plan=$1 started=$2 mode container attached_status=0
+    OV_BACKUP_REQUIRED_STATE=$(ov_backup_required_vault_state "$plan")
+    [[ -n $OV_BACKUP_REQUIRED_STATE ]] || return 0
     mode=$(jq -r '.vault_mode // "none"' <<<"$plan")
-    [[ $mode != none ]] || return 0
-    ov_load vaults "$(jq -r .vault_id <<<"$plan")"; vault=$OV_RECORD
-    # An open-triggered job can start before the unlock worker releases the
-    # container. Check the mount only after that worker finishes.
-    ov_resource_lock "$(jq -r .file <<<"$vault")" 300
-    if [[ $mode == open-files ]]; then
-        declare -F ov_vault_is_open >/dev/null || ov_fail vault_verification_unavailable 'Vault mount verification is unavailable.'
-        declare -F ov_vault_is_exposed >/dev/null || ov_fail vault_verification_unavailable 'Vault exposure verification is unavailable.'
-        ov_vault_is_open "$vault" || ov_fail vault_closed 'The linked vault is locked.'
-        ov_vault_is_exposed "$vault" || ov_fail vault_not_exposed 'The linked vault folder is not mounted.'
-        expected_device=$(findmnt -rn --mountpoint "$(jq -r .mountpoint <<<"$vault")" --output MAJ:MIN) || ov_fail vault_verification_failed 'Unable to identify the mounted vault filesystem.'
-        [[ $expected_device =~ ^[0-9]+:[0-9]+$ ]] || ov_fail vault_verification_failed 'The mounted vault filesystem identity is invalid.'
-        for source in "${OV_BACKUP_SOURCES[@]}"; do
-            source_device=$(findmnt -rn --target "$source" --output MAJ:MIN) || ov_fail source_not_in_vault 'A selected source is not available on the linked vault.'
-            [[ $source_device == "$expected_device" ]] || ov_fail source_not_in_vault 'A backup source is outside the linked vault.'
-        done
+    ov_load vaults "$(jq -r .vault_id <<<"$plan")"
+    OV_BACKUP_VAULT_RECORD=$OV_RECORD
+    if [[ $mode == closed-container ]]; then ov_backup_require_record "$OV_BACKUP_VAULT_RECORD" vault; fi
+    # An event can start before the lifecycle worker has completed its mount
+    # or teardown. Wait for the same container lock, then check the real state.
+    ov_resource_lock "$(jq -r .file <<<"$OV_BACKUP_VAULT_RECORD")" 300
+    if [[ $OV_BACKUP_REQUIRED_STATE == open ]]; then
+        ov_vault_is_open "$OV_BACKUP_VAULT_RECORD" || ov_backup_reject_run "$plan" "$started" vault_closed 'The linked vault is locked.'
     else
-        declare -F ov_vault_attached >/dev/null || ov_fail vault_verification_unavailable 'Vault mount verification is unavailable.'
-        ov_vault_attached "$vault" || attached_status=$?
+        ov_vault_attached "$OV_BACKUP_VAULT_RECORD" || attached_status=$?
         case $attached_status in
-            0) ov_fail vault_open 'Close the linked vault before backing up its encrypted container.' ;;
+            0) ov_backup_reject_run "$plan" "$started" vault_open 'The linked vault must be closed before this backup can run.' ;;
             1) ;;
-            *) ov_fail vault_verification_failed 'Unable to verify that the vault container is detached.' ;;
+            *) ov_backup_reject_run "$plan" "$started" vault_verification_failed 'Unable to verify that the linked vault is closed.' ;;
         esac
-        container=$(realpath -e -- "$(jq -r .file <<<"$vault")") || ov_fail vault_missing 'The encrypted vault container is unavailable.'
-        # Container mode has exactly one source. Never accidentally include a
-        # key file or an unrelated plaintext path in this backup mode.
+    fi
+    if [[ $mode == closed-container ]]; then
+        container=$(realpath -e -- "$(jq -r .file <<<"$OV_BACKUP_VAULT_RECORD")") || ov_backup_reject_run "$plan" "$started" vault_missing 'The encrypted vault container is unavailable.'
         OV_BACKUP_SOURCES=("$container")
     fi
 }
@@ -711,8 +823,21 @@ ov_backup_history_add() {
     mv -f -- "$tmp" "$directory/$id.json"
 }
 
+# Show a failed attempt in Activity even when the required state or one of
+# the selected paths is unavailable before Restic starts.
+ov_backup_reject_run() {
+    local plan=$1 started=$2 code=$3 message=$4 id history
+    id=$(jq -r .id <<<"$plan")
+    history=$(jq -cn --arg started "$started" --arg finished "$(ov_now)" --arg code "$code" --arg message "$message" \
+        '{started_at:$started,finished_at:$finished,status:"failed",exit_code:1,summary:{},error:{code:$code,message:$message}}')
+    ov_backup_history_add "$id" "$history"
+    ov_backup_save_record plans "$id" "$(jq --argjson history "$history" '.last_run=$history' <<<"$plan")"
+    ov_fail "$code" "$message"
+}
+
 ov_backup_run_plan() {
     local plan=$1 id record source value started finished status snapshot summary history key maintenance=0
+    local OV_BACKUP_REQUIRED_STATE='' OV_BACKUP_VAULT_RECORD='' OV_BACKUP_INTERRUPTED=false
     local -a args=() retention_args=()
     ov_backup_use_record "$plan"
     if [[ $OV_BACKUP_SCOPE == personal ]] && ! ov_personal_enrolled; then
@@ -723,28 +848,36 @@ ov_backup_run_plan() {
     ov_backup_prepare_repository "$record"
     OV_BACKUP_SOURCES=()
     while IFS= read -r -d '' source; do OV_BACKUP_SOURCES+=("$source"); done < <(jq -j '.sources[] | ., "\u0000"' <<<"$plan")
-    ov_backup_vault_guard "$plan"
+    started=$(ov_now)
+    ov_backup_vault_guard "$plan" "$started"
     for source in "${OV_BACKUP_SOURCES[@]}"; do
-        [[ -e $source || -L $source ]] || ov_fail source_missing 'A backup source is missing.'
+        [[ -e $source || -L $source ]] || ov_backup_reject_run "$plan" "$started" source_missing "The selected backup source is missing: $source"
         if [[ $OV_BACKUP_SCOPE == personal ]]; then
-            ov_as_user test -r "$source" || ov_fail permission_denied 'A backup source is unreadable.'
+            ov_as_user test -r "$source" || ov_backup_reject_run "$plan" "$started" permission_denied "Your account cannot read the selected backup source: $source"
         fi
     done
     args=(backup --tag "octovault-plan:$id")
     [[ $(jq -r '.one_file_system // false' <<<"$plan") != true ]] || args+=(--one-file-system)
     while IFS= read -r -d '' value; do args+=(--exclude "$value"); done < <(jq -j '(.excludes // [])[] | ., "\u0000"' <<<"$plan")
     args+=(-- "${OV_BACKUP_SOURCES[@]}")
-    started=$(ov_now)
     ov_backup_execute backup "${args[@]}" || :
     ov_resource_unlock
     finished=$(ov_now)
     case $OV_RESTIC_STATUS in 0) status=success ;; 3) status=partial ;; 130|143) status=cancelled ;; *) status=failed ;; esac
+    if [[ $OV_BACKUP_INTERRUPTED == true ||
+        ( -n $OV_BACKUP_REQUIRED_STATE && $OV_RESTIC_STATUS == 143 && -f $OV_ROOT/events/interrupted-$id.json ) ]]; then
+        status=interrupted
+    fi
     summary=$(jq -sc '[.[] | select(.message_type == "summary")][-1] // {}' <<<"$OV_RESTIC_OUTPUT" 2>/dev/null || printf '{}')
     history=$(jq -n --arg started "$started" --arg finished "$finished" --arg status "$status" --argjson code "$OV_RESTIC_STATUS" --argjson summary "$summary" '{started_at:$started,finished_at:$finished,status:$status,exit_code:$code,summary:$summary}')
     record=$(jq --argjson history "$history" '.last_run=$history' <<<"$plan")
     if (( OV_RESTIC_STATUS != 0 )); then
         ov_backup_history_add "$id" "$history"
         ov_backup_save_record plans "$id" "$record"
+        if [[ $OV_BACKUP_INTERRUPTED == true ]]; then
+            ov_fail vault_state_changed "Backup stopped because the linked vault did not remain $OV_BACKUP_REQUIRED_STATE or a vault state change was requested."
+        fi
+        if [[ $status == interrupted ]]; then ov_fail interrupted 'The scheduled backup was interrupted for a priority vault operation.'; fi
         ov_backup_check_result
     fi
     # Retention is opt-in and scoped to this plan's stable tag. Space reclaiming

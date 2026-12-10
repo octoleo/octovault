@@ -46,16 +46,17 @@ ov_vault_active_mount() { ov_vault_field "$1" mountpoint; }
 ov_vault_is_open() { [[ -e $OV_ROOT/open-$(ov_vault_field "$1" id) ]]; }
 ov_vault_attached() { ov_vault_is_open "$1"; }
 ov_vault_is_exposed() { ov_vault_is_open "$1"; }
-findmnt() {
-    if [[ ${5:-} == MAJ:MIN && ( $3 == "$OV_TEST_DIR/mount" || $3 == "$OV_TEST_DIR/mount/source" ) ]]; then printf '254:1\n';
-    else command findmnt "$@"; fi
-}
 ov_vault_open_record() { test_engine tomb; touch "$OV_ROOT/open-$(ov_vault_field "$1" id)"; }
+ov_vault_close_record() { rm -f -- "$OV_ROOT/open-$(ov_vault_field "$1" id)"; OV_VAULT_CLOSE_WARNINGS='[]'; }
 FIXTURE
 cat >> "$work/lib/backup.sh" <<'FIXTURE'
 ov_backup_require_tools() { :; }
 ov_backup_restic_process() {
     [[ $1 == backup ]] || return 2
+    case $(ov_require id) in
+        after-close) [[ ${!#} == "$OV_TEST_DIR/source" ]] || return 1 ;;
+        guarded) [[ ${!#} == "$OV_TEST_DIR/linked.container" ]] || return 1 ;;
+    esac
     test_engine restic
     printf '{"message_type":"summary","snapshot_id":"12345678"}\n'
 }
@@ -72,11 +73,12 @@ done
 jq -cn '{schema_version:1,id:"local",type:"local"}' > "$work/state/destinations/local.json"
 jq -cn '{schema_version:1,id:"repo",destination_id:"local",credential_id:"test",repository:"unused"}' > "$work/state/repositories/repo.json"
 touch "$work/mount/source"
-for id in independent guarded open-files; do
+for id in independent guarded after-close open-files; do
     jq -cn --arg id "$id" --arg source "$work/source" --arg protected "$work/mount/source" \
         '{schema_version:1,id:$id,name:$id,repository_id:"repo",sources:[$source],on_battery:true,metered:true}
          + (if $id=="guarded" then {vault_mode:"closed-container",vault_id:"linked"}
-            elif $id=="open-files" then {vault_mode:"open-files",vault_id:"desktop",sources:[$protected]}
+            elif $id=="after-close" then {vault_mode:"none",vault_id:"linked",trigger:"vault-close"}
+            elif $id=="open-files" then {vault_mode:"open-files",vault_id:"desktop",trigger:"vault-open",sources:[$source,$protected]}
             else {vault_mode:"none"} end)' \
         > "$work/state/plans/$id.json"
 done
@@ -117,6 +119,12 @@ finish_worker() {
     worker=''
     jq -e "$1" "$work/worker-output" >/dev/null
 }
+expect_interrupt() {
+    if wait "$worker"; then echo 'Expected vault transition to interrupt the backup' >&2; return 1; fi
+    worker=''
+    jq -e '.ok==false and .error.code=="vault_state_changed"' "$work/worker-output" >/dev/null
+    jq -e '.last_run.status=="interrupted"' "$work/state/plans/$1.json" >/dev/null
+}
 login_and_unlock() {
     local output
     output=$(request event.session '{"event":"login"}')
@@ -153,14 +161,17 @@ login_and_unlock
 finish_worker '.ok and .data.status=="success"'
 printf 'ok - login and unlock complete while the scheduled backup is still in Restic\n'
 
-rm -f "$work/state/open-desktop"
-hold_worker restic backup.run '{"id":"guarded"}'
-expect_contention vault.open '{"id":"linked"}'
-[[ ! -e $work/state/open-linked ]]
-request vault.open '{"id":"desktop"}' | jq -e '.ok and .data.status=="open"' >/dev/null
-finish_worker '.ok and .data.status=="success"'
-request vault.open '{"id":"linked"}' | jq -e '.ok and .data.status=="open"' >/dev/null
-printf 'ok - a closed-container backup keeps its vault protected and allows another vault to unlock\n'
+for id in after-close guarded; do
+    rm -f "$work/state/open-desktop" "$work/state/open-linked"
+    if [[ $id == guarded ]]; then hold_worker restic backup.run '{"id":"guarded"}'
+    else hold_worker restic event.handle '{"event":"timer","id":"after-close"}'; fi
+    request vault.open '{"id":"desktop"}' | jq -e '.ok and .data.status=="open"' >/dev/null
+    # Stop Restic before allowing the linked vault to reopen, including for
+    # the separate, explicitly requested encrypted-container backup.
+    request vault.open '{"id":"linked"}' | jq -e '.ok and .data.status=="open"' >/dev/null
+    expect_interrupt "$id"
+done
+printf 'ok - only opening the linked vault interrupts close-triggered and closed-container backups\n'
 
 rm -f "$work/state/open-desktop"
 hold_worker tomb vault.open '{"id":"desktop"}'
@@ -182,3 +193,15 @@ wait "$queued"
 queued=''
 jq -e '.ok and .data.status=="success"' "$work/queued-output" >/dev/null
 printf 'ok - an independent backup runs during unlock and a queued open-files backup verifies the vault after unlock\n'
+
+# Check both an ordinary app close and a close outside OctoVault, where the
+# worker must detect the state change without an announced transition.
+for action in managed external; do
+    touch "$work/state/open-desktop"
+    hold_worker restic event.handle '{"event":"timer","id":"open-files"}'
+    if [[ $action == managed ]]; then
+        request vault.close '{"id":"desktop"}' | jq -e '.ok and .data.status=="closed"' >/dev/null
+    else rm "$work/state/open-desktop"; fi
+    expect_interrupt open-files
+done
+printf 'ok - managed and external closes interrupt a running open-triggered backup\n'

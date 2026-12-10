@@ -1518,7 +1518,7 @@ ov_vault_rename() {
     # Dispatch holds the source inode lock. Keep it open and reserve the new
     # path too, including against another account creating a vault there.
     # shellcheck disable=SC2034 # Dynamically scoped for ov_resource_lock/unlock.
-    local OV_RESOURCE_FD
+    local OV_RESOURCE_FD OV_RESOURCE_LOCK_PATH
     [[ ! -e $new && ! -L $new ]] || ov_fail exists "That filename is already in use. Choose an unused filename."
     ov_resource_lock "$new"
     [[ ! -e $new && ! -L $new ]] || ov_fail exists "That filename is already in use. Choose an unused filename."
@@ -2006,9 +2006,7 @@ ov_migration_recover() {
 ov_vault_dispatch() {
     local id record items result size
     if [[ $OV_OP == vault.close ]]; then
-        jq -e 'has("force") | not' <<< "$OV_PARAMS" >/dev/null ||
-            jq -e '.force | type == "boolean"' <<< "$OV_PARAMS" >/dev/null ||
-            ov_fail invalid_request 'Force locking must be a true or false choice.'
+        ov_validate_close_request
     fi
     case $OV_OP in
         vault.list|vault.get|vault.auth-check|vault.create|vault.import|migration.list) ;;
@@ -2020,7 +2018,11 @@ ov_vault_dispatch() {
         vault.import) ov_resource_lock "$(ov_require file)" ;;
         *)
             id=$(ov_require id); ov_load vaults "$id"
-            ov_resource_lock "$(ov_vault_field "$OV_RECORD" file)"
+            case $OV_OP in
+                vault.open) ov_resource_lock "$(ov_vault_field "$OV_RECORD" file)" 30 open ;;
+                vault.close) ov_resource_lock "$(ov_vault_field "$OV_RECORD" file)" 30 closed ;;
+                *) ov_resource_lock "$(ov_vault_field "$OV_RECORD" file)" ;;
+            esac
             ;;
     esac
     case $OV_OP in
