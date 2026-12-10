@@ -23,7 +23,6 @@ mkdir -p "$OV_ROOT" "$OV_HOME" "$TEST_ROOT/storage" "$TEST_ROOT/source dir"
 ov_credential_set() { ov_id "$1"; mkdir -p "$OV_ROOT/credentials"; printf '%s' "$2" >"$OV_ROOT/credentials/$1"; }
 ov_credential_get() { ov_id "$1"; cat "$OV_ROOT/credentials/$1"; }
 ov_vault_is_open() { [[ ${TEST_VAULT_STATE:-closed} == open ]]; }
-ov_vault_is_exposed() { ov_vault_is_open "$1" && [[ ${TEST_VAULT_EXPOSED:-true} == true ]]; }
 ov_vault_attached() { case ${TEST_VAULT_STATE:-closed} in open) return 0;; closed) return 1;; *) return 2;; esac; }
 ov_schedule_sync() { :; }
 ov_resource_lock() { :; }
@@ -200,9 +199,6 @@ linked=$(request backup.save "$(jq -n --arg rid "$repository_id" --arg source "$
 linked_id=$(jq -r .data.id <<<"$linked")
 expect_error vault_closed backup.run "{\"id\":\"$linked_id\"}"
 TEST_VAULT_STATE=open
-TEST_VAULT_EXPOSED=false
-expect_error vault_not_exposed backup.run "{\"id\":\"$linked_id\"}"
-TEST_VAULT_EXPOSED=true
 assert_json "$(request backup.run "{\"id\":\"$linked_id\"}")" '.ok and .data.status == "success"'
 # Container mode explicitly selects the binary. Use the repository's own scope
 # for this separate check.

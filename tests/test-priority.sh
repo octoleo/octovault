@@ -38,6 +38,23 @@ jq -e '.plan_id=="starting"' "$OV_PRIORITY_STATE/events/interrupted-starting.jso
     if ov_priority_defer active "new interruption"; then exit 1; fi
     jq -e '.reason=="priority-close"' "$OV_PRIORITY_STATE/events/interrupted-active.json" >/dev/null
 )
+# A close-event worker queued before its own desktop close returns must
+# wait for that close, then run immediately without a login or a retry.
+(
+    sleep() { touch "$work/observed-close"; command sleep "$@"; }
+    if ov_priority_blocked vault-close; then exit 1; fi
+) &
+close_worker=$!
+for ((attempt=0; attempt<100; attempt++)); do
+    [[ ! -f $work/observed-close ]] || break
+    command sleep 0.05
+done
+[[ -f $work/observed-close ]] && kill -0 "$close_worker"
+ov_priority_leave
+wait "$close_worker"
+# The system pre-sleep/shutdown guard must still defer the same job.
+OV_INTERNAL=1 ov_priority_enter
+ov_priority_blocked vault-close
 ov_priority_leave
 if ov_priority_blocked; then echo 'priority marker retained after completion' >&2; exit 1; fi
 # An abandoned marker cannot block this owner indefinitely or another owner.

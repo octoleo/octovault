@@ -6,14 +6,15 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # shellcheck source=lib/octovault/priority.sh
 source /usr/lib/octovault/priority.sh
 ov_priority_setup "$1"
-if ov_priority_blocked; then
-    ov_priority_defer "$2" priority-close
-    exit 0
-fi
 export OV_INTERNAL=1
 # The saved, root-owned plan determines execution privileges after logout or
 # reboot; a personal plan must never inherit this system unit's root scope.
-record="/var/lib/octovault/users/$1/plans/$2.json"
+record="$OV_PRIORITY_STATE/plans/$2.json"
 [[ -f $record && ! -L $record && $(stat -c %u "$record") == 0 ]] || exit 65
+trigger=$(jq -r '.trigger // "manual"' "$record") || exit 65
+if ov_priority_blocked "$trigger"; then
+    ov_priority_defer "$2" priority-close
+    exit 0
+fi
 scope=$(jq -er '.execution_scope // "system" | select(. == "personal" or . == "system")' "$record") || exit 65
 jq -nc --arg id "$2" '{op:"event.handle",params:{event:"timer",id:$id}}' | /usr/libexec/octovault/backend "$1" "$scope"

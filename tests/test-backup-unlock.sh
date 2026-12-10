@@ -53,6 +53,10 @@ cat >> "$work/lib/backup.sh" <<'FIXTURE'
 ov_backup_require_tools() { :; }
 ov_backup_restic_process() {
     [[ $1 == backup ]] || return 2
+    case $(ov_require id) in
+        after-close) [[ ${!#} == "$OV_TEST_DIR/source" ]] || return 1 ;;
+        guarded) [[ ${!#} == "$OV_TEST_DIR/linked.container" ]] || return 1 ;;
+    esac
     test_engine restic
     printf '{"message_type":"summary","snapshot_id":"12345678"}\n'
 }

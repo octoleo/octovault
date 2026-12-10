@@ -154,7 +154,9 @@ Plans can run manually, on a calendar, after boot, while idle, after a configure
 
 To back up files when a Tomb opens, add their usual paths under **Files and folders**, choose **Run backup → After the linked vault opens**, then select the Tomb under **Linked vault**. You can select the open vault’s mount folder, a folder mounted into your home through a bind hook, unrelated files, or any combination. No additional mapping is required. Restic backs up those paths while the vault remains open. If it locks during the backup, OctoVault stops the run.
 
-To back up selected paths after the Tomb closes, choose **After the linked vault locks**. OctoVault reads what is visible at those paths while the vault is locked and stops the run if it reopens. At a bind-hook location, that can mean the underlying folder. To copy the encrypted Tomb file itself, explicitly choose **Advanced options → Vault backup mode → Closed encrypted container**. Application databases may need an application-consistent export for recovery.
+To back up selected paths after the Tomb closes, choose **After the linked vault locks**. OctoVault reads what is visible at those paths while the vault is locked and stops the run if it reopens. At a bind-hook location, that can mean the underlying folder. To copy the encrypted Tomb file itself, explicitly choose **Advanced options → Vault backup mode → Closed encrypted container**.
+
+OctoVault stops an affected backup before it changes the vault’s state. If another program opens or closes the Tomb, OctoVault checks periodically and can miss a close and reopen between checks. Applications such as databases may also need an application-consistent export for recovery.
 
 Choose **Restore files…** on a backup plan. On another computer, use **Connect existing backup…** with the destination and the saved repository credentials. You can recover directly from the original computer’s dated snapshots without creating a plan.
 

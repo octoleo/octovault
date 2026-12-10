@@ -28,24 +28,40 @@ ov_priority_defer() {
 }
 
 ov_priority_blocked() {
-    local marker pid since now
-    now=$(date +%s)
-    for marker in "$OV_PRIORITY_DIRECTORY/$OV_PRIORITY_UID-"*; do
-        [[ -f "$marker" && ! -L "$marker" ]] || continue
-        if read -r pid since < "$marker" && [[ $pid =~ ^[0-9]+$ && $since =~ ^[0-9]+$ && ${#since} -le 12 ]] &&
-           ((now >= since && now - since < 600)) && kill -0 "$pid" 2>/dev/null; then
-            return 0
-        fi
-        # A killed launcher must not leave all future backups blocked forever.
-        rm -f -- "$marker"
+    local marker pid since now origin waiting
+    while :; do
+        now=$(date +%s)
+        waiting=false
+        for marker in "$OV_PRIORITY_DIRECTORY/$OV_PRIORITY_UID-"*; do
+            [[ -f "$marker" && ! -L "$marker" ]] || continue
+            if read -r pid since origin < "$marker" && [[ $pid =~ ^[0-9]+$ && $since =~ ^[0-9]+$ && ${#since} -le 12 ]] &&
+               ((now >= since && now - since < 600)) && kill -0 "$pid" 2>/dev/null; then
+                # The close worker queues this job after confirmed detachment,
+                # just before releasing its priority marker. Wait outside the
+                # backend locks. Machine sleep and shutdown still take priority.
+                if [[ ${1:-} != vault-close || $origin != desktop ]]; then return 0; fi
+                waiting=true
+                continue
+            fi
+            # A killed launcher must not leave all future backups blocked forever.
+            rm -f -- "$marker"
+        done
+        [[ $waiting == true ]] || return 1
+        sleep 0.2
     done
-    return 1
 }
 
 ov_priority_enter() {
-    OV_PRIORITY_MARKER=$(mktemp "$OV_PRIORITY_DIRECTORY/$OV_PRIORITY_UID-XXXXXXXX") || return 1
-    chmod 0600 "$OV_PRIORITY_MARKER"
-    printf '%s %s\n' "$BASHPID" "$(date +%s)" > "$OV_PRIORITY_MARKER"
+    local temporary origin=desktop
+    [[ ${OV_INTERNAL:-0} != 1 ]] || origin=system
+    temporary=$(mktemp "$OV_PRIORITY_DIRECTORY/.pending.XXXXXXXX") || return 1
+    # Publish only a complete marker. Workers discard malformed stale markers.
+    OV_PRIORITY_MARKER="$OV_PRIORITY_DIRECTORY/$OV_PRIORITY_UID-${temporary##*.}"
+    if ! printf '%s %s %s\n' "$BASHPID" "$(date +%s)" "$origin" > "$temporary" ||
+       ! mv -T -- "$temporary" "$OV_PRIORITY_MARKER"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
 }
 
 ov_priority_leave() {
