@@ -78,7 +78,7 @@ ov_backup_require_record() {
     actual=$(ov_record_scope "$1")
     if [[ $actual != "$expected" ]]; then
         name=$(jq -r '.name // .id' <<<"$1")
-        ov_fail scope_mismatch "${2^} “$name” is configured for $actual access. This backup uses $expected access. Choose a $expected $2."
+        ov_fail scope_mismatch "${2^} '$name' is configured for $actual access. This backup uses $expected access. Choose a $expected $2."
     fi
 }
 
