@@ -3238,8 +3238,13 @@ static int command_line(GApplication*application,GApplicationCommandLine*command
     if(app->screenshot_create){open_form(app,"vault.create","Create vault",NULL);GListModel*windows=gtk_window_get_toplevels();app->screenshot_window=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);Form*f=g_object_get_data(G_OBJECT(app->screenshot_window),"form");gtk_editable_set_text(GTK_EDITABLE(find_field(f,"name")->widget),"Personal");}
     if(app->screenshot_backup){open_backup_setup(app);app->screenshot_window=app->backup_setup->window;}
     if(app->screenshot_backup_files){
-      backup_setup_cache(app,2,"screenshot-repository","Documents backup storage");JsonObject*record=json_object_new();json_object_set_string_member(record,"name","My documents");json_object_set_string_member(record,"repository_id","screenshot-repository");json_object_set_string_member(record,"trigger","calendar");json_object_set_string_member(record,"calendar","daily");
-      open_form(app,"backup.save","Choose files and a schedule",record);json_object_unref(record);GListModel*windows=gtk_window_get_toplevels();app->screenshot_window=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);
+      backup_setup_cache(app,2,"screenshot-repository","Documents backup storage");
+      backup_setup_cache(app,0,"screenshot-vault","Documents vault");
+      JsonObject*record=json_object_new();json_object_set_string_member(record,"name","My documents");json_object_set_string_member(record,"repository_id","screenshot-repository");
+      json_object_set_string_member(record,"trigger","vault-open");json_object_set_string_member(record,"vault_id","screenshot-vault");
+      JsonArray*sources=json_array_new();json_array_add_string_element(sources,"/home/example/Documents");json_object_set_array_member(record,"sources",sources);
+      Form*form=open_form(app,"backup.save","Choose files and schedule",record);json_object_unref(record);
+      app->screenshot_window=g_object_ref(form->window);gtk_widget_grab_focus(find_field(form,"vault_id")->widget);
     }
     if(app->screenshot_destination){JsonObject*record=json_object_new();json_object_set_string_member(record,"name","Backup server");json_object_set_string_member(record,"type","sftp");open_form(app,"destination.save","Connect a backup location",record);json_object_unref(record);GListModel*windows=gtk_window_get_toplevels();app->screenshot_window=g_list_model_get_item(windows,g_list_model_get_n_items(windows)-1);}
     if(app->screenshot_protect){

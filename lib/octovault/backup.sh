@@ -73,9 +73,13 @@ ov_backup_use_record() {
 }
 
 ov_backup_require_record() {
+    local actual expected=${OV_BACKUP_SCOPE:-${OV_EXECUTION_SCOPE:-system}} name
     ov_scope_require_record "$1"
-    [[ $(ov_record_scope "$1") == "${OV_BACKUP_SCOPE:-${OV_EXECUTION_SCOPE:-system}}" ]] ||
-        ov_fail scope_mismatch 'Personal and system backup resources cannot be combined. Select resources with the same access scope.'
+    actual=$(ov_record_scope "$1")
+    if [[ $actual != "$expected" ]]; then
+        name=$(jq -r '.name // .id' <<<"$1")
+        ov_fail scope_mismatch "${2^} “$name” is configured for $actual access. This backup uses $expected access. Choose a $expected $2."
+    fi
 }
 
 ov_backup_process() ( ov_backup_child "$@"; )
@@ -169,7 +173,7 @@ ov_backup_save_record() {
 ov_backup_get_destination() {
     ov_load destinations "$1"
     OV_DESTINATION=$OV_RECORD
-    ov_backup_require_record "$OV_DESTINATION"
+    ov_backup_require_record "$OV_DESTINATION" destination
 }
 
 ov_backup_url() {
@@ -209,7 +213,7 @@ ov_backup_secret_file() {
 
 ov_backup_prepare_destination() {
     local destination=$1 prefix=${2:-primary} kind reference value key_file known_file pass_file config_file host
-    ov_backup_require_record "$destination"
+    ov_backup_require_record "$destination" destination
     ov_backup_workspace
     kind=$(jq -r .type <<<"$destination")
     OV_RESTIC_OPTIONS=()
@@ -269,7 +273,7 @@ ov_backup_prepare_destination() {
 
 ov_backup_prepare_repository() {
     local record=$1 prefix=${2:-primary}
-    ov_backup_require_record "$record"
+    ov_backup_require_record "$record" repository
     ov_backup_require_tools
     ov_backup_get_destination "$(jq -r .destination_id <<<"$record")"
     ov_backup_prepare_destination "$OV_DESTINATION" "$prefix"
@@ -376,17 +380,17 @@ ov_backup_check_result() {
     case ${OV_RESTIC_STATUS:-1} in
         0) return 0 ;;
         3)
-            local paths=''
+            local unreadable_items=''
             if [[ ${OV_STAGE:-} == backup ]]; then
                 # Only display paths identified as source items by Restic.
                 # Raw error text can contain credentials for remote backends.
-                paths=$(jq -Rnr --args '[limit(5; inputs | fromjson? |
+                unreadable_items=$(jq -Rnr --args '[limit(5; inputs | fromjson? |
                     select(.message_type == "error" and (.during == "scan" or .during == "archival")) |
                     .item | strings | . as $path | select(any($ARGS.positional[];
                         . as $root | $path == $root or ($path | startswith(($root | rtrimstr("/")) + "/")))))] |
-                    unique | map(@json) | join(", ")' -- "${OV_BACKUP_SOURCES[@]}" <"$OV_BACKUP_TMP/errors") || paths=''
+                    unique | map(@json) | join(", ")' -- "${OV_BACKUP_SOURCES[@]}" <"$OV_BACKUP_TMP/errors") || unreadable_items=''
             fi
-            if [[ -n $paths ]]; then ov_fail partial "Restic could not read these backup paths: $paths"; fi
+            if [[ -n $unreadable_items ]]; then ov_fail partial "Restic could not read these backup paths: $unreadable_items"; fi
             ov_fail partial 'Some files could not be read or removed.'
             ;;
         10) ov_fail repository_missing 'The backup repository does not exist at the configured location.' ;;
@@ -596,7 +600,7 @@ ov_repository_create() {
 
 ov_repository_recovery() {
     local record=$1 destination result key reference value
-    ov_backup_require_record "$record"
+    ov_backup_require_record "$record" repository
     ov_backup_get_destination "$(jq -r .destination_id <<<"$record")"; destination=$OV_DESTINATION
     # Secret values enter jq through stdin, never its argv. jq --rawfile reads
     # only transient files whose names contain no secret information.
@@ -707,7 +711,7 @@ ov_backup_plan_save() {
     repository_id=$(jq -r '.repository_id // empty' <<<"$record")
     ov_load repositories "$repository_id"
     if [[ $existing == false ]]; then ov_backup_use_record "$OV_RECORD"; fi
-    ov_backup_require_record "$OV_RECORD"
+    ov_backup_require_record "$OV_RECORD" repository
     ov_backup_get_destination "$(jq -r .destination_id <<< "$OV_RECORD")"
     jq -e '(.sources | type == "array" and length > 0 and all(.[]; type == "string" and length > 0)) and (.excludes | type == "array" and all(.[]; type == "string")) and (.one_file_system | type == "boolean") and (.on_battery | type == "boolean") and (.metered | type == "boolean")' >/dev/null <<<"$record" || ov_fail invalid_plan 'Select at least one source path and valid backup options.'
     mode=$(jq -r .vault_mode <<<"$record")
@@ -730,7 +734,7 @@ ov_backup_plan_save() {
         # the vault's management privileges. Explicit container backups still
         # use the container itself as a source and retain its scope check.
         ov_load vaults "$vault"
-        if [[ $mode == closed-container ]]; then ov_backup_require_record "$OV_RECORD"; fi
+        if [[ $mode == closed-container ]]; then ov_backup_require_record "$OV_RECORD" vault; fi
     fi
     case $trigger in
         manual|calendar|boot|idle|drive|vault-open|vault-close) ;;
@@ -788,7 +792,7 @@ ov_backup_vault_guard() {
     mode=$(jq -r '.vault_mode // "none"' <<<"$plan")
     ov_load vaults "$(jq -r .vault_id <<<"$plan")"
     OV_BACKUP_VAULT_RECORD=$OV_RECORD
-    if [[ $mode == closed-container ]]; then ov_backup_require_record "$OV_BACKUP_VAULT_RECORD"; fi
+    if [[ $mode == closed-container ]]; then ov_backup_require_record "$OV_BACKUP_VAULT_RECORD" vault; fi
     # An event can start before the lifecycle worker has completed its mount
     # or teardown. Wait for the same container lock, then check the real state.
     ov_resource_lock "$(jq -r .file <<<"$OV_BACKUP_VAULT_RECORD")" 300
