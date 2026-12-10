@@ -23,7 +23,7 @@ mkdir -p "$OV_ROOT" "$OV_HOME" "$TEST_ROOT/storage" "$TEST_ROOT/source dir"
 ov_credential_set() { ov_id "$1"; mkdir -p "$OV_ROOT/credentials"; printf '%s' "$2" >"$OV_ROOT/credentials/$1"; }
 ov_credential_get() { ov_id "$1"; cat "$OV_ROOT/credentials/$1"; }
 ov_vault_is_open() { [[ ${TEST_VAULT_STATE:-closed} == open ]]; }
-ov_vault_is_exposed() { [[ ${TEST_VAULT_EXPOSED:-true} == true ]]; }
+ov_vault_is_exposed() { ov_vault_is_open "$1" && [[ ${TEST_VAULT_EXPOSED:-true} == true ]]; }
 ov_vault_attached() { case ${TEST_VAULT_STATE:-closed} in open) return 0;; closed) return 1;; *) return 2;; esac; }
 ov_schedule_sync() { :; }
 ov_resource_lock() { :; }
@@ -194,9 +194,8 @@ assert_json "$(request repository.snapshots "{\"id\":\"$repository_id\"}")" '.ok
 printf 'Testing partial failures, missing sources and fail-closed vault interlocks...\n'
 vault_id=test-vault
 printf 'encrypted-container-placeholder\n' >"$TEST_ROOT/container.tomb"
-ov_save vaults "$vault_id" "$(jq -n --arg file "$TEST_ROOT/container.tomb" --arg mountpoint "$TEST_ROOT/mount" '{name:"Test vault",file:$file,mountpoint:$mountpoint}')"
+ov_save vaults "$vault_id" "$(jq -n --arg file "$TEST_ROOT/container.tomb" --arg mountpoint "$TEST_ROOT/mount" '{name:"Test vault",file:$file,mountpoint:$mountpoint,execution_scope:"personal"}')"
 assert_json "$(request backup.save "$(jq -n --arg rid "$repository_id" --arg source "$TEST_ROOT/source dir" '{name:"Independent files on vault event",repository_id:$rid,sources:[$source],vault_id:"test-vault",vault_mode:"none",trigger:"vault-open"}')")" '.ok and .data.vault_mode == "none" and .data.trigger == "vault-open"'
-expect_error invalid_trigger backup.save "$(jq -n --arg rid "$repository_id" --arg source "$TEST_ROOT/source dir" '{name:"Conflicting trigger",repository_id:$rid,sources:[$source],vault_id:"test-vault",vault_mode:"closed-container",trigger:"vault-open"}')"
 linked=$(request backup.save "$(jq -n --arg rid "$repository_id" --arg source "$TEST_ROOT/source dir" '{name:"Vault plan",repository_id:$rid,sources:[$source],vault_id:"test-vault",vault_mode:"open-files"}')")
 linked_id=$(jq -r .data.id <<<"$linked")
 expect_error vault_closed backup.run "{\"id\":\"$linked_id\"}"
@@ -204,9 +203,12 @@ TEST_VAULT_STATE=open
 TEST_VAULT_EXPOSED=false
 expect_error vault_not_exposed backup.run "{\"id\":\"$linked_id\"}"
 TEST_VAULT_EXPOSED=true
-findmnt() { if [[ " $* " == *' --mountpoint '* ]]; then printf '253:1\n'; else printf '8:1\n'; fi; }
-expect_error source_not_in_vault backup.run "{\"id\":\"$linked_id\"}"
-unset -f findmnt
+assert_json "$(request backup.run "{\"id\":\"$linked_id\"}")" '.ok and .data.status == "success"'
+# Container mode explicitly selects the binary. Use the repository's own scope
+# for this separate check.
+ov_load vaults "$vault_id"
+ov_save vaults "$vault_id" "$(jq '.execution_scope="system"' <<<"$OV_RECORD")"
+expect_error invalid_trigger backup.save "$(jq -n --arg rid "$repository_id" --arg source "$TEST_ROOT/source dir" '{name:"Conflicting trigger",repository_id:$rid,sources:[$source],vault_id:"test-vault",vault_mode:"closed-container",trigger:"vault-open"}')"
 assert_json "$(request backup.save "{\"id\":\"$linked_id\",\"vault_mode\":\"closed-container\"}")" '.ok'
 TEST_VAULT_STATE=open
 expect_error vault_open backup.run "{\"id\":\"$linked_id\"}"

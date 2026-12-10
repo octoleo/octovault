@@ -997,9 +997,34 @@ test_prelock_terminal_history() (
     printf 'ok - terminal pre-lock flushes Bash history to the encrypted bind and leaves the plaintext directory untouched\n'
 )
 
+# Exercise the same plan as the desktop with an actual unlocked Tomb, one of
+# its bind hooks, and an independent file. Check the bytes Restic archived.
+test_tomb_event_backup() (
+    local vault_id=$1 mounted_file=$2 bound_file=$3 outside="$OV_HOME/outside-vault"
+    local repo="$WORK/restic-repo" plan id path
+    # shellcheck source=../lib/octovault/backup.sh
+    source "$PROJECT/lib/octovault/backup.sh"
+    export RESTIC_PASSWORD=disposable-ci-password
+    ov_credential_get() { printf '%s' "$RESTIC_PASSWORD"; }
+    printf 'outside\n' | ov_as_user tee "$outside" >/dev/null
+    restic --no-cache -r "$repo" init >/dev/null
+    ov_save destinations local '{"id":"local","type":"local"}'
+    ov_save repositories repo "$(jq -n --arg path "$repo" '{id:"repo",destination_id:"local",credential_id:"test",repository:$path}')"
+    OV_PARAMS=$(jq -n --arg id "$vault_id" --arg m "$mounted_file" --arg b "$bound_file" --arg o "$outside" \
+        '{name:"After unlock",repository_id:"repo",trigger:"vault-open",vault_id:$id,sources:[$m,$b,$o]}')
+    OV_OP=backup.save
+    plan=$(ov_backup_dispatch); id=$(jq -er .data.id <<< "$plan")
+    OV_OP=backup.run; OV_PARAMS=$(jq -cn --arg id "$id" '{id:$id}')
+    ov_backup_dispatch | jq -e '.ok and .data.status=="success"' >/dev/null
+    for path in "$mounted_file" "$bound_file" "$outside"; do
+        restic --no-cache -r "$repo" dump latest "$path" | cmp - "$path"
+    done
+    printf 'ok - vault-open backup archives the mount, a bind hook and an independent file together\n'
+)
+
 integration() {
     [[ $EUID == 0 ]] || { printf 'Integration requires root.\n' >&2; exit 1; }
-    for program in tomb cryptsetup losetup pinentry-octovault rsync; do command -v "$program" >/dev/null; done
+    for program in tomb cryptsetup losetup pinentry-octovault rsync restic; do command -v "$program" >/dev/null; done
     [[ -e /dev/mapper/control ]] || { printf 'Device mapper unavailable.\n' >&2; exit 1; }
     INTEGRATION_RUNNING=true
     INTEGRATION_USER="octovault-ci-$(date +%s)"
@@ -1060,6 +1085,8 @@ PROBE
     printf 'independent\n' | ov_as_user tee "$source/local" >/dev/null
     OV_PARAMS=$(jq -n --arg id "$id" '{id:$id,password:"OctoVault-CI-only-passphrase"}'); OV_OP=vault.open; ov_vault_dispatch >/dev/null
     [[ -f $source/data && ! -e $source/local ]]
+    ov_resource_unlock
+    test_tomb_event_backup "$id" "$protected_mount/Documents/data" "$source/data"
     test_prelock_terminal_history "$id" "$source"
     assert_equal "$(cat "$source/local")" independent
     # Reproduce an older interrupted move: originals in adjacent staging,

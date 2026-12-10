@@ -12,7 +12,7 @@ set -Eeuo pipefail
 }
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
-    ca-certificates build-essential pkg-config libglib2.0-dev libxcb1-dev libxcb-res0-dev libxau-dev tomb cryptsetup-bin jq rsync pinentry-curses \
+    ca-certificates build-essential pkg-config libglib2.0-dev libxcb1-dev libxcb-res0-dev libxau-dev tomb cryptsetup-bin jq restic rsync pinentry-curses \
     gnupg scdaemon steghide qrencode lsof systemd util-linux procps
 mkdir -p build
 cc -std=c11 -O2 -Wall -Wextra src/service/tomb-mount.c -o build/tomb-mount

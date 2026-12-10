@@ -1962,6 +1962,11 @@ static char *choice_label(const char *s){
   if(!strcmp(s,"closed-container"))return g_strdup("Closed encrypted container");
   return humanize(s);
 }
+static char *field_choice_label(const Spec *spec, const char *option){
+  if(!strcmp(spec->key,"vault_mode")&&!strcmp(option,"none"))return g_strdup("Selected files");
+  if(!strcmp(spec->key,"auth")&&!strcmp(option,"token"))return g_strdup("OpenPGP security key");
+  return choice_label(option);
+}
 static void size_changed(GtkSpinButton*spin,gpointer data){
   long double requested=(long double)gtk_spin_button_get_value(spin)*1000000000.0L/1048576.0L;
   guint64 mib=(guint64)requested;if((long double)mib<requested)mib++;
@@ -1993,7 +1998,7 @@ static Field *create_field(Form*form,const Spec*spec,JsonObject*record,GtkBox*co
       gtk_string_list_append(model,spec->required?"Select…":"None");g_ptr_array_add(f->values,g_strdup(""));
       guint index=(guint)atoi(spec->options);JsonNode*n=form->app->collections[index];
       if(n&&JSON_NODE_HOLDS_ARRAY(n)){JsonArray*a=json_node_get_array(n);for(guint i=0;i<json_array_get_length(a);i++){JsonNode*item=json_array_get_element(a,i);if(!JSON_NODE_HOLDS_OBJECT(item))continue;JsonObject*o=json_node_get_object(item);gtk_string_list_append(model,str(o,"name"));g_ptr_array_add(f->values,g_strdup(str(o,"id")));if(existing&&!strcmp(initial,str(o,"id")))selected=f->values->len-1;}}
-    }else{gboolean matched=FALSE;char**options=g_strsplit(spec->options,"|",-1);for(guint i=0;options[i];i++){char*t=!strcmp(spec->key,"auth")&&!strcmp(options[i],"token")?g_strdup("OpenPGP security key"):!strcmp(spec->key,"vault_mode")&&!strcmp(options[i],"none")?g_strdup("Selected files"):choice_label(options[i]);gtk_string_list_append(model,t);g_free(t);g_ptr_array_add(f->values,g_strdup(options[i]));if(existing&&!strcmp(initial,options[i])){selected=i;matched=TRUE;}}g_strfreev(options);if(!strcmp(kind,"schedule")&&existing&&*initial&&!matched){char*t=g_strdup_printf("Custom: %s",initial);gtk_string_list_append(model,t);g_free(t);g_ptr_array_add(f->values,g_strdup(initial));selected=f->values->len-1;}}
+    }else{gboolean matched=FALSE;char**options=g_strsplit(spec->options,"|",-1);for(guint i=0;options[i];i++){char*t=field_choice_label(spec,options[i]);gtk_string_list_append(model,t);g_free(t);g_ptr_array_add(f->values,g_strdup(options[i]));if(existing&&!strcmp(initial,options[i])){selected=i;matched=TRUE;}}g_strfreev(options);if(!strcmp(kind,"schedule")&&existing&&*initial&&!matched){char*t=g_strdup_printf("Custom: %s",initial);gtk_string_list_append(model,t);g_free(t);g_ptr_array_add(f->values,g_strdup(initial));selected=f->values->len-1;}}
     f->widget=gtk_drop_down_new(G_LIST_MODEL(model),NULL);gtk_drop_down_set_selected(GTK_DROP_DOWN(f->widget),selected);gtk_box_append(row,f->widget);
   }else if(!strcmp(kind,"number")||!strcmp(kind,"integer")){
     f->widget=gtk_spin_button_new_with_range(!strcmp(kind,"number")?0.001:0,100000000, !strcmp(kind,"number")?0.1:1);gtk_spin_button_set_digits(GTK_SPIN_BUTTON(f->widget),!strcmp(kind,"number")?3:0);gtk_spin_button_set_value(GTK_SPIN_BUTTON(f->widget),g_ascii_strtod(initial,NULL));gtk_box_append(row,f->widget);
@@ -2070,6 +2075,7 @@ static const char *destination_setup_error(JsonObject*params,JsonObject*original
 }
 static JsonObject *form_parameters(Form*f,gboolean*accepted){
   JsonObject*params=copy_object(f->base);gboolean valid=TRUE;
+  gboolean backup_plan=!strcmp(f->operation,"backup.save");
   for(guint i=0;i<f->fields->len;i++){
     Field*field=g_ptr_array_index(f->fields,i);const Spec*s=field->spec;JsonNode*n=json_node_new(JSON_NODE_VALUE);
     if(s->key[0]=='_'){json_node_free(n);continue;}
@@ -2086,9 +2092,12 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
       }else json_node_free(n);
       g_free(value);continue;
     }
-    if(!gtk_widget_get_visible(field->row)&&!(field->context_visible&&!strcmp(f->operation,"backup.save"))){
+    /* Collapsing Advanced options is only a display change for a backup plan. */
+    if(!gtk_widget_get_visible(field->row)&&!(backup_plan&&field->context_visible)){
       json_node_free(n);
-      if (!field->context_visible && paired_close_event(s->key))
+      if (backup_plan&&!strcmp(s->key,"vault_id"))
+        json_object_set_string_member(params,"vault_id","");
+      else if (!field->context_visible && paired_close_event(s->key))
         json_object_set_boolean_member(params, s->key, FALSE);
       else if(field->context_visible&&advanced_field(f->operation,s->key))set_nested(params,s->key,hidden_advanced_value(f,s));
       continue;
@@ -2277,7 +2286,13 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
   if(f->automatic&&app->pending_unlocks&&!g_queue_is_empty(app->pending_unlocks)){char *remaining=g_strdup_printf("%u more vault%s waiting to unlock",g_queue_get_length(app->pending_unlocks),g_queue_get_length(app->pending_unlocks)==1?"":"s");append_text(root,remaining,"dim-label");g_free(remaining);}
   const Spec*spec=specifications(operation);gboolean has_advanced=FALSE;
   for(guint i=0;spec[i].key;i++)if(advanced_field(operation,spec[i].key))has_advanced=TRUE;
-  if(has_advanced){f->advanced=GTK_CHECK_BUTTON(gtk_check_button_new_with_mnemonic("_Advanced options"));gtk_widget_set_tooltip_text(GTK_WIDGET(f->advanced),"Show optional technical settings. Basic mode uses defaults for new items and keeps saved settings when editing.");gtk_box_append(root,GTK_WIDGET(f->advanced));g_signal_connect(f->advanced,"notify::active",G_CALLBACK(update_form_visibility),f);}
+  if(has_advanced){
+    f->advanced=GTK_CHECK_BUTTON(gtk_check_button_new_with_mnemonic("_Advanced options"));
+    gtk_widget_set_tooltip_text(GTK_WIDGET(f->advanced),!strcmp(operation,"backup.save")?
+      "Show or hide optional settings. Your choices are kept.":
+      "Show optional technical settings. Basic mode uses defaults for new items and keeps saved settings when editing.");
+    gtk_box_append(root,GTK_WIDGET(f->advanced));g_signal_connect(f->advanced,"notify::active",G_CALLBACK(update_form_visibility),f);
+  }
   GtkWidget*scroll=gtk_scrolled_window_new();gtk_widget_set_vexpand(scroll,!compact);gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll),TRUE);gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),compact?500:560);GtkBox*content=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,18));margin(GTK_WIDGET(content),6);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),GTK_WIDGET(content));gtk_box_append(root,scroll);f->content=GTK_WIDGET(content);f->scroll=scroll;f->compact=compact;
   if(creating||!strcmp(operation,"vault.open")){
     f->swap_review=gtk_box_new(GTK_ORIENTATION_VERTICAL,6);

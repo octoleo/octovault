@@ -181,14 +181,15 @@ ov_event_queue_plan() {
 }
 
 ov_event_retry_plan() (
-    local id=$1 record=$2 marker=$3 vault OV_RECORD
+    local id=$1 record=$2 marker=$3 vault state OV_RECORD
     # priority-close can replace a marker while systemd accepts the start.
     exec 3< "$marker" || return 1
-    if [[ $(jq -r '.vault_mode // "none"' <<<"$record") == open-files ]]; then
+    state=$(ov_backup_required_vault_state "$record") || return 1
+    if [[ -n $state ]]; then
         vault=$(jq -r '.vault_id // empty' <<<"$record")
         [[ $vault =~ ^[a-zA-Z0-9_-]{1,64}$ && -f $OV_ROOT/vaults/$vault.json ]] || return 0
         ov_load vaults "$vault"
-        ov_vault_is_exposed "$OV_RECORD" || return 0
+        ov_backup_vault_state_matches "$OV_RECORD" "$state" || return 0
     fi
     ov_event_queue_plan "$id" "$record" || return 0
     # Hold the publisher's directory lock only for the identity check and unlink.
@@ -198,17 +199,19 @@ ov_event_retry_plan() (
 )
 
 ov_event_vault_transition() {
-    local event=$1 vault=$2 record trigger id records marker
-    [[ "$event" == vault-open || "$event" == vault-close ]] || return 1
-    if [[ $event == vault-open ]]; then ov_event_forget_vault "$vault" || return 1; fi
+    local event=$1 vault=$2 record trigger id records marker state
+    case $event in
+        vault-open) state=open; ov_event_forget_vault "$vault" || return 1 ;;
+        vault-close) state=closed ;;
+        *) return 1 ;;
+    esac
     records=$(ov_event_records plans) || return 1
     while IFS= read -r record; do
         [[ -n "$record" && $(jq -r '.vault_id // ""' <<<"$record") == "$vault" ]] || continue
         trigger=$(jq -r '.trigger // "manual"' <<<"$record")
         id=$(jq -er '.id' <<<"$record") || continue; ov_id "$id"
         marker="$OV_ROOT/events/interrupted-$id.json"
-        if [[ $event == vault-open && -f $marker && ! -L $marker ]] &&
-            [[ $trigger == "$event" || $(jq -r '.vault_mode' <<<"$record") == open-files ]]; then
+        if [[ -f $marker && ! -L $marker && $(ov_backup_required_vault_state "$record") == "$state" ]]; then
             ov_event_retry_plan "$id" "$record" "$marker" || true
         elif [[ $trigger == "$event" ]]; then
             ov_event_queue_plan "$id" "$record" || true

@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source lib/octovault/common.sh
 source lib/octovault/vault.sh
+source lib/octovault/backup.sh
 source lib/octovault/events.sh
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
