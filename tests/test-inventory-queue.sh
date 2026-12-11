@@ -12,6 +12,10 @@ work=$(dirname -- "$0")
 request=$(cat)
 operation=$(jq -r .op <<< "$request")
 case "$operation" in
+    repository.check)
+        : > "$work/check-started"
+        until [[ -e $work/release-check ]]; do sleep .01; done
+        ;;
     backup.run)
         : > "$work/backup-started"
         until [[ -e $work/release-backup ]]; do sleep .01; done

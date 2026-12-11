@@ -8,11 +8,68 @@ OV_RESTORE_TARGET_HELPER=/usr/libexec/octovault/restore-target
 OV_RESTORE_TARGET=
 OV_BACKUP_GUARDED_PID=
 OV_BACKUP_DIRECT=false
+OV_REPOSITORY_LOCK_FDS=()
 
 # shellcheck source=lib/octovault/restore.sh
 source "${BASH_SOURCE[0]%/*}/restore.sh"
 # shellcheck source=lib/octovault/recovery-list.sh
 source "${BASH_SOURCE[0]%/*}/recovery-list.sh"
+
+# A saved registration and its aliases have the same Restic config ID.
+# Backups, including systemd plans, take a shared lock. Only Check needs
+# exclusivity. Restic still takes its own repository locks for external clients.
+ov_repository_job_keys() {
+    local id target='' key
+    local -a keys=()
+    case $OV_OP in
+        backup.run|event.handle)
+            if [[ $OV_OP == event.handle && $(ov_param event) != timer ]]; then return 0; fi
+            ov_load plans "$(ov_require id)"
+            ov_scope_require_record "$OV_RECORD"
+            id=$(jq -er .repository_id <<<"$OV_RECORD") || ov_fail invalid_state 'The plan is missing its repository.'
+            ;;
+        repository.copy) id=$(ov_require id); target=$(ov_require target_id) ;;
+        repository.check|repository.snapshots|repository.stats|repository.files|repository.find|repository.diff|repository.restore|repository.forget|repository.prune|repository.password|repository.remove)
+            id=$(ov_require id) ;;
+        *) return 0 ;;
+    esac
+    for id in "$id" "$target"; do
+        [[ -n $id ]] || continue
+        ov_load repositories "$id"
+        ov_scope_require_record "$OV_RECORD"
+        key=$(jq -r '.repository_id // empty' <<<"$OV_RECORD")
+        [[ $key =~ ^[0-9a-fA-F]{64}$ ]] || ov_fail invalid_state 'The saved Restic repository identity is invalid.'
+        keys+=("${key,,}")
+    done
+    printf '%s\n' "${keys[@]}"
+}
+
+ov_repository_job_locks() {
+    local directory="${OV_RUNTIME_ROOT:-/run/octovault}/repository-locks" key fd mode=-s detail
+    OV_REPOSITORY_LOCK_KEYS=$(ov_repository_job_keys) || { printf '%s\n' "$OV_REPOSITORY_LOCK_KEYS"; exit 1; }
+    [[ -n $OV_REPOSITORY_LOCK_KEYS ]] || return 0
+    install -d -m 0700 -- "$directory" || ov_fail storage_error 'Cannot prepare repository coordination.'
+    detail='Waiting for the check on this repository to finish.'
+    if [[ $OV_OP == repository.check ]]; then
+        mode=-x; detail='Waiting for another operation using this repository to finish.'
+    fi
+    while read -r key; do
+        exec {fd}>"$directory/$key.lock" || ov_fail storage_error 'Cannot open the repository lock.'
+        OV_REPOSITORY_LOCK_FDS+=("$fd")
+        if ! flock -n "$mode" "$fd"; then
+            ov_progress waiting_repository "$detail" -1
+            flock "$mode" "$fd" || ov_fail busy 'Could not acquire the repository lock.'
+        fi
+    done < <(sort -u <<<"$OV_REPOSITORY_LOCK_KEYS")
+}
+
+ov_repository_verify_job_locks() {
+    local current
+    [[ -n $OV_REPOSITORY_LOCK_KEYS ]] || return 0
+    current=$(ov_repository_job_keys) || { printf '%s\n' "$current"; exit 1; }
+    [[ $current == "$OV_REPOSITORY_LOCK_KEYS" ]] ||
+        ov_fail repository_changed 'The saved operation changed repositories while it was queued. Submit it again.'
+}
 
 # This PID is the backup engine (or runuser, which forwards TERM and reaps the
 # personal engine). Keep it in the worker's process group for daemon shutdown.
@@ -64,7 +121,9 @@ ov_backup_workspace() {
         OV_BACKUP_IO=$(mktemp -d "$base/job.XXXXXXXX")
         chmod 0711 "$OV_BACKUP_IO"
     fi
-    trap ov_backup_cleanup EXIT
+    # The production worker also finishes Activity before removing diagnostic
+    # state. Standalone adapter callers still own cleanup of their workspace.
+    if ! declare -F ov_worker_exit >/dev/null; then trap ov_backup_cleanup EXIT; fi
 }
 
 ov_backup_use_record() {
@@ -85,6 +144,10 @@ ov_backup_require_record() {
 ov_backup_process() ( ov_backup_child "$@"; )
 
 ov_backup_child() {
+    local lock_fd
+    # Only the supervising worker needs the locks. In particular a surviving
+    # SSH transport must not retain a lock after Check or a backup finishes.
+    for lock_fd in "${OV_REPOSITORY_LOCK_FDS[@]}"; do exec {lock_fd}>&-; done
     local item path descriptor name owner_user=$OV_USER owner_home=$OV_HOME owner_uid=$OV_UID
     local target_helper=$OV_RESTORE_TARGET_HELPER
     if [[ ${OV_BACKUP_SCOPE:-system} == personal ]]; then
@@ -361,8 +424,16 @@ ov_backup_execute() {
         done <"$OV_BACKUP_TMP/progress"
     ) &
     parser=$!
-    ov_progress "$stage" 'Starting the backup engine.' 0
-    if [[ $stage == backup && -n ${OV_BACKUP_REQUIRED_STATE:-} ]]; then
+    if [[ $stage == check ]]; then
+        if [[ $(ov_param read_data false) == true ]]; then
+            ov_progress check 'Verifying repository structure and stored data' -1
+        else
+            ov_progress check 'Verifying repository structure' -1
+        fi
+    else
+        ov_progress "$stage" 'Starting the backup engine.' 0
+    fi
+    if [[ -n ${OV_BACKUP_REQUIRED_STATE:-} && ( $stage == backup || $stage == check ) ]]; then
         ov_backup_guarded_restic "$parser" "$@" || result=$?
     else
         ov_backup_restic_process "$@" >"$OV_BACKUP_TMP/progress" 2>"$OV_BACKUP_TMP/errors" || result=$?
@@ -617,8 +688,32 @@ ov_repository_recovery() {
     ov_ok "$result"
 }
 
+# A local repository can be reached through any bind mount of an open Tomb.
+# Use the mounted filesystem's device, then reuse the backup adapter's existing
+# state-transition handshake so manual and policy closes can stop its reader.
+ov_check_local_vault() {
+    local path=$1 device file vault mountpoint
+    [[ $path == /* && -d $path ]] || return 0
+    device=$(stat -Lc %d -- "$path") || ov_fail destination_unavailable 'The local repository is unavailable.'
+    for file in "$OV_ROOT/vaults/"*.json; do
+        [[ -f $file && ! -L $file ]] || continue
+        vault=$(jq -ce 'select(.schema_version == 1)' "$file") || continue
+        mountpoint=$(ov_vault_active_mount "$vault") || continue
+        [[ -n $mountpoint && $(stat -Lc %d -- "$mountpoint" 2>/dev/null) == "$device" ]] || continue
+        ov_vault_is_open "$vault" || continue
+        ov_progress check_preparing 'Preparing to check the repository inside its open vault.' -1
+        ov_resource_lock "$(jq -er .file <<<"$vault")" 300
+        ov_vault_is_open "$vault" && [[ $(stat -Lc %d -- "$path" 2>/dev/null) == "$device" ]] ||
+            ov_fail vault_state_changed 'The repository vault closed before the check could start.'
+        OV_BACKUP_VAULT_RECORD=$vault
+        OV_BACKUP_REQUIRED_STATE=open
+        return 0
+    done
+}
+
 ov_repository_action() {
     local action=$1 record=$2 snapshot path value key new_password new_credential id result dry_run
+    local OV_BACKUP_VAULT_RECORD='' OV_BACKUP_REQUIRED_STATE='' OV_BACKUP_INTERRUPTED=false
     local -a args=()
     if [[ $action == restore-options ]]; then
         ov_backup_require_tools
@@ -635,6 +730,7 @@ ov_repository_action() {
         snapshots) args=(snapshots) ;;
         stats) args=(stats --mode raw-data) ;;
         check)
+            ov_check_local_vault "$OV_RESTIC_REPOSITORY"
             args=(check)
             [[ $(ov_param read_data false) != true ]] || args+=(--read-data)
             ;;
@@ -684,8 +780,12 @@ ov_repository_action() {
     esac
     ov_backup_execute "$action" "${args[@]}" || :
     if [[ $action == check ]]; then
-        record=$(jq --arg checked "$(ov_now)" --argjson read_data "$(ov_param read_data false)" --argjson status "$OV_RESTIC_STATUS" '.last_check={at:$checked,read_data:$read_data,successful:($status == 0)}' <<<"$record")
+        ov_resource_unlock
+        id=$(jq -er .id <<<"$record")
+        ov_load repositories "$id"
+        record=$(jq --arg checked "$(ov_now)" --argjson read_data "$(ov_param read_data false)" --argjson status "$OV_RESTIC_STATUS" '.last_check={at:$checked,read_data:$read_data,successful:($status == 0)}' <<<"$OV_RECORD")
         ov_backup_save_record repositories "$(jq -r .id <<<"$record")" "$record"
+        [[ $OV_BACKUP_INTERRUPTED != true ]] || ov_fail vault_state_changed 'Repository check stopped because its vault is closing.'
     fi
     ov_backup_check_result
     if [[ $action == password ]]; then

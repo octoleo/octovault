@@ -110,6 +110,7 @@ static void cleanup(void)
     release("release-reader-shutdown");
     release("release-unlock");
     release("release-close");
+    release("release-check");
     gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
     gboolean finished = FALSE;
     while (!finished && g_get_monotonic_time() < deadline) {
@@ -145,7 +146,7 @@ static void cleanup(void)
 int main(void)
 {
     int result = 0;
-    gchar *ids[29] = { NULL };
+    gchar *ids[31] = { NULL };
     gchar *rejected = NULL;
     const gchar *inventories[] = { "vault.list", "destination.list", "repository.list", "backup.list" };
     jobs = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, job_free);
@@ -157,6 +158,10 @@ int main(void)
     }
     rejected = submit("backup.save");
     CHECK(!rejected && submission_error && g_str_has_prefix(submission_error, OV_INTERFACE ".Busy:"), "seventeenth ordinary operation refused");
+    ids[29] = submit("repository.check");
+    CHECK(ids[29] && wait_marker("check-started"), "check starts independently of the ordinary queue");
+    ids[30] = submit("repository.check");
+    CHECK(ids[30] && g_str_equal(((Job *)g_hash_table_lookup(jobs, ids[30]))->state, "queued"), "next check waits for the check worker");
     for (guint i = 0; i < 4; i++) {
         ids[16 + i] = submit(inventories[i]);
         CHECK(ids[16 + i], "inventory admitted while all sixteen ordinary slots are occupied");
@@ -181,6 +186,10 @@ int main(void)
         CHECK(wait_finished(g_hash_table_lookup(jobs, ids[i]), 5), "ordinary operations complete after backup");
     }
     CHECK(!marker("premature-operation") && !marker("overlapping-writes"), "mutations never overlap");
+    CHECK(g_str_equal(((Job *)g_hash_table_lookup(jobs, ids[29]))->state, "running"), "ordinary work finished while check continued");
+    release("release-check");
+    CHECK(wait_finished(g_hash_table_lookup(jobs, ids[29]), 5) &&
+          wait_finished(g_hash_table_lookup(jobs, ids[30]), 5), "check queue drains after its worker finishes");
     /* A live vault reader may hold files inside the mount. A security close
      * must await its exit, and no new readers may slip in while closing. */
     remove_marker("release-inventory");

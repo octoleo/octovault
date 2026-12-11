@@ -35,8 +35,18 @@ static void remember_shared_unlock(Form *form,JsonObject *params){
 static void run_form_operation(Form *form,JsonObject *params,const char *operation){
   form->submitted=TRUE;gtk_label_set_text(form->error,"");
   if(!strcmp(operation,"vault.open")&&!json_object_has_member(params,"fido2_pin"))remember_shared_unlock(form,params);
-  Operation *job=start_operation(form->app,operation,params,!strcmp(operation,"vault.update")&&!strcmp(form->operation,"ui.fido-enroll")?"Register FIDO2 security key":gtk_window_get_title(form->window),-1,form->acknowledge);
-  if(job){
+  const char *title=gtk_window_get_title(form->window);
+  g_autofree char *check_title=NULL;
+  if(!strcmp(operation,"repository.check")){
+    const char *name=str(form->original,"name");
+    const char *mode=boolean(params,"read_data")?"Full data check":"Repository structure check";
+    check_title=g_strdup_printf("%s · %s",mode,*name?name:str(params,"id"));
+    title=check_title;
+  }else if(!strcmp(operation,"vault.update")&&!strcmp(form->operation,"ui.fido-enroll")){
+    title="Register FIDO2 security key";
+  }
+  Operation *job=start_operation(form->app,operation,params,title,-1,form->acknowledge);
+  if(job&&!check_title){
     job->setup_window=g_object_ref(form->window);clear_form_secrets(form);gtk_widget_set_visible(GTK_WIDGET(form->window),FALSE);
   }else{clear_form_secrets(form);gtk_window_destroy(form->window);}
 }
