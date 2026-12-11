@@ -34,7 +34,7 @@ static void usage(void)
          "Usage: octovault [--json] [--system] GROUP ACTION [--option VALUE ...]\n"
          "       octovault [--json] request [FILE|-]\n"
          "       octovault [--json] job get|cancel ID\n\n"
-         "Groups: vault, migration, destination, repository, backup, schedule, event, system, diagnostic, access\n"
+         "Groups: vault, migration, destination, repository, backup, schedule, event, system, diagnostic, activity, access\n"
          "Use --id ID to select a registered item. Use --size-gb 10 for vault capacity.\n"
          "Create with --directory FOLDER and --name NAME; a new encrypted key is managed automatically.\n"
          "Use --use-existing-key --key-file FILE to reuse a key or protected carrier.\n"
@@ -172,11 +172,11 @@ static gchar *make_request(int argc, char **argv, GError **error)
         return read_request(argc == 2 ? argv[1] : "-", error);
     }
     if (argc < 2) { g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Specify a group and action; see --help."); return NULL; }
-    const gchar *groups[] = { "vault", "migration", "destination", "repository", "backup", "schedule", "event", "system", "diagnostic", "access", NULL };
+    const gchar *groups[] = { "vault", "migration", "destination", "repository", "backup", "schedule", "event", "system", "diagnostic", "activity", "access", NULL };
     if (!in_list(argv[0], groups)) { g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Unknown operation group."); return NULL; }
     JsonObject *params = json_object_new();
     const gchar *boolean_keys[] = { "confirmed", "force", "force_close", "read_data", "dry_run", "one_file_system", "on_battery", "metered", "use_existing_key", "require_token", NULL };
-    const gchar *number_keys[] = { "size_gb", "port", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "boot_delay_sec", "idle_sec", "idle_seconds", "upload_limit", "download_limit", "duration_seconds", "page_size", "offset", NULL };
+    const gchar *number_keys[] = { "size_gb", "port", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "boot_delay_sec", "idle_sec", "idle_seconds", "upload_limit", "download_limit", "duration_seconds", "page_size", "offset", "limit", NULL };
     const gchar *array_keys[] = { "sources", "excludes", "include", "literal_paths", "close_on", "close_apps", NULL };
     for (int i = 2; i < argc; i++) {
         if (!g_str_has_prefix(argv[i], "--") || strchr(argv[i], '=')) {
@@ -541,7 +541,7 @@ static gboolean dashboard_read(const gchar *request)
 {
     const gchar * const reads[] = { "vault.list", "vault.get", "destination.list", "destination.get",
         "repository.list", "repository.get", "backup.list", "backup.get", "backup.history", "migration.list",
-        "diagnostic.list", "diagnostic.get", "system.info", "system.secure-swap-status", NULL };
+        "diagnostic.list", "diagnostic.get", "activity.list", "activity.archives", "activity.read", "system.info", "system.secure-swap-status", NULL };
     g_autoptr(CommandParser) parser = json_parser_new();
     return json_parser_load_from_data(parser, request, -1, NULL) &&
         in_list(string_field(json_node_get_object(json_parser_get_root(parser)), "op"), reads);

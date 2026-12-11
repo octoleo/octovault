@@ -3,11 +3,35 @@
 set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
-unset BASH_ENV ENV CDPATH GLOBIGNORE OV_FIDO_FD OV_SECRET_FD OV_OLD_SECRET_FD OV_OLD_KEY_PATH OV_RESOURCE_FD OV_LOCK_FD OV_BACKUP_LOCK_FD OV_ERROR_FILE OV_STAGE OV_RETAINED_PATHS OV_USER_ENV OV_EXECUTION_SCOPE OV_BACKUP_SCOPE OV_BACKUP_IO OV_BACKUP_TMP OV_BACKUP_WORKSPACE_SCOPE OV_ACCESS_FILE OV_CLOSE_EVENT OV_EVENT_APPS_PREPARED OV_LIFECYCLE_DIR
+unset BASH_ENV ENV CDPATH GLOBIGNORE OV_FIDO_FD OV_SECRET_FD OV_OLD_SECRET_FD OV_OLD_KEY_PATH OV_RESOURCE_FD OV_LOCK_FD OV_BACKUP_LOCK_FD OV_ERROR_FILE OV_STAGE OV_RETAINED_PATHS OV_USER_ENV OV_EXECUTION_SCOPE OV_BACKUP_SCOPE OV_BACKUP_IO OV_BACKUP_TMP OV_BACKUP_WORKSPACE_SCOPE OV_ACCESS_FILE OV_CLOSE_EVENT OV_EVENT_APPS_PREPARED OV_LIFECYCLE_DIR OV_ACTIVITY_ID OV_ACTIVITY_STARTED OV_ACTIVITY_OWNER_PID
 cd /
 readonly OV_LIB=/usr/lib/octovault
 source "$OV_LIB/common.sh"
-trap 'ov_secret_close; ov_resource_unlock; if declare -F ov_vault_cleanup >/dev/null; then ov_vault_cleanup; fi; ov_error_cleanup' EXIT
+source "$OV_LIB/activity.sh"
+ov_worker_start_activity() {
+    OV_ACTIVITY_OWNER_PID=$BASHPID
+    # Bash can report the preceding command's status from EXIT after SIGTERM.
+    # Supply the signal status explicitly so a cancelled worker isn't marked successful.
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    ov_activity_start >/dev/null || printf '%s\n' 'OctoVault could not record the start of this operation.' >&2
+}
+ov_worker_exit() {
+    local status=$1
+    if [[ ${OV_ACTIVITY_OWNER_PID:-} == "$BASHPID" && -n ${OV_ACTIVITY_ID:-} ]]; then
+        # Keep the typed diagnostic available until the lifecycle entry is finished.
+        (ov_activity_finish "$status") >/dev/null || printf '%s\n' 'OctoVault could not record the outcome of this operation.' >&2
+    fi
+    if declare -F ov_backup_cleanup >/dev/null; then
+        ov_backup_cleanup
+    else
+        ov_secret_close
+        ov_resource_unlock
+        if declare -F ov_vault_cleanup >/dev/null; then ov_vault_cleanup; fi
+        ov_error_cleanup
+    fi
+}
+trap 'ov_worker_exit "$?"' EXIT
 trap 'ov_abort' ERR
 ov_init "${1-}"
 ov_error_init
@@ -31,7 +55,18 @@ case $OV_OP in
     task.vault-open) OV_OP=vault.open; task_collection=vaults; OV_STANDALONE_OPEN=1 ;;
     task.backup-run) OV_OP=backup.run; task_collection=plans ;;
 esac
+case $OV_OP in
+    activity.*) ov_activity_dispatch && exit 0; exit 1 ;;
+    vault.create|vault.import|vault.update|vault.rename|vault.open|vault.close|vault.remove|vault.resize|vault.passwd|vault.setkey|vault.key-export|vault.index|\
+    migration.add|migration.recover|destination.save|destination.remove|destination.test|\
+    repository.create|repository.import|repository.remove|repository.check|repository.recovery|repository.restore|repository.forget|repository.prune|repository.copy|repository.password|\
+    backup.save|backup.remove|backup.run|schedule.sync|system.secure-swap-enable|system.secure-swap-undo)
+        ov_worker_start_activity ;;
+esac
+source "$OV_LIB/backup.sh"
+ov_repository_job_locks
 ov_operation_lock "$OV_OP"
+ov_repository_verify_job_locks
 source "$OV_LIB/secure-swap-devices.sh"
 source "$OV_LIB/secure-swap-support.sh"
 source "$OV_LIB/secure-swap.sh"
@@ -40,7 +75,7 @@ source "$OV_LIB/vault.sh"
 # remain available if a drive disappears during a rename. Close-triggered
 # backups queue separate jobs, which finish the rename before reading a plan.
 case "$OV_OP" in
-    vault.list|destination.list|repository.list|backup.list|diagnostic.*|vault.close|system.secure-swap-*) ;;
+    vault.list|destination.list|repository.list|repository.check|backup.list|diagnostic.*|vault.close|system.secure-swap-*) ;;
     event.handle|event.session)
         case "$(ov_param event)" in
             screen-lock|logout|sleep|shutdown) ;;
@@ -73,7 +108,6 @@ case "$OV_OP" in
 esac
 unset session
 unset request
-source "$OV_LIB/backup.sh"
 source "$OV_LIB/events.sh"
 case "$OV_OP" in
     vault.*|migration.*) ov_vault_dispatch ;;

@@ -1,3 +1,11 @@
+octovault (1.5.3) unstable; urgency=medium
+
+  * Check backup repositories in the background and show check progress.
+  * Collapse vault details on the dashboard.
+  * Keep encrypted activity history with automatic and manual archiving.
+
+ -- Vast Development Method <octoleo@users.noreply.github.com>  Fri, 11 Dec 2026 16:34:00 +0200
+
 octovault (1.5.2) unstable; urgency=medium
 
   * Run backups of the selected files and folders when a linked vault opens

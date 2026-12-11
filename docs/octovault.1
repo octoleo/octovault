@@ -1,4 +1,4 @@
-.TH OCTOVAULT 1 "December 2026" "OctoVault 1.5.2" "User Commands"
+.TH OCTOVAULT 1 "December 2026" "OctoVault 1.5.3" "User Commands"
 .SH NAME
 octovault \- manage encrypted local vaults and independent backups
 .SH SYNOPSIS
@@ -55,6 +55,12 @@ sync.
 .TP
 .B diagnostic
 list and get. Private failure summaries are scoped to your account.
+.TP
+.B activity
+list shows recent operations, newest first. archives lists earlier logs.
+Use archive to move completed entries into an archive or read --id ID to
+open one. The current log rotates automatically at 100 completed entries.
+Running operations stay in the current log.
 .SH AUTHORIZATION
 The application lock protects saved inventory, diagnostics, and management.
 New and upgraded accounts use the native administrator prompt by default.
@@ -241,6 +247,9 @@ names and numeric user IDs. Manage grants through access grant or access revoke.
 .TP
 .B /var/lib/octovault/users/UID
 Root-owned account state and encrypted credentials. Retained on package removal.
+.TP
+.B /var/lib/octovault/users/UID/activity
+Current and archived operation summaries encrypted using systemd credentials.
 .TP
 .B /var/lib/octovault/users/UID/diagnostics
 The most recent 100 private failure summaries. Read them with diagnostic list

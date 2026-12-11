@@ -29,14 +29,14 @@ Download the `.deb` and checksum manifest matching **your Ubuntu release and CPU
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu24.04
-sudo apt install ./octovault_1.5.2_ubuntu24.04_amd64.deb
+sudo apt install ./octovault_1.5.3_ubuntu24.04_amd64.deb
 ```
 
 **Ubuntu 26.04:**
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu26.04
-sudo apt install ./octovault_1.5.2_ubuntu26.04_amd64.deb
+sudo apt install ./octovault_1.5.3_ubuntu26.04_amd64.deb
 ```
 
 APT installs the required encryption, backup, desktop, and system-integration dependencies. The checksum detects damaged or changed downloads; it is not an independent publisher signature. A downloaded Debian package does not enroll the computer into an automatic update repository.
@@ -48,6 +48,8 @@ Launch **OctoVault** from GNOME, or run `octovault-gtk`. Run both interfaces as 
 ## Authorization and personal access
 
 On first launch after installation or upgrade, unlock OctoVault with the system administrator prompt. The locked window reveals no vaults, backups, or activity. Cancelling returns to that window. Choose **Lock application** to hide the dashboard again. Mounted vaults follow their own close policies.
+
+Dashboard vault cards start collapsed. Select a vault's heading to see its mounted paths and other details. Actions and warnings stay visible while collapsed, and each vault remembers its expanded state through dashboard refreshes until the application locks.
 
 Open **Settings → Application security…** to choose how this account enters OctoVault. The choices are administrator password (default), administrator password plus an OctoVault PIN, administrator password plus an enrolled FIDO2 security key, and opening without an application prompt. Each change requires fresh administrator approval. When adding a PIN or key, save the application recovery code somewhere accessible outside OctoVault. Replacing an existing factor requires that factor or its recovery code. An application security key is enrolled separately from any key used to decrypt a vault.
 
@@ -164,6 +166,8 @@ Select files or folders, restore a dated search result, or choose **Restore enti
 
 The repository menu also offers snapshot comparisons, storage statistics, integrity checks and retention previews. Unregistering a destination, repository or vault removes its OctoVault record and preserves the underlying data.
 
+Choose **Backups → Backup storage & recovery → Check…** to check a repository in the background. A normal check verifies repository structure. Select **Read and verify all stored data** for a full data check. The job row shows the repository, status and elapsed time and lets you cancel. You can continue using other vaults and repositories while a check runs.
+
 ## Command line
 
 ```bash
@@ -190,6 +194,8 @@ The CLI requests application authorization for inventory, diagnostics and config
 `access status` inspects the current connection, `access users` lists eligible local accounts, and `access list` lists personal grants. `access grant --user LOGIN` and `access revoke --user LOGIN` select an account by its actual login name and require fresh administrator approval. `access unlock` and `access lock` affect only the calling connection: a standalone `octovault access unlock` exits immediately and does not authorize later CLI invocations or the desktop application. Normally run the operation you need and let the CLI authorize its own connection.
 
 GUI and CLI share the same service, records, authorization checks, asynchronous jobs, and adapters. See `man octovault` for available groups. An error returns a nonzero status; cancellation requests stop the worker and its subprocesses while preserving recovery material.
+
+**Activity** keeps an encrypted history for each account and shows the newest operations first. It includes work performed while the dashboard was closed. Open an older archive in Activity, or archive completed entries manually. Completed entries also move into archives automatically. Current and archived entries use the installation's systemd credential encryption.
 
 Backend failures include the specific error and any recorded retained-file locations. Open **Technical details** or choose **Copy diagnostic report** in the error dialog. The most recent 100 private summaries remain available through **Activity → Saved diagnostic reports**, including after restarting the application. The CLI can also read them:
 

@@ -31,7 +31,7 @@ static const gchar *access_managed_operations[] = {
     "repository.create", "repository.import", "repository.check", "repository.restore", "repository.forget",
     "repository.prune", "repository.password", "repository.copy", "repository.remove", "repository.recovery",
     "repository.snapshots", "repository.restore-options", "repository.files", "repository.find", "repository.diff", "repository.stats",
-    "backup.save", "backup.run", "backup.remove", "schedule.sync", NULL
+    "backup.save", "backup.run", "backup.remove", "schedule.sync", "activity.archive", NULL
 };
 static const gchar *access_system_operations[] = {
     "system.secure-swap-enable", "system.secure-swap-undo", NULL
@@ -39,7 +39,7 @@ static const gchar *access_system_operations[] = {
 static const gchar *access_read_operations[] = {
     "vault.list", "vault.get", "vault.auth-check", "destination.list", "destination.get",
     "repository.list", "repository.get", "backup.list", "backup.get", "backup.history", "migration.list",
-    "diagnostic.list", "diagnostic.get", "system.info", "system.secure-swap-status", NULL
+    "diagnostic.list", "diagnostic.get", "activity.list", "activity.archives", "activity.read", "system.info", "system.secure-swap-status", NULL
 };
 static gboolean access_contains(const gchar *op, const gchar *const *list)
 {

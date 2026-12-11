@@ -307,6 +307,9 @@ ov_event_dispatch() {
         if ! ov_event_plan_allowed "$record"; then
             ov_ok '{"skipped":true,"reason":"power-or-network-policy"}'; return
         fi
+        if declare -F ov_worker_start_activity >/dev/null; then
+            OV_OP=backup.run ov_worker_start_activity
+        fi
         OV_OP=backup.run OV_PARAMS=$(jq -nc --arg id "$id" '{id:$id}') ov_backup_dispatch
         return
     fi

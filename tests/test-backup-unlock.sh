@@ -71,7 +71,7 @@ for id in desktop linked; do
         > "$work/state/vaults/$id.json"
 done
 jq -cn '{schema_version:1,id:"local",type:"local"}' > "$work/state/destinations/local.json"
-jq -cn '{schema_version:1,id:"repo",destination_id:"local",credential_id:"test",repository:"unused"}' > "$work/state/repositories/repo.json"
+jq -cn '{schema_version:1,id:"repo",destination_id:"local",credential_id:"test",repository:"unused",repository_id:("a"*64)}' > "$work/state/repositories/repo.json"
 touch "$work/mount/source"
 for id in independent guarded after-close open-files; do
     jq -cn --arg id "$id" --arg source "$work/source" --arg protected "$work/mount/source" \

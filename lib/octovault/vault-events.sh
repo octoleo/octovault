@@ -97,7 +97,12 @@ ov_event_run_close() (
     OV_PARAMS=$(jq -nc --arg id "$id" --argjson force "$force" '{id:$id,force:$force}')
     # A failed vault must not poison following operations' typed error reports.
     ov_error_init
-    trap 'if declare -F ov_vault_cleanup >/dev/null; then ov_vault_cleanup; fi; ov_error_cleanup' EXIT
+    if declare -F ov_worker_start_activity >/dev/null; then
+        trap 'ov_worker_exit "$?"' EXIT
+        ov_worker_start_activity
+    else
+        trap 'if declare -F ov_vault_cleanup >/dev/null; then ov_vault_cleanup; fi; ov_error_cleanup' EXIT
+    fi
     ov_vault_dispatch
 )
 

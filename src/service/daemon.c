@@ -426,6 +426,8 @@ static void start_job(Job *j)
         complete(j); return;
     }
     g_free(j->state); j->state = g_strdup("running");
+    g_free(j->stage); j->stage = g_strdup("starting");
+    g_free(j->message); j->message = g_strdup("Starting the operation");
     gchar uid[32]; g_snprintf(uid, sizeof(uid), "%u", j->uid);
     GSubprocessLauncher *launcher = g_subprocess_launcher_new(
         G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
@@ -464,6 +466,7 @@ static Job *next_job(guint32 uid)
         Job *j = value;
         if (j->uid != uid || terminal(j)) continue;
         if (j->inventory) { inventory_running = TRUE; continue; }
+        if (g_str_equal(j->op, "repository.check")) continue;
         if (g_str_equal(j->state, "running")) {
             if (running) return NULL;
             running = j;
@@ -483,6 +486,19 @@ static Job *next_job(guint32 uid)
 
 static void start_next(guint32 uid)
 {
+    if (shutting_down) return;
+    /* One check at a time per owner. Its worker coordinates with users of the
+     * same physical repository, including backups started directly by systemd. */
+    GHashTableIter iter; gpointer value;
+    Job *check = NULL;
+    g_hash_table_iter_init(&iter, jobs);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        Job *j = value;
+        if (j->uid != uid || terminal(j) || !g_str_equal(j->op, "repository.check")) continue;
+        if (g_str_equal(j->state, "running")) { check = NULL; break; }
+        if (!check || j->created < check->created) check = j;
+    }
+    if (check) start_job(check);
     Job *next;
     while (!shutting_down && (next = next_job(uid)) != NULL) start_job(next);
 }
@@ -593,7 +609,8 @@ static void classify_vault_job(Job *j)
 static gboolean inventory_read(const gchar *op)
 {
     return g_str_equal(op, "vault.list") || g_str_equal(op, "destination.list") ||
-        g_str_equal(op, "repository.list") || g_str_equal(op, "backup.list");
+        g_str_equal(op, "repository.list") || g_str_equal(op, "backup.list") ||
+        g_str_equal(op, "activity.list") || g_str_equal(op, "activity.archives") || g_str_equal(op, "activity.read");
 }
 
 static void submit_authorized(Pending *p)
@@ -609,7 +626,8 @@ static void submit_authorized(Pending *p)
         if (inventory && j->priority) {
             dbus_error(p, "Busy", "Vault locking is in progress. Refresh when it finishes."); return;
         }
-        if (j->inventory == inventory) count++;
+        if (j->inventory == inventory &&
+            g_str_equal(j->op, "repository.check") == g_str_equal(p->op, "repository.check")) count++;
     }
     if (count >= (inventory ? MAX_OWNER_INVENTORY_JOBS : MAX_OWNER_JOBS)) {
         dbus_error(p, "Busy", inventory ?
@@ -650,7 +668,10 @@ static void submit_authorized(Pending *p)
     j->policy_revision = p->policy_revision; j->sender_revision = p->sender_revision; j->session_revision = p->session_revision;
     j->request = g_steal_pointer(&p->request); j->state = g_strdup("queued"); j->inventory = inventory;
     classify_vault_job(j);
-    j->stage = g_strdup("queued"); j->message = g_strdup("Waiting to start"); j->percent = -1;
+    j->stage = g_strdup("queued");
+    j->message = g_strdup(g_str_equal(j->op, "repository.check") ?
+        "Queued for a repository check" : "Waiting to start");
+    j->percent = -1;
     j->created = g_get_monotonic_time(); j->created_at = g_get_real_time() / G_USEC_PER_SEC;
     j->output = g_string_new(NULL); j->errors = g_string_new(NULL);
     g_hash_table_insert(jobs, j->id, j);

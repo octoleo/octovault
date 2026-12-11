@@ -160,7 +160,11 @@ expect_error invalid_selection repository.restore "$(jq --arg path "$snapshot_so
 expect_error selection_required repository.restore "$(jq 'del(.restore_scope,.literal_paths)' <<<"$params")"
 [[ ! -e "$invalid_target" ]]
 
-assert_json "$(request repository.check "{\"id\":\"$repository_id\",\"read_data\":true}")" '.ok and .data.successful and .data.read_data'
+for read_data in false true; do
+    check_result=$(request repository.check "{\"id\":\"$repository_id\",\"read_data\":$read_data}" 2>"$TEST_ROOT/check-progress")
+    assert_json "$check_result" ".ok and .data.successful and .data.read_data == $read_data"
+    jq -se 'any(.[]; .stage == "check" and .percent == -1)' "$TEST_ROOT/check-progress" >/dev/null
+done
 assert_json "$(request repository.stats "{\"id\":\"$repository_id\"}")" '.ok and .data.total_size > 0'
 assert_json "$(request repository.forget "{\"id\":\"$repository_id\",\"keep_daily\":1}")" '.ok'
 expect_error retention_required repository.forget "{\"id\":\"$repository_id\",\"keep_daily\":0}"
@@ -184,7 +188,11 @@ new_password=$(jq -r .data.RESTIC_PASSWORD <<<"$recovery")
 assert_json "$(request repository.snapshots "{\"id\":\"$repository_id\"}")" '.ok and (.data | length == 1)'
 import_params=$(jq -n --arg did "$destination_id" '{name:"Imported independently",destination_id:$did,path:"repository"}')
 import_params=$(jq --argjson params "$import_params" '$params + {password:.data.RESTIC_PASSWORD}' <<<"$recovery")
-assert_json "$(request repository.import "$import_params")" '.ok'
+imported=$(request repository.import "$import_params")
+assert_json "$imported" '.ok'
+# shellcheck source=tests/repository-check-concurrency.sh
+source "$PROJECT_ROOT/tests/repository-check-concurrency.sh"
+test_repository_check_concurrency "$repository_id" "$copy_id" "$plan_id" "$(jq -er .data.id <<<"$imported")"
 assert_json "$(request backup.save "{\"id\":\"$plan_id\",\"retention\":{\"keep_daily\":1}}")" '.ok'
 printf 'Second revision\n' >>"$TEST_ROOT/source dir/document.txt"
 assert_json "$(request backup.run "{\"id\":\"$plan_id\"}")" '.ok and .data.retention.successful'

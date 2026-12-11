@@ -1266,15 +1266,53 @@ static void test_native_dashboard_lock(void)
     app.collections[0] = parse_json("[{\"id\":\"test-vault\",\"name\":\"Private location\"}]", NULL);
     app.shared_password = g_strdup("test-only-passphrase");
     g_ptr_array_add(app.activity, g_strdup("test-only-file-name"));
+    /* Read an archive in the Activity page, then revoke its authority while a refresh is pending. */
+    gtk_toggle_button_set_active(app.navigation[4], TRUE);
+    activity_select(&app, ACTIVITY_ARCHIVED, "archive-id", "2026-12-11T14:12:01Z", 0);
+    g_autoptr(JsonNode) entries = parse_json("[{\"operation\":\"repository.check\",\"status\":\"succeeded\","
+        "\"started_at\":\"2026-12-11T14:02:01Z\"},{\"operation\":\"vault.open\",\"status\":\"succeeded\","
+        "\"started_at\":\"2026-12-11T13:00:00Z\"}]", NULL);
+    Operation archive_read = {.app=&app, .activity_revision=app.activity_revision};
+    app.activity_request = &archive_read;
+    activity_loaded(&archive_read, entries, NULL);
+    g_autoptr(GString) activity_labels = g_string_new(NULL);
+    smoke_label_text(GTK_WIDGET(app.body), activity_labels);
+    const char *newest = strstr(activity_labels->str, "Repository check");
+    const char *older = strstr(activity_labels->str, "Vault open");
+    g_assert_nonnull(newest);
+    g_assert_nonnull(older);
+    g_assert_true(newest < older);
+    app.activity_request = &archive_read;
     GtkWindow *detail = GTK_WINDOW(gtk_window_new());
     gtk_window_set_transient_for(detail, app.window);
     gtk_window_present(detail);
+    Operation check={.app=&app,.op="repository.check",.title="Repository structure check · Private storage",.record_id="test-repo"};
+    app.repository_checks=g_list_prepend(NULL,&check);
+    show_job(&check);
+    g_assert_true(repository_check_pending(&app,"test-repo"));
+    g_assert_false(repository_check_pending(&app,"other-repo"));
+    g_assert_true(foreground_available(&app,"vault.open"));
+    GtkWidget *cancel=gtk_widget_get_last_child(gtk_widget_get_first_child(check.row));
+    g_signal_emit_by_name(cancel,"clicked");
+    Progress *late_progress=g_new0(Progress,1);
+    late_progress->bar=g_object_ref(check.progress);
+    late_progress->message=g_strdup("Waiting for repository");
+    show_progress(late_progress);
+    g_assert_true(g_atomic_int_get(&check.cancelled));
+    g_assert_cmpstr(gtk_progress_bar_get_text(check.progress),==,"Cancelling…");
     access_revoked(&app);
     g_assert_cmpstr(gtk_stack_get_visible_child_name(app.pages), ==, "locked");
     g_assert_cmpuint(app.content_generation, >, generation);
     g_assert_null(app.shared_password);
+    g_assert_null(app.repository_checks);
+    g_assert_null(gtk_widget_get_parent(check.row));
+    g_clear_object(&check.row);
     g_assert_null(app.vault_monitors);
     g_assert_cmpuint(app.activity->len, ==, 0);
+    g_assert_null(app.activity_records);
+    g_assert_null(app.activity_archive);
+    activity_loaded(&archive_read, entries, NULL);
+    g_assert_null(app.activity_records);
     g_assert_cmpuint(g_list_model_get_n_items(gtk_window_get_toplevels()), ==, 1);
     for (guint i = 0; i < G_N_ELEMENTS(app.collections); i++) {
         g_assert_null(app.collections[i]);
@@ -1398,6 +1436,7 @@ static void test_unlock_during_manual_backup(void)
     g_assert_false(foreground_available(&app,"backup.run"));
     g_assert_false(foreground_available(&app,"vault.rename"));
     app.active=&unlock;
+    g_assert_true(foreground_available(&app,"repository.check"));
     g_assert_false(foreground_available(&app,"vault.open"));
     g_assert_false(foreground_available(&app,"access.unlock"));
     g_assert_true(foreground_available(&app,"vault.close"));

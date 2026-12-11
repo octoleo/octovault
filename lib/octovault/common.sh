@@ -71,7 +71,7 @@ ov_ok() { jq -c '{ok:true,data:.}' <<<"${1:-null}"; }
 ov_progress() {
     local percent=${3:-0}
     OV_STAGE=$1
-    [[ $percent =~ ^[0-9]+([.][0-9]+)?$ ]] || percent=0
+    [[ $percent == -1 || $percent =~ ^[0-9]+([.][0-9]+)?$ ]] || percent=0
     jq -cn --arg stage "$1" --arg message "$2" --argjson percent "$percent" \
         '{stage:$stage,message:$message,percent:$percent}' >&2
 }
@@ -358,7 +358,7 @@ ov_operation_lock() {
     local operation=$1 transition_fd path
     OV_VAULT_INVENTORY_BUSY=false
     case "$operation" in
-        destination.list|repository.list|backup.list|system.secure-swap-status|system.secure-swap-enable|system.secure-swap-undo) return ;;
+        destination.list|repository.list|repository.check|backup.list|system.secure-swap-status|system.secure-swap-enable|system.secure-swap-undo) return ;;
         event.handle|event.session) operation+=".$(ov_param event)" ;;
     esac
 
