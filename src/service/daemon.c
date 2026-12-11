@@ -486,12 +486,13 @@ static Job *next_job(guint32 uid)
 
 static void start_next(guint32 uid)
 {
+    if (shutting_down) return;
     /* One check at a time per owner. Its worker coordinates with users of the
      * same physical repository, including backups started directly by systemd. */
     GHashTableIter iter; gpointer value;
     Job *check = NULL;
     g_hash_table_iter_init(&iter, jobs);
-    while (!shutting_down && g_hash_table_iter_next(&iter, NULL, &value)) {
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
         Job *j = value;
         if (j->uid != uid || terminal(j) || !g_str_equal(j->op, "repository.check")) continue;
         if (g_str_equal(j->state, "running")) { check = NULL; break; }
