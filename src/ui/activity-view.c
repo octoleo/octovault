@@ -112,17 +112,47 @@ static GtkWidget *activity_button(GtkBox *box, const char *text, GCallback callb
   return button;
 }
 
+static const char *activity_resource(App *app, JsonObject *entry)
+{
+  const char *id=str(entry,"resource_id"), *operation=str(entry,"operation");
+  if(!*id)return "";
+  for(guint group=0;group<G_N_ELEMENTS(collection_names);group++){
+    const char *prefix=collection_names[group];
+    if(!(group==0 && g_str_has_prefix(operation,"migration.")) &&
+        !(g_str_has_prefix(operation,prefix) && operation[strlen(prefix)]=='.'))continue;
+    JsonNode *records=app->collections[group];
+    if(!records || !JSON_NODE_HOLDS_ARRAY(records))break;
+    JsonArray *rows=json_node_get_array(records);
+    for(guint i=0;i<json_array_get_length(rows);i++){
+      JsonNode *row=json_array_get_element(rows,i);
+      if(!JSON_NODE_HOLDS_OBJECT(row))continue;
+      JsonObject *record=json_node_get_object(row);
+      const char *name=str(record,"name");
+      if(*name && !strcmp(id,str(record,"id")))return name;
+    }
+    break;
+  }
+  return id;
+}
+
 static void activity_entry(App *app, JsonObject *entry)
 {
   g_autofree char *operation=humanize(str(entry,"operation"));
   g_strdelimit(operation,".",' ');
   g_autofree char *status=humanize(str(entry,"status"));
   g_autofree char *when=format_backup_run_time(str(entry,"started_at"));
-  g_autofree char *heading=g_strdup_printf("%s · %s",operation,status);
+  const char *resource=activity_resource(app,entry);
+  g_autofree char *heading=*resource ? g_strdup_printf("%s · %s · %s",operation,resource,status)
+      : g_strdup_printf("%s · %s",operation,status);
   GtkBox *row=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,3));
   gtk_box_append(app->body,GTK_WIDGET(row));
   append_text(row,heading,"heading");
-  append_text(row,when,"dim-label");
+  const char *finished=str(entry,"finished_at");
+  if(*finished){
+    g_autofree char *end=format_backup_run_time(finished);
+    g_autofree char *times=g_strdup_printf("Started %s · Finished %s",when,end);
+    append_text(row,times,"dim-label");
+  }else append_text(row,when,"dim-label");
   if(*str(entry,"error_code"))append_text(row,str(entry,"error_code"),"error");
   if(*str(entry,"diagnostic_id")){
     g_autoptr(JsonObject) params=json_object_new();
@@ -152,8 +182,12 @@ static void activity_render(App *app, GtkBox *toolbar)
     activity_button(toolbar,"Current activity",G_CALLBACK(activity_show_current),app);
   if(app->activity_view!=ACTIVITY_ARCHIVES)
     activity_button(toolbar,"Archives",G_CALLBACK(activity_show_archives),app);
-  if(app->activity_view==ACTIVITY_CURRENT && access_can(app,"activity.archive"))
-    activity_button(toolbar,"Archive current log",G_CALLBACK(activity_rotate),app);
+  if(app->activity_view==ACTIVITY_CURRENT && access_can(app,"activity.archive")){
+    GtkWidget *rotate=activity_button(toolbar,"Archive current log",G_CALLBACK(activity_rotate),app);
+    gtk_widget_set_tooltip_text(rotate,"Move completed operations to an encrypted archive.");
+    if(app->activity_records && !json_array_get_length(json_node_get_array(app->activity_records)) && !app->activity_offset)
+      gtk_widget_set_sensitive(rotate,FALSE);
+  }
   gtk_box_append(toolbar,action_button(app,"Saved diagnostic reports","diagnostic.list",NULL,NULL));
 
   if(app->activity_view==ACTIVITY_ARCHIVED){

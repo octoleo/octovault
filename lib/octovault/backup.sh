@@ -703,12 +703,15 @@ ov_check_local_vault() {
         ov_vault_is_open "$vault" || continue
         ov_progress check_preparing 'Preparing to check the repository inside its open vault.' -1
         ov_resource_lock "$(jq -er .file <<<"$vault")" 300
-        ov_vault_is_open "$vault" && [[ $(stat -Lc %d -- "$path" 2>/dev/null) == "$device" ]] ||
+        if ! ov_vault_is_open "$vault" || [[ $(stat -Lc %d -- "$path" 2>/dev/null) != "$device" ]]; then
             ov_fail vault_state_changed 'The repository vault closed before the check could start.'
+        fi
         OV_BACKUP_VAULT_RECORD=$vault
         OV_BACKUP_REQUIRED_STATE=open
         return 0
     done
+    [[ $(stat -Lc %d -- "$path" 2>/dev/null) == "$device" ]] ||
+        ov_fail destination_unavailable 'The local repository mount changed while preparing the check.'
 }
 
 ov_repository_action() {
@@ -784,7 +787,7 @@ ov_repository_action() {
         id=$(jq -er .id <<<"$record")
         ov_load repositories "$id"
         record=$(jq --arg checked "$(ov_now)" --argjson read_data "$(ov_param read_data false)" --argjson status "$OV_RESTIC_STATUS" '.last_check={at:$checked,read_data:$read_data,successful:($status == 0)}' <<<"$OV_RECORD")
-        ov_backup_save_record repositories "$(jq -r .id <<<"$record")" "$record"
+        ov_backup_save_record repositories "$id" "$record"
         [[ $OV_BACKUP_INTERRUPTED != true ]] || ov_fail vault_state_changed 'Repository check stopped because its vault is closing.'
     fi
     ov_backup_check_result
