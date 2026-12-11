@@ -113,6 +113,8 @@ ov_activity_store() (
         ledger=$(ov_activity_decrypt "$directory/current.cred" "$credential") || return 1
     else
         ledger=$(jq -cn --arg generation "$(ov_new_id)" '{$generation,entries:[]}') || return 1
+        # A fresh Activity page must surface an unavailable credential store.
+        dirty=true
     fi
     id=$(jq -er 'select(.entries|type=="array") | .generation' < <(printf '%s\n' "$ledger")) && ov_activity_archive_id "$id" || return 1
     local -a archive_files=("$directory/archives/"*."$id".*.cred)

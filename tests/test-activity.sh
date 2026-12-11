@@ -22,6 +22,10 @@ fi
 ov_save repositories example-check '{"execution_scope":"system"}'
 OV_PARAMS='{"id":"example-check","password":"private-text-for-test"}'
 OV_OP=repository.check
+if (ov_activity_encrypt() { return 1; }; ov_activity_store activity.list >/dev/null); then
+    echo 'Activity reported an empty log with encryption unavailable' >&2
+    exit 1
+fi
 ov_activity_start
 ov_activity_store activity.list | jq -e '.data|length==1 and .[0].status=="running" and .[0].resource_id=="example-check" and (.[0]|has("worker_pid")|not)' >/dev/null
 OV_ERROR_FILE=$activity_tmp/failure
