@@ -261,7 +261,7 @@ jobs:
             xvfb-run -a dbus-run-session -- bash /tmp/octovault-test-desktop-app-close
 
   artifact-upgrade:
-    name: Upgrade from 1.5.1 on Ubuntu ${{ matrix.ubuntu }}
+    name: Upgrade from previous release on Ubuntu ${{ matrix.ubuntu }}
     needs: package
     runs-on: ubuntu-${{ matrix.ubuntu }}
     timeout-minutes: 25
