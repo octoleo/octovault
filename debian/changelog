@@ -1,3 +1,13 @@
+octovault (1.5.4) unstable; urgency=high
+
+  * Choose from seven application authentication modes and configure
+    fresh authorization for individual vault and backup actions.
+  * Protect a second Tomb key copy with FIDO2 while keeping the original
+    passphrase available for recovery.
+  * Verify passphrase changes and retire unused backup credentials.
+
+ -- Vast Development Method <octoleo@users.noreply.github.com>  Mon, 21 Dec 2026 12:15:00 +0200
+
 octovault (1.5.3) unstable; urgency=medium
 
   * Check backup repositories in the background and show check progress.
