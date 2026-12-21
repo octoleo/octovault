@@ -4,7 +4,7 @@ OctoVault's desktop interface and command-line client run as the signed-in user.
 
 ## Management sessions
 
-Application access defaults to a native administrator prompt for each account. Cancelling or losing the grant returns to the lock screen. The service protects inventory, diagnostic reports and job details. In Settings an administrator can require one additional credential (application PIN or FIDO2 key), or explicitly permit opening without a prompt. A prompt-free dashboard session confers only the resource permissions already granted to that account. OctoVault receives the Polkit decision and never handles the administrator password.
+Application access defaults to administrator approval. Settings also support administrator plus PIN, administrator plus security key, PIN only, security key only, PIN plus security key, or no prompt. Existing profiles retain their original requirements. Login without administrator approval grants personal scope to an enrolled account and view-only access otherwise. Requests for system management always require administrator approval. OctoVault receives the Polkit decision without handling the administrator password.
 
 A management grant belongs to the verified caller UID, its unique system-bus connection, and its actual local login session. The service verifies each operation against that grant and the operation's resource permissions. Grants end on explicit cancellation, connection loss, desktop lock or loss of the active session, logout, suspend, service restart, policy change, revocation, or expiry. The default maximum lifetime is eight hours. Desktop lock monitoring is distinct from merely checking whether any session of a user is active.
 
@@ -26,9 +26,13 @@ Records retain their execution scope. Existing records without a scope retain ad
 
 ## Separate sensitive operations
 
-Changing another account's access requires fresh administrator authorization. Recovery disclosure has its own authentication action; a personal session recovering a personal-scope repository authenticates the owner, while a management session requires administrator authentication. Forced closure and operations that affect protected system resources require administrator scope and explicit confirmation. OpenPGP and FIDO2 PIN/touch requirements remain independent of operating-system authorization. A login unlock offer does not bypass either boundary.
+The service classifies the requested operation before launching a worker. Each action inherits the sign-in method unless the account selects a specific method or no extra prompt. The recovery action controls disclosure of the repository password and storage credentials. For personal recovery with no application profile, the original account-owner prompt remains in effect. A configured administrator rule requests administrator authentication. A personal session may only use a personal repository and its personal destination.
 
-The service reports the current capabilities for the authenticated connection. Changing application security requires fresh administrator authentication. A change involving an existing PIN or key additionally requires that credential or its saved application recovery code. Policy changes revoke active dashboard access.
+A PIN or security key challenge belongs to one action, request, connection, scope and login session. It expires after three minutes and is consumed when the proof is checked. It cannot extend the session. The service checks the required PIN and security key and obtains any required Polkit approval before starting work. A headless request requiring an application factor must be completed from an active local session. Existing scheduled backups and single-operation vault unlocks retain their separate permissions.
+
+Personal grants and security policy changes require fresh administrator approval even if the extra prompt is off. Reducing existing PIN or key protection requires the affected credentials. The recovery code can reset the complete set of factors with administrator approval. Replacing a factor generates a new recovery code. Saving a policy revokes existing dashboard access.
+
+Use **Settings → Application security… → Authenticate again** to review all nine rules. A retention preview leaves the repository unchanged and needs no extra approval. Manual snapshot removal and pruning use the deletion rule. Automatic retention continues to run unattended. Removing a repository or destination uses the credential rule. Removing a vault registration uses the security key rule because this also removes any hardware enrollment.
 
 ## Verification requirements
 

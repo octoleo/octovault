@@ -13,6 +13,37 @@ static GtkWindow *security_test_window(GtkWindow *parent)
 
 static void test_application_security(void)
 {
+    g_autoptr(JsonObject) request = json_object_new();
+    json_object_set_string_member(request, "id", "repository");
+    json_object_set_string_member(request, "password", "synthetic \" \\");
+    g_autoptr(JsonObject) proof = json_object_new();
+    json_object_set_string_member(proof, "challenge", "nonce");
+    json_object_set_string_member(proof, "pin", "654321");
+    g_autofree char *original = serialize_request("repository.password", request);
+    g_autofree char *resumed = security_proof_request(original, proof);
+    g_autoptr(JsonNode) parsed = parse_json(resumed, NULL);
+    g_assert_nonnull(parsed);
+    JsonObject *body = json_node_get_object(parsed);
+    g_assert_cmpstr(str(body, "op"), ==, "repository.password");
+    g_assert_true(json_object_equal(request, json_object_get_object_member(body, "params")));
+    g_assert_true(json_object_equal(proof, json_object_get_object_member(body, "action_proof")));
+    g_assert_null(strstr(original, "654321"));
+    for (guint i = 0; i < G_N_ELEMENTS(security_modes); i++) {
+        g_assert_true(ov_mode_valid(security_modes[i]));
+        g_assert_cmpint(security_mode_index(security_modes[i]), ==, (gint)i);
+    }
+    g_autoptr(JsonObject) vault = json_object_new();
+    json_object_set_string_member(vault, "auth", "key");
+    json_object_set_string_member(vault, "key_file", "/example/vault.key");
+    g_autoptr(JsonObject) edit = copy_object(vault);
+    json_object_set_boolean_member(edit, "require_token", FALSE);
+    json_object_set_string_member(edit, "name", "Updated name");
+    omit_unchanged_key_settings(edit, vault);
+    g_assert_null(ov_action_for("vault.update", edit));
+    g_assert_cmpstr(str(edit, "name"), ==, "Updated name");
+    json_object_set_string_member(edit, "key_file", "/example/new.key");
+    omit_unchanged_key_settings(edit, vault);
+    g_assert_cmpstr(ov_action_for("vault.update", edit), ==, "replace");
     if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) {
         g_test_skip("Run under Xvfb for the native application security dialogs.");
         return;
@@ -33,12 +64,33 @@ static void test_application_security(void)
     g_assert_null(security_test_window(app.window));
     json_object_set_boolean_member(app.access_state, "authorized", TRUE);
     json_object_set_string_member(app.access_state, "app_mode", "key");
+    json_object_set_boolean_member(app.access_state, "has_key", TRUE);
+    JsonObject *actions = json_object_new();
+    json_object_set_string_member(actions, "recovery", "pin-key");
+    json_object_set_string_member(actions, "export", "none");
+    json_object_set_object_member(app.access_state, "actions", actions);
     security_settings_open(&app);
     GtkWindow *settings = security_test_window(app.window);
     g_assert_nonnull(settings);
-    GtkDropDown *choices = g_object_get_data(G_OBJECT(settings), "security-modes");
-    g_assert_cmpuint(g_list_model_get_n_items(gtk_drop_down_get_model(choices)), ==, 4);
+    SecuritySettings *dashboard = g_object_get_data(G_OBJECT(settings), "security-settings");
+    GtkDropDown *choices = dashboard->login;
+    g_assert_cmpuint(g_list_model_get_n_items(gtk_drop_down_get_model(choices)), ==, 7);
     g_assert_cmpstr(security_modes[gtk_drop_down_get_selected(choices)], ==, "key");
+    g_assert_true(gtk_widget_get_visible(dashboard->warning));
+    g_assert_true(gtk_widget_get_visible(GTK_WIDGET(dashboard->replace)));
+    gtk_drop_down_set_selected(choices, security_mode_index("pin-only"));
+    for (guint i = 0; ov_action_ids[i]; i++) {
+        if (!strcmp(ov_action_ids[i], "restore"))
+            adw_combo_row_set_selected(dashboard->rules[i], security_mode_index("key-only") + 1);
+    }
+    g_autoptr(JsonObject) settings_params = security_settings_parameters(dashboard);
+    g_assert_cmpstr(str(settings_params, "mode"), ==, "pin-only");
+    g_assert_true(boolean(settings_params, "preserve_factors"));
+    JsonObject *saved = json_object_get_object_member(settings_params, "actions");
+    g_assert_cmpstr(str(saved, "recovery"), ==, "pin-key");
+    g_assert_cmpstr(str(saved, "export"), ==, "none");
+    g_assert_cmpstr(str(saved, "restore"), ==, "key-only");
+    g_assert_cmpstr(str(saved, "passphrase"), ==, "inherit");
     gtk_window_destroy(settings);
     g_object_unref(settings);
 
@@ -70,6 +122,46 @@ static void test_application_security(void)
     g_assert_false(app.access_busy);
     gtk_window_destroy(window);
     g_object_unref(window);
+
+    /* A one-time prompt is bound to the requested action. An empty second
+     * factor must not submit a PIN-only proof or re-open the dashboard. */
+    Operation action = {.app = &app, .security_action = "recovery", .title = "Recovery information"};
+    json_object_set_string_member(challenge, "factor_required", "pin-key");
+    json_object_set_int_member(challenge, "expires_monotonic_usec", g_get_monotonic_time() + G_TIME_SPAN_MINUTE);
+    json_object_set_string_member(challenge, "action", "delete");
+    g_assert_false(security_action_open(&action, challenge));
+    json_object_set_string_member(challenge, "action", "recovery");
+    g_assert_true(security_action_open(&action, challenge));
+    window = security_test_window(app.window);
+    g_assert_nonnull(window);
+    form = g_object_get_data(G_OBJECT(window), "security-form");
+    g_assert_true(form->action == &action);
+    g_assert_true(GTK_IS_PASSWORD_ENTRY(form->key_pin));
+    gtk_editable_set_text(GTK_EDITABLE(form->secret), "123456");
+    security_submit(NULL, form);
+    g_assert_null(json_object_get_member(form->reply, "pin"));
+    g_assert_null(form->key_process);
+    form->action = NULL; /* The stack fixture has no worker to resume. */
+    gtk_window_destroy(window);
+    g_object_unref(window);
+
+    json_object_set_string_member(challenge, "mode", "pin-key");
+    json_object_set_string_member(challenge, "current_mode", "pin-key");
+    json_object_set_boolean_member(challenge, "can_recover", FALSE);
+    security_configure_result(&app, challenge);
+    window = security_test_window(app.window);
+    g_assert_nonnull(window);
+    form = g_object_get_data(G_OBJECT(window), "security-form");
+    g_assert_null(form->alternative);
+    g_assert_true(GTK_IS_PASSWORD_ENTRY(form->key_pin));
+    security_after_current(form);
+    g_assert_cmpint(form->step, ==, SECURITY_REPLACEMENT);
+    g_assert_true(GTK_IS_PASSWORD_ENTRY(form->secret));
+    g_assert_true(GTK_IS_PASSWORD_ENTRY(form->confirm));
+    g_assert_true(GTK_IS_PASSWORD_ENTRY(form->key_pin));
+    gtk_window_destroy(window);
+    g_object_unref(window);
+    json_object_remove_member(challenge, "can_recover");
 
     json_object_set_boolean_member(app.access_state, "authorized", FALSE);
     json_object_set_string_member(challenge, "factor_required", "key");

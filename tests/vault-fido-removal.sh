@@ -2,21 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # Run only inside test-authorization-integration's disposable systemd machine.
 test_vault_fido_removal() {
-    local user=$1 id=$2 mount=$3 record key_file container enrolled checksum before ciphertext
+    local user=$1 id=$2 mount=$3 record key_file container checksum before ciphertext
     local credential generation stale close_request remove_request request_file cli_command token_args prompts
     record="/var/lib/octovault/users/$(id -u "$user")/vaults/$id.json"
     key_file=$(jq -er .key_file "$record")
     container=$(jq -er .file "$record")
     close_request=$(jq -cn --arg id "$id" '{op:"vault.close",params:{id:$id}}')
 
-    step 'enrolling a test security key against the existing encrypted Tomb key'
-    enrolled=$(printf '%s' "$vault_secret" | jq -Rsc --arg id "$id" '{id:$id,password:.,pin:"123456"}' |
-        runuser -u "$user" -- "$work/fido-device" enroll)
-    query "$user" "$(printf '%s' "$vault_secret" | jq -Rsc --arg id "$id" --slurpfile wrapped <(printf '%s' "$enrolled") \
-        '{op:"vault.update",params:{id:$id,password:.,fido2:$wrapped[0].enrollment}}')"
-    check '.response.ok and (.response.data|has("fido2")|not)'
-    jq -e --slurpfile wrapped <(printf '%s' "$enrolled") '.fido2 == $wrapped[0].enrollment' "$record" >/dev/null
-    ciphertext=$(jq -er '.fido2.ciphertext | select(length > 0)' "$record")
+    step 'enrolling an independently protected Tomb key and preserving the original key and container'
+    before=$(sha256sum "$key_file" "$container")
+    query "$user" "$(printf '%s' "$vault_secret" | jq -Rsc --arg id "$id" \
+        '{op:"vault.update",params:{id:$id,password:.,fido2:{pin:"123456"},fido2_generation:""}}')"
+    check '.response.ok and .response.data.fido2_version==2 and (.response.data|has("fido2")|not)'
+    [[ $(sha256sum "$key_file" "$container") == "$before" ]]
+    jq -e '.fido2.version==2 and (.fido2|keys==["credential","key","salt","vault_id","version"])' "$record" >/dev/null
+    ciphertext=$(jq -er '.fido2.key | select(length > 0)' "$record")
     credential=$(jq -er .fido2.credential "$record")
     generation=$(jq -er '.fido2_generation | select(type == "string" and length > 0)' "$record")
 
@@ -84,7 +84,7 @@ test_vault_fido_removal() {
     check '.response.ok'
     jq -e 'has("fido2")==false and has("fido2_generation")==false' "$record" >/dev/null
     if grep -rqFf <(printf '%s\n' "$ciphertext") "/var/lib/octovault/users/$(id -u "$user")"; then
-        printf 'The removed ciphertext is still present in saved OctoVault state.\n' >&2
+        printf 'The removed hardware-protected key is still present in saved OctoVault state.\n' >&2
         return 1
     fi
     [[ $(sha256sum "$key_file" "$container") == "$before" ]]

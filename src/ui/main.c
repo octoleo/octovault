@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include "../service/client.h"
+#include "../service/security-policy.h"
 
 #define BUS_NAME "io.vdm.OctoVault1"
 #define BUS_PATH "/io/vdm/OctoVault1"
@@ -93,6 +94,7 @@ struct App {
 };
 struct Operation {
   App *app;
+  const char *security_action;
   char *op, *request, *id, *title, *record_id, *stage;
   GtkWindow *setup_window, *recovery_window;
   gboolean recovery_action;
@@ -123,7 +125,6 @@ struct Form {
   gboolean submitted, guided_backup, access_blocked, needs_system;
   GtkWidget *authorize, *submit, *content, *scroll, *swap_review;
   gboolean compact;
-  GSubprocess *fido_process;
   gboolean dismissed;
 };
 
@@ -167,6 +168,7 @@ static void access_revoked(App *app);
 static void security_prompt_open(App *app,JsonObject *data);
 static void security_configure_result(App *app,JsonObject *data);
 static void security_settings_open(App *app);
+static gboolean security_action_open(Operation *operation, JsonObject *challenge);
 static gboolean access_can(App *app,const char *operation);
 static gboolean access_require(App *app,const char *operation);
 static void access_authorize_clicked(GtkButton *button,gpointer data);
@@ -176,6 +178,7 @@ static void update_form_visibility(GObject *object,GParamSpec *pspec,gpointer da
 static void clear_shared_unlock(App *app);
 static gboolean prepare_token_open(Form *form,JsonObject *params);
 static const char *vault_fido_generation(JsonObject *record);
+static const char *fido_error_message(const char *code);
 static JsonObject *registered_vault(App *app,const char *id);
 static gboolean has_fido(JsonObject *record);
 static gboolean same_vault_key(JsonObject *a,JsonObject *b);
@@ -255,10 +258,10 @@ static gboolean access_record_requires_system(App *app,const char *operation,Jso
         return strcmp(str(candidate,"execution_scope"),"personal")!=0;
     }
   }
-  /* A plan or fresh import can deliver the repository ID before inventory.
-   * The worker reads the saved scope before every recovery operation. Let it
+  /* A plan, creation or fresh import can deliver the repository ID before inventory.
+   * The service checks the saved scope before every recovery operation. Let it
    * decide unknown references; a cached legacy row above still means system. */
-  static const char *const recovery_operations[]={"repository.snapshots","repository.files",
+  static const char *const recovery_operations[]={"repository.recovery","repository.snapshots","repository.files",
     "repository.find","repository.restore-options","repository.restore",NULL};
   return !g_strv_contains(recovery_operations,operation);
 }
@@ -289,6 +292,18 @@ static void normalize_vault_auth(JsonObject *params){
   gboolean token=!strcmp(auth,"token");
   json_object_set_boolean_member(params,"require_token",token);
   if(token)json_object_set_string_member(params,"auth","gpg");
+}
+/* Leave credential settings out of a routine vault edit. The service checks
+ * key changes separately, and an old form must not overwrite a newer key. */
+static void omit_unchanged_key_settings(JsonObject *params,JsonObject *original){
+  const char *fields[]={"key_file","auth","recipient","cipher_file"};
+  for(guint i=0;i<G_N_ELEMENTS(fields);i++){
+    const char *key=fields[i];
+    if(json_object_has_member(params,key)&&!strcmp(str(params,key),str(original,key)))
+      json_object_remove_member(params,key);
+  }
+  if(json_object_has_member(params,"require_token")&&boolean(params,"require_token")==boolean(original,"require_token"))
+    json_object_remove_member(params,"require_token");
 }
 /* The size control displays three decimal places. Send that exact decimal
  * representation, rather than JSON-GLib's binary floating-point expansion. */
@@ -382,7 +397,7 @@ static GtkWindow *dialog_window(App *app,const char *title,int width,int height)
   gtk_window_set_transient_for(w,app->window); gtk_window_set_modal(w,TRUE);
   gtk_window_set_default_size(w,width,height); return w;
 }
-static void close_window(GtkButton *b,gpointer data) { (void)b; Form *form=g_object_get_data(G_OBJECT(data),"form");if(form){form->dismissed=TRUE;clear_form_secrets(form);if(!form->submitted)clear_shared_unlock(form->app);if(form->fido_process)g_subprocess_force_exit(form->fido_process);}gtk_window_destroy(GTK_WINDOW(data)); }
+static void close_window(GtkButton *b,gpointer data) { (void)b; Form *form=g_object_get_data(G_OBJECT(data),"form");if(form){form->dismissed=TRUE;clear_form_secrets(form);if(!form->submitted)clear_shared_unlock(form->app);}gtk_window_destroy(GTK_WINDOW(data)); }
 static void notify(App *app,const char *title,const char *body) {
   if(!app->show_notifications || app->smoke || !access_authorized(app)) return;
   GNotification *n=g_notification_new(title); g_notification_set_body(n,body);
@@ -472,9 +487,9 @@ static void operation_thread(GTask *task,gpointer source,gpointer data,GCancella
   GDBusConnection *bus=app_service_bus(o->app,&error);
   if(!bus){g_task_return_error(task,error);return;}
   char *id=ov_client_submit(bus,o->request,&error);
-  /* Remove the serialized secret-bearing request as soon as submission completes. */
-  if(o->request){volatile char *p=(volatile char *)o->request;gsize len=strlen(o->request);for(gsize i=0;i<len;i++)p[i]=0;}
-  g_clear_pointer(&o->request,g_free);
+  /* Only actions which can receive an immediate proof challenge need to
+   * keep their request until the first job reply. Never retain a proof. */
+  if(!id || !o->security_action){wipe(o->request);g_clear_pointer(&o->request,g_free);}
   if(!id){g_object_unref(bus);g_task_return_error(task,error);return;}
   g_mutex_lock(&o->mutex);o->id=id;g_mutex_unlock(&o->mutex);
   GVariant *reply=NULL;
@@ -491,6 +506,9 @@ static void operation_thread(GTask *task,gpointer source,gpointer data,GCancella
     if(!n)goto failed;
     if(!JSON_NODE_HOLDS_OBJECT(n)){json_node_free(n);g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_INVALID_DATA,"The service returned an invalid job response.");goto failed;}
     JsonObject *job=json_node_get_object(n);const char *state=str(job,"state");
+    if(o->request && strcmp(state,"failed")){
+      wipe(o->request);g_clear_pointer(&o->request,g_free);
+    }
     if(!o->background&&!g_atomic_int_get(&o->cancelled)&&json_object_has_member(job,"progress")){
       JsonNode *pn=json_object_get_member(job,"progress");
       if(JSON_NODE_HOLDS_OBJECT(pn)){
@@ -563,13 +581,13 @@ static void access_update_header(App *app){
       gboolean needs_system=(form->needs_system&&!access_system(app))||access_record_requires_system(app,permission,form->original);
       gboolean permitted=access_can(app,permission)&&!needs_system;
       if(!permitted&&!app->smoke){
-        clear_form_secrets(form);if(form->fido_process)g_subprocess_force_exit(form->fido_process);
+        clear_form_secrets(form);
         gtk_button_set_label(GTK_BUTTON(form->authorize),!strcmp(access_prompt_scope(app,needs_system),"system")?"Authorize management":"Start personal access");
       }
       gtk_widget_set_visible(form->authorize,!permitted);gtk_widget_set_sensitive(form->authorize,app->access_state&&!app->access_busy);
       if(!strcmp(permission,"vault.open")||changes_system_swap(permission)){
         if(!strcmp(permission,"vault.open"))gtk_widget_set_sensitive(form->content,permitted);
-        gtk_widget_set_sensitive(form->submit,permitted&&!app->access_busy&&!form->fido_process&&!form->submitted);
+        gtk_widget_set_sensitive(form->submit,permitted&&!app->access_busy&&!form->submitted);
       }
       if(permitted&&form->access_blocked){form->access_blocked=FALSE;gtk_label_set_text(form->error,"");}
     }
@@ -615,7 +633,7 @@ static void dismiss_access_windows(App *app){
     Form *form=g_object_get_data(G_OBJECT(window),"form");
     if(form&&!form->dismissed){
       form->dismissed=TRUE;form->guided_backup=FALSE;clear_form_secrets(form);
-      if(form->fido_process)g_subprocess_force_exit(form->fido_process);
+
     }
     gtk_window_destroy(window);
   }
@@ -1142,6 +1160,13 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
   if(auth_operation ? o->access_generation!=app->access_generation :
       (!dashboard_allowed(app)||o->content_generation!=app->content_generation))
     goto discard;
+  if(o->security_action && o->request && !strcmp(str(failure,"code"),"AUTH_ACTION_REQUIRED") &&
+     o->access_generation==app->access_generation && access_authorized(app) && !g_atomic_int_get(&o->cancelled)){
+    JsonNode *challenge=json_object_get_member(json_node_get_object(response),"data");
+    if(challenge && JSON_NODE_HOLDS_OBJECT(challenge) && security_action_open(o,json_node_get_object(challenge))){
+      g_clear_error(&error);json_node_free(response);return;
+    }
+  }
   if(o->collection>=0)collection_refresh_complete(app,o->collection,payload,&error);
   if(error&&o->setup_window&&!strcmp(str(failure,"code"),"swap_policy_required")){
     Form *form=g_object_get_data(G_OBJECT(o->setup_window),"form");
@@ -1159,6 +1184,13 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
     char *remote=g_dbus_error_get_remote_error(error);
     const char *code=*str(failure,"code")?str(failure,"code"):remote?remote:"";
     const char *message=access_error_message(code);
+    if(!message&&(!strcmp(o->op,"vault.update")||!strcmp(o->op,"vault.open"))&&
+       (!strcmp(code,"pin_invalid")||!strcmp(code,"pin_blocked")||!strcmp(code,"pin_not_set")||
+        !strcmp(code,"wrong_key")||!strcmp(code,"multiple_devices")||!strcmp(code,"unsupported_device")||
+        !strcmp(code,"device_missing")||!strcmp(code,"invalid_enrollment"))){
+      g_clear_error(&error);
+      g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_FAILED,fido_error_message(code));
+    }
     if(message){
       g_clear_error(&error);g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_PERMISSION_DENIED,message);
       gboolean lease_ended=g_str_has_suffix(code,".AuthorizationRequired")||g_str_has_suffix(code,".AuthorizationExpired")||
@@ -1296,6 +1328,7 @@ static Operation *start_operation(App *app,const char *op,JsonObject *params,con
     app->policy_saved=FALSE;
   }
   o->background=background;o->record_id=g_strdup(str(params,"id"));o->request=serialize_request(op,params);o->acknowledge=acknowledge;
+  o->security_action=ov_action_for(op,params);
   o->reveal=!strcmp(op,"repository.recovery");g_mutex_init(&o->mutex);
   if(!o->background){
     if(check){
@@ -1396,7 +1429,7 @@ static gboolean expire_recovery(gpointer data){
 }
 static void copy_recovery(GtkButton *b,gpointer data){
   Recovery *r=data;
-  if(!r->text)return;
+  if(!r->text||!gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(r->toggle)))return;
   copy_private_text(r->app,r->text);
   r->copied=TRUE;gtk_button_set_label(b,"Copied — save it outside this computer");
   if(r->ack)gtk_widget_set_sensitive(r->ack,TRUE);
@@ -1409,7 +1442,12 @@ static gboolean reveal_close(GtkWindow *w,gpointer data){
   Recovery *r=data;if(r->acknowledge&&!gtk_check_button_get_active(GTK_CHECK_BUTTON(r->ack))){gtk_widget_grab_focus(r->ack);return TRUE;}recovery_notify(r,r->acknowledge&&r->ack&&gtk_check_button_get_active(GTK_CHECK_BUTTON(r->ack)));(void)w;return FALSE;
 }
 static void reveal_done(GtkButton *b,gpointer data){(void)b;Recovery*r=data;if(!r->acknowledge||gtk_check_button_get_active(GTK_CHECK_BUTTON(r->ack))){recovery_notify(r,r->acknowledge&&r->ack&&gtk_check_button_get_active(GTK_CHECK_BUTTON(r->ack)));gtk_window_destroy(r->window);}}
-static void reveal_toggle(GtkToggleButton *button,gpointer data){gtk_widget_set_visible(GTK_WIDGET(data),gtk_toggle_button_get_active(button));}
+static void reveal_toggle(GtkToggleButton *button,gpointer data){
+  Recovery *r=data;
+  gboolean shown=r->text&&gtk_toggle_button_get_active(button);
+  gtk_widget_set_visible(r->view,shown);
+  gtk_widget_set_sensitive(r->copy,shown);
+}
 static void result_window(App *app,const char *title,JsonNode *node,gboolean reveal,gboolean acknowledge){
   GtkWindow *w=dialog_window(app,title,720,620);GtkBox *root=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,14));margin(GTK_WIDGET(root),24);
   append_text(root,title,"title-2");
@@ -1424,8 +1462,8 @@ static void result_window(App *app,const char *title,JsonNode *node,gboolean rev
     append_text(content,"Save this complete recovery record in your password manager. OctoVault stores its credentials encrypted. A machine-bound credential file cannot recover your backup on another computer.",NULL);
     GtkWidget *toggle=gtk_toggle_button_new_with_mnemonic("_Reveal recovery information");r->toggle=toggle;gtk_box_append(content,toggle);
     GtkWidget *text=gtk_text_view_new();gtk_text_view_set_editable(GTK_TEXT_VIEW(text),FALSE);gtk_text_view_set_monospace(GTK_TEXT_VIEW(text),TRUE);gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text),GTK_WRAP_WORD_CHAR);
-    r->view=text;gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(text)),r->text,-1);gtk_widget_set_visible(text,FALSE);gtk_box_append(content,text);g_signal_connect(toggle,"toggled",G_CALLBACK(reveal_toggle),text);
-    GtkWidget *copy=gtk_button_new_with_mnemonic("_Copy complete recovery record");r->copy=copy;gtk_box_append(root,copy);g_signal_connect(copy,"clicked",G_CALLBACK(copy_recovery),r);
+    r->view=text;gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(text)),r->text,-1);gtk_widget_set_visible(text,FALSE);gtk_box_append(content,text);g_signal_connect(toggle,"toggled",G_CALLBACK(reveal_toggle),r);
+    GtkWidget *copy=gtk_button_new_with_mnemonic("_Copy complete recovery record");r->copy=copy;gtk_widget_set_sensitive(copy,FALSE);gtk_box_append(root,copy);g_signal_connect(copy,"clicked",G_CALLBACK(copy_recovery),r);
     append_text(root,"This display expires after five minutes. Clipboard clearing is attempted after one minute. Clipboard history applications may retain copied text.","dim-label");
     r->expiry=g_timeout_add_seconds(300,expire_recovery,r);
     if(acknowledge){r->ack=gtk_check_button_new_with_mnemonic("I have _saved the complete recovery record outside this computer");gtk_box_append(root,r->ack);}
@@ -1482,7 +1520,7 @@ static const Spec vault_create[]={
  S("recipient","OpenPGP _encryption key","text",NULL,"Select the key that will protect this vault. OctoVault tests encryption and unlocking before creating any vault files.",TRUE),
  S("cipher_file","Text cipher _file (optional)","file",NULL,"Only needed if your existing text carrier uses a custom word list. Otherwise leave this blank.",FALSE),
  VAULT_SWAP_SETTING,
- S("password","_Passphrase","password",NULL,"Remember this passphrase for recovery. An optional FIDO2 setup can protect an encrypted copy with your security key.",TRUE),
+ S("password","_Passphrase","password",NULL,"Remember this passphrase for recovery. FIDO2 can protect a separate copy of the Tomb key without saving your passphrase.",TRUE),
  S("_confirm_password","_Confirm passphrase","password",NULL,NULL,TRUE),
  S("open_on","_Offer to unlock","choice","login|manual|drive|token",NULL,FALSE),S("drive_uuid","Key drive _UUID","text",NULL,"Used for drive-triggered unlocking.",FALSE),
  VAULT_LOCK_SETTINGS,END};
@@ -2220,6 +2258,14 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
       }
     }
     if(g_str_has_prefix(f->operation,"vault."))normalize_vault_auth(params);
+    if(!strcmp(f->operation,"vault.update")){
+      omit_unchanged_key_settings(params,f->original);
+      if(has_fido(f->original)&&(json_object_has_member(params,"key_file")||
+         json_object_has_member(params,"auth")||json_object_has_member(params,"cipher_file"))){
+        gtk_label_set_text(f->error,"Use Remove FIDO2 security key in the vault menu before changing the key file or unlock method. You can enroll the security key again afterwards.");
+        valid=FALSE;
+      }
+    }
     if(!strcmp(f->operation,"vault.rename")){const char*error=vault_filename_error(str(params,"filename"));if(error){gtk_label_set_text(f->error,error);valid=FALSE;}}
     if(!strcmp(f->operation,"vault.create")){const char*error=vault_creation_error(params);if(error){gtk_label_set_text(f->error,error);valid=FALSE;}}
     if(!strcmp(f->operation,"destination.save")){const char*error=destination_setup_error(params,f->original);if(error){gtk_label_set_text(f->error,error);valid=FALSE;}}
@@ -2237,7 +2283,7 @@ static void clear_form_secrets(Form *form){
 static void submit_form(GtkButton*button,gpointer data){
   (void)button;Form*f=data;
   const char *permission=form_permission(f->operation);
-  if(f->submitted||f->fido_process)return;
+  if(f->submitted)return;
   if(!access_can(f->app,permission)||(f->needs_system&&!access_system(f->app))||access_record_requires_system(f->app,permission,f->original)){f->access_blocked=TRUE;gtk_label_set_text(f->error,"Authorization is required to continue. Your entries have been kept; choose Authorize below.");gtk_widget_set_visible(f->authorize,TRUE);access_update_header(f->app);return;}
   gboolean valid;JsonObject*params=form_parameters(f,&valid);
   if(valid&&!foreground_available(f->app,permission)){gtk_label_set_text(f->error,"Finish or cancel the current operation first.");valid=FALSE;}
@@ -2366,6 +2412,8 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
     gtk_box_append(content,f->swap_review);
   }
   if(!strcmp(operation,"repository.import"))append_text(content,"Choose the storage location of an existing Restic repository. OctoVault verifies the repository password before opening its snapshots.",NULL);
+  else if(!strcmp(operation,"destination.remove")||!strcmp(operation,"repository.remove"))
+    append_text(content,"Save your recovery information outside this computer first. Removing this registration deletes its unused local credentials. Backup data stays where it is.",NULL);
   else if(strstr(operation,".remove"))append_text(content,"This removes the registration and its managed automation. Your encrypted container or remote backup data will remain intact.",NULL);
   else if(!strcmp(operation,"system.secure-swap-enable")){
     append_text(content,"OctoVault will prefer compressed RAM and use fresh encryption keys for eligible swap partitions. If your only disk swap is a file that must be turned off, compressed RAM will be the only swap available.",NULL);
@@ -2409,9 +2457,14 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
   }
   else if(removing_fido){
     append_text(content,"Remove this vault’s FIDO2 security key?","heading");
-    append_text(content,"Removal deletes the encrypted copy of the Tomb passphrase from this vault’s current OctoVault record. The existing Tomb key file and passphrase will still open the vault. Earlier backups may retain the old enrollment.",NULL);
+    append_text(content,"Removal deletes the current security key enrollment and its protected copy. Your Tomb key file and passphrase will still open the vault. Earlier backups may retain the old enrollment.",NULL);
   }
-  else if(!strcmp(operation,"ui.fido-enroll"))append_text(content,"Add a FIDO2 security key as another way to unlock this vault. Your existing passphrase continues to work for recovery.",NULL);
+  else if(!strcmp(operation,"ui.fido-enroll")){
+    if(legacy_fido(record))append_text(content,"This vault still has an encrypted copy of your passphrase. Upgrading replaces it only after verifying the new security key. Earlier backups may retain the old enrollment.",NULL);
+    append_text(content,"Protect a separate copy of your Tomb key with FIDO2. Your original key and passphrase continue to work. Touch the security key each time it flashes.",NULL);
+  }
+  else if(!strcmp(operation,"vault.passwd"))append_text(content,"Changing the passphrase protects this key file again. Earlier copies still work with their old passphrase. Use Replace key if a copy may have been compromised. Vaults sharing this key file will need the new passphrase.",NULL);
+  else if(!strcmp(operation,"vault.setkey"))append_text(content,"This replaces the key that opens this vault and removes its FIDO2 enrollment. Save the new key securely. Enroll your security key again after the change.",NULL);
   else if(!strcmp(operation,"vault.open")&&record&&!strcmp(str(record,"auth"),"gpg"))append_text(content,"GnuPG will ask for your software OpenPGP key's passphrase or your security key's PIN when needed. OctoVault remembers the vault key's location and does not save your passphrase or PIN.",NULL);
   else if(specifications(operation)==empty_fields)append_text(content,"Continue to run this operation. Its progress and result will appear in OctoVault.",NULL);
   for(guint i=0;spec[i].key;i++){
@@ -2856,7 +2909,7 @@ static void show_record(App*app,JsonObject*record,gint collection){
     GtkWidget*lock=action_button(app,"Lock","vault.close",record,NULL);gtk_widget_set_sensitive(lock,opened||unknown);gtk_box_append(buttons,lock);
     GtkWidget*protect=action_button(app,"Protect a folder or file…","migration.add",record,opened&&vault_has_contents(record)==FALSE&&vault_protected_locations(record)&&!json_array_get_length(vault_protected_locations(record))?"suggested-action":NULL);gtk_widget_set_sensitive(protect,opened);if(!opened)gtk_widget_set_tooltip_text(protect,unknown?"Refresh this vault's status before protecting a folder or file.":"Unlock this vault before protecting a folder or file.");gtk_box_append(buttons,protect);
     add_menu_action(menu,app,"Details","vault.get",record);add_menu_action(menu,app,"Vault settings…","vault.update",record);
-    if(!openpgp_auth(str(record,"auth")))add_menu_action(menu,app,has_fido(record)?"Replace FIDO2 security key…":"Add FIDO2 security key…","ui.fido-enroll",record);
+    if(!openpgp_auth(str(record,"auth")))add_menu_action(menu,app,legacy_fido(record)?"Upgrade FIDO2 security key…":has_fido(record)?"Replace FIDO2 security key…":"Add FIDO2 security key…","ui.fido-enroll",record);
     if(has_fido(record))add_menu_action(menu,app,"Remove FIDO2 security key…","ui.fido-remove",record);
     GtkWidget*rename=action_button(app,"Change Tomb Name…","vault.rename",record,"flat");
     gtk_widget_set_sensitive(rename,!strcmp(str(record,"status"),"closed")||!strcmp(str(record,"status"),"incomplete"));
@@ -2970,7 +3023,7 @@ static void render_page(App*app){
     append_text(app->body,"Access","title-2");
     GtkWidget *security=gtk_button_new_with_label("Application security…");gtk_widget_set_halign(security,GTK_ALIGN_START);
     g_signal_connect(security,"clicked",G_CALLBACK(security_clicked),app);gtk_box_append(app->body,security);
-    append_text(app->body,"Change the authentication required to open OctoVault. Vault credentials and automatic unlock rules are managed separately.",NULL);
+    append_text(app->body,"Choose how to open OctoVault and when to authenticate again for backups, vault keys and security settings.",NULL);
     GtkWidget *manage=gtk_button_new_with_label("Manage personal access…");gtk_widget_set_halign(manage,GTK_ALIGN_START);g_signal_connect(manage,"clicked",G_CALLBACK(access_manage_clicked),app);gtk_box_append(app->body,manage);
     append_text(app->body,"System swap","title-2");
     append_text(app->body,"Check whether active swap is secure, set it up for this computer, or restore the previous configuration.",NULL);
@@ -3455,7 +3508,7 @@ int main(int argc,char**argv){
   g_application_add_main_option(G_APPLICATION(app->application),"screenshot-advanced",0,G_OPTION_FLAG_NONE,G_OPTION_ARG_NONE,"Reveal advanced settings in the captured form",NULL);
   g_signal_connect(app->application,"activate",G_CALLBACK(activate),app);g_signal_connect(app->application,"command-line",G_CALLBACK(command_line),app);
   int status=g_application_run(G_APPLICATION(app->application),argc,argv);clear_shared_unlock(app);
-  GListModel *windows=gtk_window_get_toplevels();for(guint i=0;i<g_list_model_get_n_items(windows);i++){GtkWindow *window=g_list_model_get_item(windows,i);Form *form=g_object_get_data(G_OBJECT(window),"form");if(form){form->dismissed=TRUE;clear_form_secrets(form);if(form->fido_process)g_subprocess_force_exit(form->fido_process);}g_object_unref(window);}
+  GListModel *windows=gtk_window_get_toplevels();for(guint i=0;i<g_list_model_get_n_items(windows);i++){GtkWindow *window=g_list_model_get_item(windows,i);Form *form=g_object_get_data(G_OBJECT(window),"form");if(form){form->dismissed=TRUE;clear_form_secrets(form);}g_object_unref(window);}
   if(app->vault_monitor_refresh)g_source_remove(app->vault_monitor_refresh);
   g_clear_pointer(&app->vault_monitors,g_hash_table_unref);
   g_clear_pointer(&app->expanded_vault_cards,g_hash_table_unref);

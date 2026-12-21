@@ -72,7 +72,7 @@ typedef struct {
     JsonNode *immediate_result;
     gboolean session_active, session_remote, session_user_class, auth_completed, requires_session, one_shot, can_request_system;
     gboolean session_manager_class, resolving_display, watching_sessions, session_changed;
-    gboolean counted, task_execution;
+    gboolean counted, task_execution, action_verified;
     int secret_handle;
     const gchar *secret_field;
     gchar *removal_id;
@@ -356,21 +356,32 @@ static gboolean job_read_credential(Job *j)
 {
     if (!j->secret_field) return TRUE;
     if (!j->secret_handle) return FALSE;
-    gchar secret[4097] = {0};
-    gsize limit = !strcmp(j->secret_field, "password") ? 4096 : 63;
+    gchar secret[4096 + 1 + 63 + 1] = {0};
+    gsize limit = !strcmp(j->secret_field, "password") ? sizeof(secret)-1 : 63;
     ssize_t n;
     do {
         n = recv(j->secret_handle - 1, secret, limit, MSG_DONTWAIT | MSG_TRUNC);
     } while (n < 0 && errno == EINTR);
     close_credential(&j->secret_handle);
-    gboolean ok = n > 0 && (gsize)n <= limit && !memchr(secret, 0, n) && g_utf8_validate(secret, n, NULL);
+    gboolean ok = n > 0 && (gsize)n <= limit;
     g_autoptr(JsonParser) parser = json_parser_new();
     if (ok && json_parser_load_from_data(parser, j->request, -1, NULL)) {
         JsonNode *root = json_parser_get_root(parser);
         JsonObject *params = json_object_get_object_member(json_node_get_object(root), "params");
-        json_object_set_string_member(params, j->secret_field, secret);
-        wipe(j->request); g_free(j->request);
-        j->request = ov_json_encode(root, FALSE);
+        JsonNode *token = json_object_get_member(params, "fido2");
+        gboolean enrolling = token && JSON_NODE_HOLDS_OBJECT(token) && !g_strcmp0(j->op, "vault.update");
+        gchar *separator = memchr(secret, 0, n);
+        if (enrolling) {
+            gsize size = separator ? (gsize)(n - (separator - secret) - 1) : 0;
+            ok = size && size <= 63 && separator > secret && separator - secret <= 4096 &&
+                 g_utf8_validate(secret, separator - secret, NULL) && g_utf8_validate(separator + 1, size, NULL);
+            if (ok) json_object_set_string_member(json_node_get_object(token), "pin", separator + 1);
+        } else ok = !separator && n <= 4096 && g_utf8_validate(secret, n, NULL);
+        if (ok) {
+            json_object_set_string_member(params, j->secret_field, secret);
+            wipe(j->request); g_free(j->request);
+            j->request = ov_json_encode(root, FALSE);
+        }
         ov_clear_vault_secrets(params);
     } else ok = FALSE;
     volatile gchar *bytes = secret;
@@ -786,6 +797,18 @@ static gchar *serialize_job(Job *j, gboolean reveal_result)
     json_node_unref(root); g_object_unref(b); return json;
 }
 
+/* A recovery disclosure belongs to one successful read. Once the reply
+ * owns a copy, drop the job instead of retaining secrets for later polls. */
+static gchar *poll_job(Job *j, gboolean visible)
+{
+    access_protect_result(j);
+    gchar *json = serialize_job(j, visible);
+    if (visible && terminal(j) && g_str_equal(j->op, "repository.recovery") &&
+        g_str_equal(j->state, "succeeded"))
+        g_hash_table_remove(jobs, j->id);
+    return json;
+}
+
 static void uid_done(GObject *bus, GAsyncResult *result, gpointer data)
 {
     Pending *p = data;
@@ -803,8 +826,7 @@ static void uid_done(GObject *bus, GAsyncResult *result, gpointer data)
         dbus_error(p, "NotFound", "This job is not available or has expired."); return;
     }
     if (poll) {
-        access_protect_result(j);
-        gchar *json = serialize_job(j, visible);
+        gchar *json = poll_job(j, visible);
         g_dbus_method_invocation_return_value(p->invocation, g_variant_new("(s)", json));
         wipe(json); g_free(json);
     } else {
@@ -853,6 +875,16 @@ static gboolean parse_request(Pending *p)
                             json_node_get_value_type(input) == G_TYPE_STRING && !*json_node_get_string(input) &&
                             (strcmp(p->secret_field, "fido2_pin") || !json_object_has_member(par, "password"));
                     } else if (p->secret_handle) valid = FALSE;
+                    JsonObject *token = app_key_object(par, "fido2");
+                    if (!strcmp(name, "vault.update") && token) {
+                        valid = valid && json_object_get_size(token) == 1 &&
+                            !g_strcmp0(app_key_string(token, "pin"), "");
+                    }
+                    if (json_object_has_member(obj, "action_proof")) {
+                        JsonObject *proof = app_key_object(obj, "action_proof");
+                        valid = valid && ov_action_for(name, par) && proof && app_key_string(proof, "challenge");
+                        app_factor_wipe_params(proof);
+                    }
                     if (valid) {
                         p->op = g_strdup(name);
                         JsonNode *enrollment = json_object_get_member(par, "fido2");

@@ -13,6 +13,12 @@ install -d -m 0700 "$WORK/gpg" "$OV_VAULT_TEMP_DIR"
 ov_vault_temporary() { :; }
 ov_as_user() { "$@"; }
 ov_secret_fd() { exec {OV_SECRET_FD}< <(printf '%s' "$1"); }
+ov_secret_empty_fd() {
+    local path
+    path=$(mktemp "$WORK/derived.XXXXXXXX")
+    exec {OV_SECRET_FD}<>"$path"
+    rm -- "$path"
+}
 ov_vault_status() { printf '%s\n' "$1"; }
 ov_vault_pin() { OV_VAULT_CONTAINER_ALIAS=/unit-fixture; }
 ov_vault_verify_luks_key() { cmp -s - "$WORK/plain.key"; }
@@ -28,40 +34,38 @@ assert_error() {
 }
 # Real symmetric encryption ensures the backend verifies the existing key even
 # if a user submits the update while its vault is already open.
-REAL_GPG=true
 head -c 256 /dev/urandom > "$WORK/plain.key"
-if ! printf 'recovery-passphrase' | gpg --no-options --homedir "$WORK/gpg" --batch --no-tty --pinentry-mode loopback --passphrase-fd 0 --armor --symmetric --cipher-algo AES256 --output "$WORK/tomb.key" "$WORK/plain.key" 2>/dev/null; then
-    REAL_GPG=false
-    if [[ ${CI:-} == true ]]; then printf 'Real GPG enrollment verification failed
-' >&2; exit 1; fi
-    # Restricted sandboxes may forbid gpg-agent sockets. Keep schema/update
-    # tests runnable here; CI must exercise the actual encrypted key above.
-    mkdir "$WORK/bin"
-    export OCTOVAULT_TEST_PLAIN_KEY="$WORK/plain.key"
-    cat > "$WORK/bin/gpg" <<'MOCK'
-#!/bin/bash
-status_fd=''
-while (($#)); do
-    case $1 in
-        --passphrase-fd) fd=$2; shift ;;
-        --status-fd) status_fd=$2; shift ;;
-    esac
-    shift
-done
-value=$(cat <&"$fd")
-if [[ $value != recovery-passphrase ]]; then
-    if [[ -n $status_fd ]]; then printf '[GNUPG:] ERROR symkey_decrypt.maybe_error 11_BAD_PASSPHRASE\n' >&"$status_fd"; fi
-    exit 2
-fi
-if [[ -n $status_fd ]]; then printf '[GNUPG:] DECRYPTION_OKAY\n' >&"$status_fd"; fi
-cat -- "$OCTOVAULT_TEST_PLAIN_KEY"
-MOCK
-    chmod +x "$WORK/bin/gpg"
-    export PATH="$WORK/bin:$PATH"
-    printf 'mock encrypted key' > "$WORK/tomb.key"
-    printf 'note - sandbox blocks GPG agent; real key decryption is required in CI
-'
-fi
+# Use the same fixed high S2K count for all test fixtures. This keeps the
+# real GPG tests independent of a running agent for S2K calibration.
+protect_fixture() {
+    gpg --no-options --homedir "$WORK/gpg" --batch --yes --no-tty --pinentry-mode loopback \
+        --no-symkey-cache --s2k-count 65011712 --passphrase-fd 0 --armor --symmetric \
+        --cipher-algo AES256 --output "$1" "$WORK/plain.key"
+}
+printf 'recovery-passphrase' | protect_fixture "$WORK/tomb.key"
+# Only the token and Tomb's passwd step are substituted here. The disposable
+# integration job runs real Tomb with a CTAP transport fixture and a real LUKS
+# container. Check that neither personal passphrase nor key reach the token.
+ov_vault_fido_helper() {
+    local request
+    request=$(cat)
+    if [[ $1 == enroll ]]; then
+        jq -e 'keys==["id","pin"] and .pin=="123456"' <<< "$request" >/dev/null || return 1
+        jq -cn '{enrollment:{version:2,vault_id:"vaulttest",credential:"YWJj",salt:"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}' >&2
+    else
+        jq -e 'keys==["enrollment","id","pin"] and .pin=="123456" and
+            (.enrollment|keys==["credential","salt","vault_id","version"])' <<< "$request" >/dev/null || return 1
+    fi
+    printf '%064x' 1
+}
+ov_vault_tomb() {
+    [[ $1 == passwd && $2 == -k && $3 != "$WORK/tomb.key" && $OV_VAULT_OLD_PASSWORD == recovery-passphrase ]] || return 1
+    if [[ -n ${OV_FIDO_FD:-} ]]; then
+        cat "/proc/self/fd/$OV_FIDO_FD"
+    else
+        printf '%s' "$OV_VAULT_PASSWORD"
+    fi | protect_fixture "$3"
+}
 DESC=$(jq -nc '{version:1,vault_id:"vaulttest",credential:"YWJj",salt:"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",nonce:"AAAAAAAAAAAAAAAA",tag:"AAAAAAAAAAAAAAAAAAAAAA==",ciphertext:"YWJj"}')
 SAVED=$(jq -nc --arg key "$WORK/tomb.key" '{id:"vaulttest",name:"Test",file:"/dummy",key_file:$key,mountpoint:"/dummy/mount",auth:"key",execution_scope:"system",open_on:"login",close_on:["shutdown"],force_close:false,hooks:{}}')
 ov_vault_validate_record "$SAVED"
@@ -70,17 +74,43 @@ assert_fails ov_vault_validate_record "$(jq --argjson fido "$DESC" '.id="other"|
 assert_fails ov_vault_validate_record "$(jq --argjson fido "$DESC" '.auth="gpg"|.fido2=$fido' <<< "$SAVED")"
 assert_fails ov_vault_validate_record "$(jq '.prompt_after_unlock="true"' <<< "$SAVED")"
 assert_fails ov_vault_validate_record "$(jq '.prompt_after_resume=1' <<< "$SAVED")"
-OV_PARAMS=$(jq -nc --argjson fido "$DESC" '{id:"vaulttest",fido2:$fido,password:"wrong"}')
+OV_PARAMS=$(jq -nc --argjson fido "$DESC" '{id:"vaulttest",fido2:$fido,password:"recovery-passphrase"}')
+assert_error invalid_fido2_update ov_vault_update
+OV_PARAMS='{"id":"vaulttest","fido2":{"pin":"123456"},"password":"wrong"}'
 assert_error invalid_password ov_vault_update
 [[ $(jq -r '.fido2//empty' <<< "$SAVED") == '' ]]
 [[ ! -e $WORK/saved.json ]]
-OV_PARAMS=$(jq -nc --argjson fido "$DESC" '{id:"vaulttest",fido2:$fido,password:"recovery-passphrase",prompt_after_unlock:true,prompt_after_resume:true}')
+SAVED=$(jq --argjson old "$DESC" '.fido2=$old | .prompt_after_unlock=true | .prompt_after_resume=true' <<< "$SAVED")
+enroll='{"id":"vaulttest","fido2":{"pin":"123456"},"password":"recovery-passphrase"}'
+OV_PARAMS=$enroll
+cp "$WORK/tomb.key" "$WORK/original.key"
+(
+    ov_vault_tomb() { return 1; }
+    assert_error key_failed ov_vault_update
+    [[ ! -e $WORK/saved.json ]]
+    cmp "$WORK/tomb.key" "$WORK/original.key"
+)
 ov_vault_update >/dev/null
-jq -e '.fido2.version==1 and .prompt_after_unlock and .prompt_after_resume' <<< "$SAVED" >/dev/null
-printf 'ok - FIDO descriptor requires vault identity, supported method and verified recovery passphrase\n'
+jq -e '.fido2.version==2 and .prompt_after_unlock and .prompt_after_resume and
+    (.fido2|keys==["credential","key","salt","vault_id","version"])' <<< "$SAVED" >/dev/null
+V2=$SAVED
+cmp "$WORK/tomb.key" "$WORK/original.key"
+(
+    OV_PARAMS=$(jq -c '{id,fido2_credential:.fido2.credential,fido2_generation,fido2_pin:"123456"}' <<< "$SAVED")
+    ov_vault_check_hardware_request "$SAVED"
+    ov_vault_fido_exchange "$SAVED" open
+    ov_vault_tomb() {
+        [[ $1 == open && $3 == -k ]] && jq -r '.fido2.key' <<< "$SAVED" | base64 -d | cmp -s - "$4"
+    }
+    ov_vault_plain_key() { exit 1; }
+    ov_vault_tomb_keyed "$SAVED" open /dummy
+    ov_vault_finish_fido
+)
+printf 'ok - verified upgrade stores an independent Tomb key, preserves recovery and refuses client-provided credentials\n'
 # A failed GPG process or timeout must not be reported as a wrong passphrase,
 # and must not overwrite a previously saved enrollment.
 cp "$WORK/saved.json" "$WORK/verified-record.json"
+OV_PARAMS=$enroll
 for failure_case in 0:key_verification_failed 2:key_verification_failed 124:verification_timeout 137:verification_timeout; do
     (
         timeout() { return "${failure_case%%:*}"; }
@@ -112,7 +142,7 @@ printf 'ok - GPG infrastructure failures and timeouts preserve the saved enrollm
 printf 'ok - removing a security key requires its original matching Tomb credential and generation\n'
 # Image carriers contain the encrypted key without its public armor. Exercise
 # actual GPG and steghide together; only redirect the installed helper path.
-if [[ $REAL_GPG == true ]] && command -v steghide >/dev/null; then
+if command -v steghide >/dev/null; then
     (
         cc -std=c11 -O2 -Wall -Wextra -Werror "$PROJECT/tests/steghide-driver.c" -o "$WORK/cover-generator"
         cc -std=c11 -O2 -Wall -Wextra -Werror "-DOCTOVAULT_STEGHIDE_PATH=\"$(command -v steghide)\"" \
@@ -144,13 +174,13 @@ if [[ $REAL_GPG == true ]] && command -v steghide >/dev/null; then
             SAVED=$(jq --arg key "$WORK/carrier.bmp" '.auth="image" | .key_file=$key | del(.fido2)' <<< "$SAVED")
             ov_save vaults vaulttest "$SAVED"
             cp "$WORK/saved.json" "$WORK/image-record.original.json"
-            OV_PARAMS=$(jq -nc --argjson fido "$DESC" '{id:"vaulttest",fido2:$fido,password:"wrong"}')
+            OV_PARAMS=$(jq '.password="wrong"' <<< "$enroll")
             assert_fails ov_vault_update
             cmp "$WORK/saved.json" "$WORK/image-record.original.json"
             cmp "$WORK/carrier.bmp" "$WORK/carrier.original.bmp"
-            OV_PARAMS=$(jq -nc --argjson fido "$DESC" '{id:"vaulttest",fido2:$fido,password:"recovery-passphrase"}')
+            OV_PARAMS=$enroll
             ov_vault_update >/dev/null
-            jq -e '.auth=="image" and .fido2.version==1' "$WORK/saved.json" >/dev/null
+            jq -e '.auth=="image" and .fido2.version==2' "$WORK/saved.json" >/dev/null
             cmp "$WORK/carrier.bmp" "$WORK/carrier.original.bmp"
         done
         printf 'ok - real image-carried Tomb keys enroll with or without armor and retain the original carrier\n'
@@ -159,7 +189,7 @@ elif [[ ${CI:-} == true ]]; then
     printf 'Real GPG and steghide are required for image enrollment verification in CI\n' >&2
     exit 1
 else
-    printf 'note - real image enrollment requires GPG agent access and steghide; required in CI\n'
+    printf 'note - real image enrollment requires steghide; required in CI\n'
 fi
 # A new key file means a new recovery secret; a saved old descriptor is removed.
 cp "$WORK/tomb.key" "$WORK/other.key"
@@ -169,14 +199,28 @@ OV_PARAMS=$(jq '.password="recovery-passphrase"' <<<"$OV_PARAMS")
 ov_vault_update >/dev/null
 jq -e 'has("fido2")|not' <<< "$SAVED" >/dev/null
 printf 'ok - changing the Tomb key invalidates FIDO enrollment without changing the key bytes\n'
-# These mutation fixtures stub only Tomb's key rewrite and verify the saved
-# authorization descriptor cannot survive a changed recovery credential.
+# A failed rotation must leave the original file intact. Successful rotation
+# clears legacy copies on all references and keeps independent token keys.
 SAVED=$(jq --argjson fido "$DESC" '.fido2=$fido' <<< "$SAVED")
-ov_vault_tomb() { :; }
 OV_PARAMS='{"password":"new-recovery","old_password":"recovery-passphrase"}'
+(
+    ov_vault_verify_luks_key() { cat >/dev/null; return 1; }
+    assert_error key_verification_failed ov_vault_change_password "$SAVED"
+    cmp "$WORK/other.key" "$WORK/original.key"
+)
+(
+    cp "$WORK/original.key" "$WORK/shared.key"
+    SAVED=$(jq --arg path "$WORK/shared.key" '.key_file=$path' <<< "$V2")
+    ov_list() { jq --argjson old "$DESC" '[. + {id:"peer",fido2:($old+{vault_id:"peer"})}]' <<< "$SAVED"; }
+    ov_save() { printf '%s\n' "$3" > "$WORK/$2.json"; }
+    ov_vault_change_password "$SAVED" >/dev/null
+    jq -e '.fido2.version==2' "$WORK/vaulttest.json" >/dev/null
+    jq -e 'has("fido2")|not' "$WORK/peer.json" >/dev/null
+)
 ov_vault_change_password "$SAVED" >/dev/null
 jq -e 'has("fido2")|not' <<< "$SAVED" >/dev/null
-SAVED=$(jq --argjson fido "$DESC" '.fido2=$fido' <<< "$SAVED")
+SAVED=$(jq --argjson v2 "$V2" '.fido2=$v2.fido2' <<< "$SAVED")
+ov_vault_tomb() { :; }
 ov_vault_require_closed() { :; }
 ov_vault_pin() { OV_VAULT_CONTAINER_ALIAS=/dummy; }
 ov_vault_unpin() { :; }

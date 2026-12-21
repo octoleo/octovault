@@ -20,8 +20,8 @@ OV_HOME="$TEST_ROOT/home"
 mkdir -p "$OV_ROOT" "$OV_HOME" "$TEST_ROOT/storage" "$TEST_ROOT/source dir"
 # The common encrypted-credential implementation is independently tested. This
 # private disposable store isolates Restic tests from a machine TPM/host secret.
-ov_credential_set() { ov_id "$1"; mkdir -p "$OV_ROOT/credentials"; printf '%s' "$2" >"$OV_ROOT/credentials/$1"; }
-ov_credential_get() { ov_id "$1"; cat "$OV_ROOT/credentials/$1"; }
+ov_credential_set() { ov_id "$1"; mkdir -p "$OV_ROOT/credentials"; printf '%s' "$2" >"$OV_ROOT/credentials/$1.cred"; }
+ov_credential_get() { ov_id "$1"; cat "$OV_ROOT/credentials/$1.cred"; }
 ov_vault_is_open() { [[ ${TEST_VAULT_STATE:-closed} == open ]]; }
 ov_vault_attached() { case ${TEST_VAULT_STATE:-closed} in open) return 0;; closed) return 1;; *) return 2;; esac; }
 ov_schedule_sync() { :; }
@@ -52,6 +52,36 @@ assert_json "$(request destination.test "{\"id\":\"$destination_id\"}")" '.ok an
 expect_error invalid_endpoint destination.save '{"name":"Bad URL","type":"s3","endpoint":"https://secret@example.com","bucket":"bucket","access_key":"fake","secret_key":"fake"}'
 expect_error invalid_path destination.save '{"name":"Bad path","type":"local","path":"/tmp/../etc"}'
 expect_error fingerprint_required destination.save '{"name":"SSH","type":"sftp","host":"example.com","user":"backup","path":"/backup"}'
+
+printf 'Testing destination credential replacement, interrupted edits and shared references...\n'
+(
+    saved=$(request destination.save '{"name":"Temporary","type":"rest","endpoint":"https://example.test","rest_username":"owner","rest_password":"first"}')
+    id=$(jq -er .data.id <<<"$saved")
+    username=$(jq -er .data.credentials.rest_username <<<"$saved")
+    original=$(jq -er .data.credentials.rest_password <<<"$saved")
+    dir="$OV_ROOT/credentials"
+    touch "$dir/unrelated.cred"
+    # A failed second field must roll back the first without retiring the original.
+    expect_error invalid_parameter destination.save "{\"id\":\"$id\",\"rest_username\":\"changed\",\"rest_password\":\"invalid\\ninput\"}"
+    [[ $(ov_credential_get "$username") == owner && $(ov_credential_get "$original") == first ]]
+    [[ $(find "$dir" -name '*.cred' | wc -l) == 3 ]]
+    updated=$(request destination.save "{\"id\":\"$id\",\"rest_password\":\"second\"}")
+    replacement=$(jq -er .data.credentials.rest_password <<<"$updated")
+    [[ ! -e $dir/$original.cred && $(ov_credential_get "$replacement") == second ]]
+    [[ $(ov_credential_get "$username") == owner ]]
+    # A legacy switch to local storage may still reference the old REST account.
+    ov_save destinations another "$(jq -c '.data | .type="local" | .path="/backup"' <<<"$updated")"
+    assert_json "$(request destination.remove "{\"id\":\"$id\"}")" '.ok'
+    [[ -f $dir/$replacement.cred && -f $dir/$username.cred ]]
+    ov_credential_set repository-legacy temporary
+    ov_save repositories legacy '{"destination_id":"another","credential_id":"repository-legacy","repository":"/backup"}'
+    assert_json "$(request repository.recovery '{"id":"legacy"}')" '.ok and (.data | has("RESTIC_REST_PASSWORD") or has("RESTIC_REST_USERNAME") | not)'
+    assert_json "$(request repository.remove '{"id":"legacy"}')" '.ok'
+    [[ ! -e $dir/repository-legacy.cred ]]
+    assert_json "$(request destination.save '{"id":"another","name":"Local backup"}')" '.ok and .data.credentials == {}'
+    [[ ! -e $dir/$replacement.cred && ! -e $dir/$username.cred && -f $dir/unrelated.cred ]]
+    assert_json "$(request destination.remove '{"id":"another"}')" '.ok'
+)
 
 if ! command -v restic >/dev/null; then
     printf 'FAIL: install Restic to run the required local backup/restore integration tests.\n' >&2
@@ -181,7 +211,10 @@ copy_repository=$(request repository.create "$(jq -n --arg id "$destination_id" 
 copy_id=$(jq -r .data.id <<<"$copy_repository")
 assert_json "$(request repository.copy "{\"id\":\"$repository_id\",\"target_id\":\"$copy_id\",\"snapshot\":\"$snapshot_id\"}")" '.ok'
 assert_json "$(request repository.snapshots "{\"id\":\"$copy_id\"}")" '.ok and (.data | length == 1)'
+old_credential=$(jq -er .data.credential_id <<<"$repository")
+[[ -s $OV_ROOT/credentials/$old_credential.cred ]]
 assert_json "$(request repository.password "{\"id\":\"$repository_id\"}")" '.ok and .data.changed and .data.recovery_required'
+[[ ! -e $OV_ROOT/credentials/$old_credential.cred ]]
 recovery=$(request repository.recovery "{\"id\":\"$repository_id\"}")
 new_password=$(jq -r .data.RESTIC_PASSWORD <<<"$recovery")
 [[ $new_password != "$password" ]]
@@ -193,6 +226,9 @@ assert_json "$imported" '.ok'
 # shellcheck source=tests/repository-check-concurrency.sh
 source "$PROJECT_ROOT/tests/repository-check-concurrency.sh"
 test_repository_check_concurrency "$repository_id" "$copy_id" "$plan_id" "$(jq -er .data.id <<<"$imported")"
+imported_credential=$(jq -er .data.credential_id <<<"$imported")
+assert_json "$(request repository.remove "$(jq -c '.data | {id}' <<<"$imported")")" '.ok and .data.data_preserved'
+[[ ! -e $OV_ROOT/credentials/$imported_credential.cred ]]
 assert_json "$(request backup.save "{\"id\":\"$plan_id\",\"retention\":{\"keep_daily\":1}}")" '.ok'
 printf 'Second revision\n' >>"$TEST_ROOT/source dir/document.txt"
 assert_json "$(request backup.run "{\"id\":\"$plan_id\"}")" '.ok and .data.retention.successful'

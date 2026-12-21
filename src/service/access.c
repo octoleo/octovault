@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Included by daemon.c. Authorization belongs to the service. */
+#include "security-policy.h"
 #include "access-store.c"
 #include "access-recovery.c"
 
@@ -90,7 +91,7 @@ static AccessLease *access_lease_for(const gchar *sender, guint32 uid)
     const gchar *mode = store ? app_factor_mode(store, uid) : NULL;
     g_autofree gchar *fingerprint = mode ? app_factor_fingerprint(store, uid) : NULL;
     gboolean entitled = mode && !g_strcmp0(fingerprint, lease->profile_fingerprint) && (g_str_equal(lease->scope, "system") ||
-        (g_str_equal(lease->scope, "view") && g_str_equal(mode, "none")) ||
+        (g_str_equal(lease->scope, "view") && !ov_mode_admin(mode)) ||
         (g_str_equal(lease->scope, "personal") && access_store_granted(store, uid)));
     if (store) json_object_unref(store);
     g_clear_error(&error);
@@ -312,6 +313,7 @@ static JsonObject *access_status_data(Pending *p, JsonObject *store)
     JsonObject *data = json_object_new();
     json_object_set_boolean_member(data, "authorized", lease != NULL);
     json_object_set_string_member(data, "app_mode", mode ? mode : "unavailable");
+    app_factor_status(data, store, p->uid);
     json_object_set_string_member(data, "scope", lease ? lease->scope : "none");
     if (lease) json_object_set_int_member(data, "expires_at", lease->expires_at);
     else json_object_set_null_member(data, "expires_at");
@@ -449,7 +451,11 @@ static void access_one_shot(Pending *p)
     if (!configured_task) {
         JsonObject *store = access_store_load(NULL);
         const gchar *mode = store ? app_factor_mode(store, p->uid) : NULL;
-        gboolean allowed = mode && (!strcmp(mode, "admin") || !strcmp(mode, "none"));
+        g_autoptr(JsonObject) params = access_params(p);
+        const gchar *action = ov_action_for(p->op, params);
+        const gchar *rule = mode && action ? app_factor_action_mode(store, p->uid, action) : mode;
+        gboolean allowed = mode && rule && !ov_mode_pin(mode) && !ov_mode_key(mode) &&
+            !ov_mode_pin(rule) && !ov_mode_key(rule);
         if (store) json_object_unref(store);
         if (!allowed) {
             access_error(p, "AUTH_SESSION_UNAVAILABLE", "Complete your application authentication in an active local session."); return;
@@ -716,7 +722,79 @@ static void access_create_lease(Pending *p, const gchar *scope, JsonObject *stor
     g_hash_table_replace(access_leases, g_strdup(p->sender), lease);
 }
 
-static void access_require_lease(Pending *p)
+/* An action proof is single-use and tied to the authenticated session, scope
+ * and the exact submitted operation. Never forward it to a worker. */
+static gboolean access_action_check(Pending *p, JsonObject *store, const gchar *required_polkit)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, p->request, -1, NULL)) {
+        access_error(p, "INVALID_REQUEST", "Cannot read the action request.");
+        return FALSE;
+    }
+    JsonNode *root = json_parser_get_root(parser);
+    JsonObject *request = json_node_get_object(root);
+    JsonObject *params = app_key_object(request, "params");
+    const gchar *action = ov_action_for(p->op, params);
+    const gchar *mode = action ? app_factor_action_mode(store, p->uid, action) : "none";
+    gboolean submitted = json_object_has_member(request, "action_proof");
+    if (!mode || (submitted && !(ov_mode_pin(mode) || ov_mode_key(mode)))) {
+        access_error(p, "AUTH_DENIED", "The action or its security settings changed. Start again.");
+        return FALSE;
+    }
+    if (!p->action_verified && (ov_mode_pin(mode) || ov_mode_key(mode))) {
+        /* The service alone chooses the rule. The credential channel contains
+         * no routing information, only secret values for the selected action. */
+        g_autoptr(JsonObject) proof = NULL;
+        if (submitted) {
+            JsonObject *input = app_key_object(request, "action_proof");
+            if (!input) {
+                access_error(p, "AUTH_DENIED", "Invalid action proof.");
+                return FALSE;
+            }
+            proof = json_object_ref(input);
+            json_object_remove_member(request, "action_proof");
+        }
+        gchar *clean = ov_json_encode(root, FALSE);
+        wipe(p->request); g_free(p->request); p->request = clean;
+        g_autofree gchar *binding = g_compute_checksum_for_string(G_CHECKSUM_SHA256, clean, -1);
+        if (!proof) {
+            JsonNode *reply = app_factor_action_begin(p, store, action, binding);
+            JsonObject *result = json_node_get_object(reply);
+            if (json_object_get_boolean_member(result, "ok")) {
+                JsonObject *error = json_object_new();
+                json_object_set_string_member(error, "code", "AUTH_ACTION_REQUIRED");
+                json_object_set_string_member(error, "message", "Authenticate again to approve this action.");
+                json_object_set_boolean_member(result, "ok", FALSE);
+                json_object_set_object_member(result, "error", error);
+            }
+            access_reply(p, reply);
+            return FALSE;
+        }
+        g_autoptr(GError) error = NULL;
+        p->action_verified = app_factor_action_verify(p, store, proof, action, binding, &error);
+        app_factor_wipe_params(proof);
+        if (!p->action_verified) {
+            access_error(p, "AUTH_FACTOR_DENIED", error ? error->message : "Authentication failed.");
+            return FALSE;
+        }
+    }
+    if (!required_polkit && ov_mode_admin(mode)) {
+        required_polkit = "io.vdm.octovault.manage";
+        if (!strcmp(action, "recovery")) {
+            /* Preserve the original personal recovery policy for accounts
+             * without a configured profile. Explicit admin rules use admin. */
+            required_polkit = !strcmp(p->scope, "personal") && !app_factor_profile(store, p->uid)
+                ? "io.vdm.octovault.personal-recovery" : "io.vdm.octovault.recovery";
+        }
+    }
+    if (required_polkit && !p->auth_completed) {
+        access_check_polkit(p, required_polkit, TRUE);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void access_require_lease(Pending *p, JsonObject *store)
 {
     AccessLease *lease = access_lease_for(p->sender, p->uid);
     if (!lease || g_strcmp0(lease->session_path, p->session_path)) {
@@ -744,10 +822,7 @@ static void access_require_lease(Pending *p)
             access_error(p, "admin_required", "Personal recovery requires a repository and destination created with your personal access. Unlock system administration for a system resource."); return;
         }
     }
-    if (!strcmp(p->op, "repository.recovery") && !p->auth_completed) {
-        access_check_polkit(p, !strcmp(p->scope, "personal") ? "io.vdm.octovault.personal-recovery" : "io.vdm.octovault.recovery", TRUE); return;
-    }
-    submit_authorized(p);
+    if (access_action_check(p, store, NULL)) submit_authorized(p);
 }
 static void access_finish_unlock(Pending *p, JsonObject *store, const gchar *scope)
 {
@@ -770,7 +845,7 @@ static void access_unlock_application(Pending *p, JsonObject *store)
     JsonObject *params = access_params(p);
     const gchar *requested = access_string(params, "scope");
     gboolean personal = access_store_granted(store, p->uid);
-    gboolean ask_admin = strcmp(mode, "none") || !strcmp(requested, "system");
+    gboolean ask_admin = ov_mode_admin(mode) || !strcmp(requested, "system");
     const gchar *scope = requested;
     if (!*scope || !strcmp(scope, "app"))
         scope = ask_admin ? "system" : personal ? "personal" : "view";
@@ -794,7 +869,7 @@ static void access_unlock_application(Pending *p, JsonObject *store)
         access_error(p, "PERSONAL_ACCESS_REQUIRED", "An administrator has not granted personal access to this account.");
     } else if (ask_admin && !p->auth_completed) {
         access_check_polkit(p, "io.vdm.octovault.session", TRUE);
-    } else if (!strcmp(mode, "pin") || !strcmp(mode, "key")) {
+    } else if (ov_mode_pin(mode) || ov_mode_key(mode)) {
         p->one_shot = TRUE;
         access_reply(p, app_factor_begin(p, store, scope));
     } else {
@@ -828,7 +903,8 @@ static void access_session_ready(Pending *p)
         gchar *scope = app_factor_verify(p, store, params, &error);
         app_factor_wipe_params(params);
         json_object_unref(params);
-        if (scope && (!strcmp(scope, "system") || (!strcmp(scope, "personal") && access_store_granted(store, p->uid)))) {
+        if (scope && (!strcmp(scope, "system") || !strcmp(scope, "view") ||
+                      (!strcmp(scope, "personal") && access_store_granted(store, p->uid)))) {
             access_finish_unlock(p, store, scope);
         } else {
             access_error(p, "AUTH_FACTOR_DENIED", error ? error->message : "Application authentication failed.");
@@ -877,7 +953,10 @@ static void access_session_ready(Pending *p)
             p->scope = g_strdup("system");
             json_object_unref(store); access_reply(p, access_success(result)); return;
         }
-        if (!p->auth_completed) { json_object_unref(store); access_check_polkit(p, "io.vdm.octovault.delegate", TRUE); return; }
+        g_free(p->scope); p->scope = g_strdup("system");
+        if (!access_action_check(p, store, "io.vdm.octovault.delegate")) {
+            json_object_unref(store); return;
+        }
         JsonObject *params = access_params(p); const gchar *user = access_string(params, "user");
         gboolean grant = !strcmp(p->op, "access.grant");
         if (!access_store_change(store, user, grant, p->uid, &error) || !access_store_save(store, &error)) {
@@ -890,7 +969,7 @@ static void access_session_ready(Pending *p)
         json_object_unref(params); json_object_unref(store); access_revoke_all();
         access_reply(p, access_success(result)); return;
     }
-    json_object_unref(store); access_require_lease(p);
+    access_require_lease(p, store); json_object_unref(store);
 }
 static void access_begin_request(Pending *p)
 {

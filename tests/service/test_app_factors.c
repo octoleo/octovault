@@ -146,6 +146,129 @@ static void hardware_assertion_semantics(void)
     EVP_PKEY_free(key);
 }
 
+static JsonObject *sign_challenge(EVP_PKEY *key, const gchar *challenge)
+{
+    g_autoptr(GBytes) nonce = app_key_decode(challenge, 32, 32);
+    g_assert_nonnull(nonce);
+    return signed_proof(key, OV_APP_RP, 5, g_bytes_get_data(nonce, NULL));
+}
+
+static void action_policy(void)
+{
+    Pending p = caller();
+    p.scope = "personal";
+    g_autoptr(JsonObject) store = access_store_empty(), request = json_object_new();
+    JsonObject *actions = json_object_new();
+    json_object_set_object_member(request, "actions", actions);
+    json_object_set_string_member(request, "mode", "none");
+    g_assert_cmpstr(app_factor_action_mode(store, p.uid, "recovery"), ==, "admin");
+    g_assert_null(app_factor_action_mode(store, p.uid, "unknown"));
+    json_object_set_string_member(actions, "unexpected", "none");
+    g_autoptr(JsonNode) bad = app_factor_configure_begin(&p, store, request);
+    g_assert_null(data_of(bad));
+    json_object_remove_member(actions, "unexpected");
+    json_object_set_string_member(actions, "recovery", "unexpected");
+    g_autoptr(JsonNode) invalid = app_factor_configure_begin(&p, store, request);
+    g_assert_null(data_of(invalid));
+    json_object_set_string_member(actions, "recovery", "pin-key");
+    json_object_set_string_member(actions, "restore", "pin-only");
+    json_object_set_string_member(actions, "delete", "key-only");
+    json_object_set_string_member(actions, "export", "inherit");
+
+    /* Registration is needed for both action factors even without a login
+     * prompt. Mutating the submitted settings cannot change a pending policy. */
+    g_autoptr(JsonNode) begin = app_factor_configure_begin(&p, store, request);
+    JsonObject *challenge = data_of(begin);
+    g_assert_cmpstr(app_key_string(challenge, "mode"), ==, "pin-key");
+    g_assert_cmpstr(app_key_string(challenge, "app_mode"), ==, "none");
+    json_object_set_string_member(actions, "recovery", "none");
+    g_autoptr(JsonObject) params = json_object_new(), profile = json_object_new();
+    json_object_set_string_member(params, "challenge", app_key_string(challenge, "challenge"));
+    json_object_set_string_member(params, "new_recovery_code", saved_code);
+    json_object_set_string_member(params, "new_pin", "914203");
+    AppChallenge *c = app_factor_take(&p, store, params, TRUE);
+    g_assert_nonnull(c);
+    g_autoptr(JsonObject) incomplete = json_object_new();
+    g_assert_false(app_factor_new_profile(c, NULL, params, incomplete));
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "prime256v1");
+    g_assert_nonnull(key);
+    guchar pub[65];
+    size_t length = 0;
+    g_assert_cmpint(EVP_PKEY_get_octet_string_param(key, OSSL_PKEY_PARAM_PUB_KEY, pub, sizeof(pub), &length), ==, 1);
+    g_assert_cmpuint(length, ==, 65);
+    JsonObject *enroll = json_object_new();
+    json_object_set_object_member(params, "enrollment", enroll);
+    app_key_bytes(enroll, "public_key", pub + 1, 64);
+    app_key_bytes(enroll, "credential", (const guchar *)"test", 4);
+    json_object_set_object_member(enroll, "assertion", sign_challenge(key, app_key_string(challenge, "new_key_challenge")));
+    g_assert_true(app_factor_new_profile(c, NULL, params, profile));
+    app_factor_challenge_free(c);
+    JsonObject *profiles = json_object_new();
+    json_object_set_object_member(store, "app_profiles", profiles);
+    json_object_set_object_member(profiles, "1000", json_object_ref(profile));
+    g_assert_cmpstr(app_factor_mode(store, p.uid), ==, "none");
+    g_assert_cmpstr(app_factor_action_mode(store, p.uid, "recovery"), ==, "pin-key");
+    g_assert_cmpstr(app_factor_action_mode(store, p.uid, "restore"), ==, "pin-only");
+    g_assert_cmpstr(app_factor_action_mode(store, p.uid, "delete"), ==, "key-only");
+    g_assert_cmpstr(app_factor_action_mode(store, p.uid, "export"), ==, "none");
+    g_autoptr(JsonObject) status = json_object_new();
+    app_factor_status(status, store, p.uid);
+    g_assert_true(json_object_get_boolean_member(status, "has_pin"));
+    g_assert_true(json_object_get_boolean_member(status, "has_key"));
+    g_assert_cmpuint(json_object_get_size(status), ==, 3);
+
+    /* An action proof cannot grant a lease, authorize a different request, or
+     * survive a scope change. The combined option requires both proofs. */
+    for (guint i = 0; i < 5; i++) {
+        g_autoptr(JsonNode) reply = app_factor_action_begin(&p, store, "recovery", "repo-1");
+        const char *nonce = app_key_string(data_of(reply), "challenge");
+        g_autoptr(JsonObject) proof = json_object_new();
+        json_object_set_string_member(proof, "challenge", nonce);
+        g_autoptr(GError) error = NULL;
+        if (!i) {
+            c = app_factor_take(&p, store, proof, FALSE);
+            g_assert_nonnull(c);
+            json_object_set_string_member(proof, "pin", "914203");
+            g_assert_false(app_factor_match(c, profile, proof));
+            json_object_set_object_member(proof, "assertion", sign_challenge(key, nonce));
+            g_assert_true(app_factor_match(c, profile, proof));
+            json_object_remove_member(proof, "pin");
+            g_assert_false(app_factor_match(c, profile, proof));
+            app_factor_challenge_free(c);
+        } else if (i == 1) {
+            g_assert_null(app_factor_verify(&p, store, proof, &error));
+        } else {
+            Pending other = p;
+            if (i == 2) other.scope = "system";
+            g_assert_false(app_factor_action_verify(&other, store, proof, i == 3 ? "restore" : "recovery",
+                                                    i == 4 ? "repo-2" : "repo-1", &error));
+        }
+        g_assert_false(app_factor_has_challenge(p.sender));
+    }
+    /* Removing a single rule must prove its old factors even when the login
+     * and settings rules are both "none" and other rules still use them. */
+    json_object_set_boolean_member(request, "preserve_factors", TRUE);
+    g_autoptr(JsonNode) edit = app_factor_configure_begin(&p, store, request);
+    g_assert_cmpstr(app_key_string(data_of(edit), "current_mode"), ==, "pin-key");
+    g_assert_cmpstr(app_key_string(data_of(edit), "mode"), ==, "none");
+    g_assert_false(json_object_get_boolean_member(data_of(edit), "can_recover"));
+    json_object_set_string_member(params, "challenge", app_key_string(data_of(edit), "challenge"));
+    c = app_factor_take(&p, store, params, TRUE);
+    g_assert_nonnull(c);
+    json_object_set_string_member(params, "recovery_code", saved_code);
+    g_assert_false(app_factor_match(c, profile, params));
+    g_autoptr(JsonObject) retained = json_object_new();
+    g_assert_true(app_factor_new_profile(c, profile, params, retained));
+    g_assert_cmpstr(app_key_string(retained, "verifier"), ==, app_key_string(profile, "verifier"));
+    g_assert_cmpstr(app_key_string(retained, "credential"), ==, app_key_string(profile, "credential"));
+    g_assert_cmpstr(app_key_string(retained, "recovery_hash"), ==, app_key_string(profile, "recovery_hash"));
+    app_factor_challenge_free(c);
+    json_object_remove_member(profile, "public_key");
+    g_assert_null(app_factor_mode(store, p.uid));
+    EVP_PKEY_free(key);
+    app_factor_revoke_all();
+}
+
 static void private_storage_and_recovery(void)
 {
     if (geteuid() != 0) { g_test_skip("Root-private policy and throttle records require a root-owned /run."); return; }
@@ -186,6 +309,12 @@ static void private_storage_and_recovery(void)
     g_autofree gchar *scope = app_factor_verify(&p, store, params, &error);
     g_assert_cmpstr(scope, ==, "system"); g_assert_cmpuint(p.duration, ==, 90);
     g_assert_null(app_factor_verify(&p, store, params, &error)); g_clear_error(&error);
+    p.scope = scope;
+    g_autoptr(JsonNode) action = app_factor_action_begin(&p, store, "recovery", "repo-1");
+    json_object_set_string_member(params, "challenge", app_key_string(data_of(action), "challenge"));
+    g_assert_true(app_factor_action_verify(&p, store, params, "recovery", "repo-1", &error));
+    g_assert_false(app_factor_action_verify(&p, store, params, "recovery", "repo-1", &error));
+    g_clear_error(&error);
     g_autofree gchar *recover = issue(&p, store, "pin");
     json_object_set_string_member(params, "challenge", recover);
     json_object_set_string_member(params, "recovery_code", saved_code);
@@ -214,6 +343,7 @@ int main(int argc, char **argv)
     g_test_add_func("/app-factors/connection-session-and-replay", challenge_bindings);
     g_test_add_func("/app-factors/pin-and-recovery-format", memory_hard_pin_and_input);
     g_test_add_func("/app-factors/fido-signature-presence-verification-rp", hardware_assertion_semantics);
+    g_test_add_func("/app-factors/action-policy-and-combined-proofs", action_policy);
     g_test_add_func("/app-factors/persistent-rate-and-rotation", private_storage_and_recovery);
     int status = g_test_run();
     g_autofree gchar *rate = g_build_filename(directory, "app-attempts-1000", NULL);

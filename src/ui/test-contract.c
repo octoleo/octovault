@@ -468,7 +468,7 @@ static void test_access_resource_scope(void)
     json_object_set_string_member(app.access_state,"scope","personal");
     g_autoptr(JsonObject) repository=json_object_new();
     json_object_set_string_member(repository,"id","from-plan");
-    const char *recovery[]={"repository.snapshots","repository.files","repository.find","repository.restore-options","repository.restore"};
+    const char *recovery[]={"repository.recovery","repository.snapshots","repository.files","repository.find","repository.restore-options","repository.restore"};
     for(guint i=0;i<G_N_ELEMENTS(recovery);i++)
         g_assert_false(access_record_requires_system(&app,recovery[i],repository));
     app.collections[2]=parse_json("[{\"id\":\"from-plan\"}]",NULL);
@@ -476,6 +476,12 @@ static void test_access_resource_scope(void)
         g_assert_true(access_record_requires_system(&app,recovery[i],repository));
     json_object_set_string_member(json_array_get_object_element(json_node_get_array(app.collections[2]),0),"execution_scope","personal");
     g_assert_false(access_record_requires_system(&app,"repository.snapshots",repository));
+    g_clear_pointer(&app.collections[2],json_node_free);
+    backup_setup_cache_scoped(&app,2,"from-plan","New personal storage","personal");
+    g_assert_false(access_record_requires_system(&app,"repository.recovery",repository));
+    g_clear_pointer(&app.collections[2],json_node_free);
+    backup_setup_cache_scoped(&app,2,"from-plan","System storage","system");
+    g_assert_true(access_record_requires_system(&app,"repository.recovery",repository));
     g_clear_pointer(&app.collections[2],json_node_free);
     JsonObject *legacy=json_object_new();json_object_set_string_member(legacy,"id","legacy-vault");
     g_assert_true(access_record_requires_system(&app,"vault.open",legacy));
@@ -893,6 +899,34 @@ static void test_native_vault_credential_removal(void)
     g_queue_free(app.pending_unlocks);
     g_free(app.current_unlock);
     json_node_free(app.collections[0]);
+    json_object_unref(app.access_state);
+}
+
+static void test_native_personal_backup_recovery(void)
+{
+    if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) { g_test_skip("Native GTK test requires a display."); return; }
+    if (!g_test_subprocess()) { g_test_trap_subprocess(NULL, 20*G_USEC_PER_SEC, 0); g_test_trap_assert_passed(); return; }
+    gtk_init(); adw_init();
+    App app = {.preview_instance=TRUE};
+    app.window = GTK_WINDOW(gtk_window_new());
+    g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"personal\",\"capabilities\":[\"repository.recovery\"]}", NULL);
+    access_apply(&app, json_node_get_object(grant));
+    open_backup_setup(&app);
+    BackupSetup *setup = app.backup_setup;
+    setup->expected_operation = "repository.create";
+    setup->waiting = TRUE;
+    g_autoptr(JsonNode) created = parse_json("{\"id\":\"fresh\",\"name\":\"New storage\",\"execution_scope\":\"personal\"}", NULL);
+    g_assert_true(backup_setup_handle_result(&app, "repository.create", created, NULL));
+    /* Preview rejects dispatch after the access checks. No administrator
+     * gate should have opened and the user must be able to retry. */
+    g_assert_null(test_named_window("Authorization required"));
+    g_assert_cmpint(setup->stage, ==, BACKUP_SETUP_RECOVERY);
+    g_assert_false(setup->waiting);
+    g_assert_null(setup->expected_operation);
+    g_assert_true(gtk_widget_get_sensitive(setup->next));
+    gtk_window_destroy(setup->window);
+    gtk_window_destroy(app.window);
+    json_node_free(app.collections[2]);
     json_object_unref(app.access_state);
 }
 
@@ -1477,6 +1511,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/fido-shared-key-contract",test_fido_and_shared_key_contract);
     g_test_add_func("/ui/native-vault-lock-settings",test_native_vault_lock_settings);
     g_test_add_func("/ui/native-vault-credential-removal",test_native_vault_credential_removal);
+    g_test_add_func("/ui/native-personal-backup-recovery",test_native_personal_backup_recovery);
     g_test_add_func("/ui/native-connect-existing-backup",test_native_connect_existing_backup);
     g_test_add_func("/ui/native-snapshot-item-restore",test_native_snapshot_item_restore);
     g_test_add_func("/ui/native-dashboard-lock",test_native_dashboard_lock);

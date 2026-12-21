@@ -25,13 +25,13 @@ gui: build/octovault-gtk build/unlock-prompt
 build:
 	mkdir -p $@
 
-build/octovaultd: src/service/daemon.c src/service/access.c src/service/access-store.c src/service/access-recovery.c src/service/app-factors.c src/service/app-key.h src/service/standalone.c src/service/client.c src/service/client.h | build
+build/octovaultd: src/service/daemon.c src/service/access.c src/service/access-store.c src/service/access-recovery.c src/service/app-factors.c src/service/app-key.h src/service/standalone.c src/service/client.c src/service/client.h src/service/security-policy.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(CORE_CFLAGS) $(AUTH_CFLAGS) src/service/daemon.c src/service/client.c -o $@ $(LDFLAGS) $(CORE_LIBS) $(AUTH_LIBS)
 
-build/octovault: VERSION src/service/cli.c src/service/client.c src/service/client.h | build
+build/octovault: VERSION src/service/cli.c src/service/client.c src/service/client.h src/service/security-policy.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(CORE_CFLAGS) src/service/cli.c src/service/client.c -o $@ $(LDFLAGS) $(CORE_LIBS)
 
-build/octovault-gtk: VERSION src/ui/main.c src/ui/activity-view.c src/ui/file-picker.c src/ui/folder-launcher.c src/ui/backup-setup.c src/ui/recovery-browser.c src/ui/unlock-flow.c src/ui/application-security.c src/service/client.c src/service/client.h | build
+build/octovault-gtk: VERSION src/ui/main.c src/ui/activity-view.c src/ui/file-picker.c src/ui/folder-launcher.c src/ui/backup-setup.c src/ui/recovery-browser.c src/ui/unlock-flow.c src/ui/application-security.c src/service/client.c src/service/client.h src/service/security-policy.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(GUI_CFLAGS) src/ui/main.c src/service/client.c -o $@ $(LDFLAGS) $(GUI_LIBS)
 
 build/octovault-session: src/session/main.c src/service/client.c src/service/client.h | build

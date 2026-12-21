@@ -132,6 +132,51 @@ static void cancelled_removal_commit_boundary(void)
     g_assert_cmpint(g_rmdir(owner), ==, 0);
 }
 
+static void private_enrollment_packet(void)
+{
+    const gchar *request = "{\"op\":\"vault.update\",\"params\":{\"id\":\"vault\",\"password\":\"\",\"fido2\":{\"pin\":\"\"}}}";
+    static const char packet[] = "fixture passphrase\0fixture PIN";
+    const gsize lengths[] = {sizeof(packet)-1, strlen(packet), strlen(packet)+1, sizeof(packet)};
+    for (guint i = 0; i < G_N_ELEMENTS(lengths); i++) {
+        int pair[2];
+        g_assert_cmpint(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), ==, 0);
+        Job job = {.op = "vault.update", .request = g_strdup(request), .secret_field = "password", .secret_handle = pair[1] + 1};
+        g_assert_cmpint(send(pair[0], packet, lengths[i], MSG_NOSIGNAL), ==, (ssize_t)lengths[i]);
+        g_assert_cmpint(job_read_credential(&job), ==, i == 0);
+        g_assert_cmpint(job.secret_handle, ==, 0);
+        if (!i) {
+            g_assert_nonnull(strstr(job.request, "\"password\":\"fixture passphrase\""));
+            g_assert_nonnull(strstr(job.request, "\"pin\":\"fixture PIN\""));
+        } else g_assert_cmpstr(job.request, ==, request);
+        wipe(job.request); g_free(job.request); close(pair[0]);
+    }
+}
+
+static void action_policy(void)
+{
+    g_autoptr(JsonObject) params = json_object_new();
+    g_assert_cmpstr(ov_action_for("repository.recovery", params), ==, "recovery");
+    g_assert_cmpstr(ov_action_for("repository.restore", params), ==, "restore");
+    g_assert_cmpstr(ov_action_for("repository.password", params), ==, "credentials");
+    g_assert_cmpstr(ov_action_for("vault.passwd", params), ==, "passphrase");
+    g_assert_cmpstr(ov_action_for("vault.setkey", params), ==, "replace");
+    g_assert_cmpstr(ov_action_for("vault.key-export", params), ==, "export");
+    g_assert_cmpstr(ov_action_for("access.revoke", params), ==, "security");
+    g_assert_null(ov_action_for("backup.run", params));
+    g_assert_null(ov_action_for("vault.update", params));
+    g_assert_null(ov_action_for("destination.save", params));
+    json_object_set_string_member(params, "id", "existing");
+    g_assert_cmpstr(ov_action_for("destination.save", params), ==, "credentials");
+    json_object_set_boolean_member(params, "dry_run", TRUE);
+    g_assert_null(ov_action_for("repository.forget", params));
+    json_object_set_boolean_member(params, "dry_run", FALSE);
+    g_assert_cmpstr(ov_action_for("repository.forget", params), ==, "delete");
+    json_object_set_null_member(params, "fido2");
+    g_assert_cmpstr(ov_action_for("vault.update", params), ==, "fido");
+    json_object_set_object_member(params, "fido2", json_object_new());
+    g_assert_cmpstr(ov_action_for("vault.update", params), ==, "fido");
+}
+
 static void private_credential_packet(void)
 {
     const gchar *request = "{\"op\":\"vault.open\",\"params\":{\"fido2_pin\":\"\"}}";
@@ -900,16 +945,26 @@ static void one_shot_session_removed(void)
 }
 static void hidden_terminal_result_is_typed(void)
 {
-    Job j = { .id = "job", .op = "repository.recovery", .state = "succeeded", .stage = "done", .message = "Complete" };
+    reset_access();
+    Job *j = g_new0(Job, 1);
+    j->id = g_strdup("job"); j->op = g_strdup("repository.recovery");
+    j->state = g_strdup("succeeded"); j->stage = g_strdup("done"); j->message = g_strdup("Complete");
+    j->finished = 1;
+    g_hash_table_insert(jobs, j->id, j);
     JsonObject *secret = json_object_new(); json_object_set_string_member(secret, "password", "never-expose-this");
-    j.result = access_success(secret);
-    gchar *encoded = serialize_job(&j, FALSE);
+    j->result = access_success(secret);
+    gchar *encoded = poll_job(j, FALSE);
     g_assert_null(strstr(encoded, "never-expose-this"));
     JsonParser *parser = json_parser_new(); g_assert_true(json_parser_load_from_data(parser, encoded, -1, NULL));
     JsonObject *result = json_object_get_object_member(json_node_get_object(json_parser_get_root(parser)), "result");
     g_assert_false(json_object_get_boolean_member(result, "ok"));
     g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(result, "error"), "code"), ==, "AUTH_REVOKED");
-    g_free(encoded); g_object_unref(parser); json_node_unref(j.result);
+    g_free(encoded); g_object_unref(parser);
+    g_assert_true(g_hash_table_contains(jobs, "job"));
+    encoded = poll_job(j, TRUE);
+    g_assert_nonnull(strstr(encoded, "never-expose-this"));
+    g_assert_false(g_hash_table_contains(jobs, "job"));
+    g_free(encoded);
 }
 
 int main(int argc, char **argv)
@@ -923,6 +978,8 @@ int main(int argc, char **argv)
     g_test_add_func("/daemon/restore-cancel-commit-boundary", cancelled_restore_commit_boundary);
     g_test_add_func("/daemon/removal-cancel-commit-boundary", cancelled_removal_commit_boundary);
     g_test_add_func("/daemon/private-credential-dbus", private_credential_dbus);
+    g_test_add_func("/daemon/action-policy", action_policy);
+    g_test_add_func("/daemon/private-enrollment", private_enrollment_packet);
     g_test_add_func("/daemon/private-vault-credential", private_credential_packet);
     g_test_add_func("/daemon/identity-overrides", identity_overrides);
     g_test_add_func("/daemon/request-and-authorization", valid_request);

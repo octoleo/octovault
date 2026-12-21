@@ -30,6 +30,28 @@ static void cancel_child(int signal_number)
     _exit(128 + signal_number);
 }
 
+/* Steghide prints each prompt before disabling echo with TCSAFLUSH. Input
+ * sent on the prompt alone can be discarded. Start with echo on so that its
+ * transition to hidden input is observable for both prompts. Fail closed
+ * if the child exits or never switches modes. */
+static int wait_for_hidden_input(int master, time_t deadline)
+{
+    struct pollfd pty = {master, 0, 0};
+    struct termios mode;
+    struct timespec limit, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &limit) < 0) return 0;
+    limit.tv_sec += 5;
+    while (time(NULL) < deadline) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0 || now.tv_sec > limit.tv_sec ||
+            (now.tv_sec == limit.tv_sec && now.tv_nsec >= limit.tv_nsec)) return 0;
+        if (tcgetattr(master, &mode) < 0) return 0;
+        if (!(mode.c_lflag & ECHO)) return 1;
+        /* Poll for hangup between mode checks. */
+        if (poll(&pty, 1, 10) != 0) return 0;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int embed = argc == 5 && !strcmp(argv[1], "embed");
@@ -58,7 +80,7 @@ int main(int argc, char **argv)
     terminal.c_iflag = ICRNL;
     terminal.c_oflag = OPOST | ONLCR;
     terminal.c_cflag = CS8 | CREAD | CLOCAL;
-    terminal.c_lflag = ICANON | ISIG;
+    terminal.c_lflag = ICANON | ISIG | ECHO;
     terminal.c_cc[VEOF] = 4;
     terminal.c_cc[VINTR] = 3;
     signal(SIGTERM, cancel_child); signal(SIGINT, cancel_child); signal(SIGHUP, cancel_child);
@@ -88,7 +110,7 @@ int main(int argc, char **argv)
                 memcpy(pending + used, chunk, (size_t)count);
                 used += (size_t)count; pending[used] = 0;
                 if (strcasestr(pending, "passphrase:")) {
-                    if (++prompts > 2) break;
+                    if (++prompts > (embed ? 2 : 1) || !wait_for_hidden_input(master, deadline)) break;
                     size_t sent = 0;
                     while (sent < size + 1) {
                         ssize_t written = write(master, secret + sent, size + 1 - sent);
