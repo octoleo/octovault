@@ -9,6 +9,7 @@ OV_RESTORE_TARGET=
 OV_BACKUP_GUARDED_PID=
 OV_BACKUP_DIRECT=false
 OV_REPOSITORY_LOCK_FDS=()
+OV_PENDING_DESTINATION=
 
 # shellcheck source=lib/octovault/restore.sh
 source "${BASH_SOURCE[0]%/*}/restore.sh"
@@ -88,6 +89,10 @@ ov_backup_stop_engine() {
 
 ov_backup_cleanup() {
     ov_backup_stop_engine
+    if [[ -n ${OV_PENDING_DESTINATION:-} ]]; then
+        ov_backup_retire_credentials "$OV_PENDING_DESTINATION"
+        OV_PENDING_DESTINATION=
+    fi
     [[ -z ${OV_BACKUP_TMP:-} ]] || rm -rf -- "$OV_BACKUP_TMP"
     [[ -z ${OV_BACKUP_IO:-} || ${OV_BACKUP_IO:-} == "${OV_BACKUP_TMP:-}" ]] || rm -rf -- "$OV_BACKUP_IO"
     unset OV_BACKUP_TMP OV_BACKUP_IO OV_BACKUP_WORKSPACE_SCOPE
@@ -233,10 +238,64 @@ ov_backup_save_record() {
     ov_save "$collection" "$id" "$record"
 }
 
+# Retire only credentials from the replaced registration. Keep any still in
+# use, including shared references, and leave files alone on an uncertain read.
+# Configuration writers hold backup.lock until after the record is published.
+ov_backup_retire_credentials() {
+    local previous=$1 references reference file directory="$OV_ROOT/credentials"
+    local -a records=()
+    [[ -d $directory && ! -L $directory ]] || return 0
+    references=$(jq -r '(.credential_id, (.credentials // {})[]) | strings |
+        select(test("\\A(destination|repository)-[a-zA-Z0-9_-]+\\z") and length <= 64)' <<<"$previous") || return 0
+    [[ -n $references ]] || return 0
+    for file in "$OV_ROOT"/{destinations,repositories}/*.json; do
+        [[ -e $file || -L $file ]] || continue
+        [[ -f $file && ! -L $file ]] || return 0
+        records+=("$file")
+    done
+    while IFS= read -r reference; do
+        file="$directory/$reference.cred"
+        [[ -f $file && ! -L $file ]] || continue
+        if (( ${#records[@]} )) && ! jq -es --arg ref "$reference" --argjson count "${#records[@]}" '
+            length == $count and
+            all(.[]; .schema_version == 1 and .credential_id != $ref and
+                all((.credentials // {})[]; . != $ref))' "${records[@]}" >/dev/null 2>&1; then
+            continue
+        fi
+        rm -f -- "$file" || ov_progress cleanup 'An obsolete encrypted backup credential could not be removed.' -1
+    done <<<"$references"
+}
+
+# Use a new name for each changed secret. An interrupted multi-field edit must
+# not overwrite a working credential before the new configuration is committed.
+ov_backup_new_reference() {
+    local reference suffix
+    while :; do
+        suffix=$(ov_new_id) || return 1
+        reference="$1-${suffix:0:12}"
+        [[ -e $OV_ROOT/credentials/$reference.cred || -L $OV_ROOT/credentials/$reference.cred ]] || break
+    done
+    printf '%s' "$reference"
+}
+
 ov_backup_get_destination() {
     ov_load destinations "$1"
     OV_DESTINATION=$OV_RECORD
     ov_backup_require_record "$OV_DESTINATION" destination
+}
+
+# Older registrations may still refer to secrets for a previous storage type.
+# Select only the current backend's fields for both saving and recovery.
+# shellcheck disable=SC2034 # The nameref populates the caller's array.
+ov_destination_credential_fields() {
+    local -n selected_fields=$2
+    case $1 in
+        local) selected_fields=() ;;
+        s3) selected_fields=(access_key secret_key) ;;
+        sftp) selected_fields=(ssh_private_key ssh_passphrase) ;;
+        rest) selected_fields=(rest_username rest_password) ;;
+        *) ov_fail invalid_type 'Destination type must be local, s3, sftp or rest.' ;;
+    esac
 }
 
 ov_backup_url() {
@@ -335,11 +394,18 @@ ov_backup_prepare_destination() {
 }
 
 ov_backup_prepare_repository() {
-    local record=$1 prefix=${2:-primary}
+    local record=$1 prefix=${2:-primary} credential_lock=''
     ov_backup_require_record "$record" repository
     ov_backup_require_tools
+    # Background checks bypass backup.lock. Protect just the short interval
+    # between loading a destination and copying its secrets to private inputs.
+    if [[ $OV_OP == repository.check ]]; then
+        exec {credential_lock}<"$OV_ROOT"
+        flock -s "$credential_lock" || ov_fail busy 'Cannot read destination credentials safely.'
+    fi
     ov_backup_get_destination "$(jq -r .destination_id <<<"$record")"
     ov_backup_prepare_destination "$OV_DESTINATION" "$prefix"
+    if [[ -n $credential_lock ]]; then exec {credential_lock}>&-; fi
     OV_RESTIC_REPOSITORY=$(jq -r .repository <<<"$record")
     OV_RESTIC_PASSWORD_FILE="$OV_BACKUP_IO/$prefix.password"
     ov_backup_secret_file "$(jq -r .credential_id <<<"$record")" "$OV_RESTIC_PASSWORD_FILE"
@@ -499,7 +565,8 @@ ov_backup_json_result() {
 }
 
 ov_destination_save() {
-    local id record kind name key value reference old known fingerprint host port endpoint bucket path existing
+    local id record kind name key value reference old known fingerprint host port endpoint bucket path existing credential_lock
+    local -a fields=()
     id=$(ov_param id)
     if [[ -n $id ]]; then ov_load destinations "$id"; record=$OV_RECORD; else id=$(ov_new_id); record='{}'; fi
     if [[ $record != '{}' ]]; then ov_backup_use_record "$record"; fi
@@ -561,15 +628,18 @@ ov_destination_save() {
             [[ -n $known ]] || ov_fail host_key_mismatch 'The SSH server key does not match the trusted fingerprint.'
             record=$(jq --arg known "$known" --argjson port "$port" '.known_hosts=$known | .port=$port' <<<"$record")
             ;;
-        *) ov_fail invalid_type 'Destination type must be local, s3, sftp or rest.' ;;
     esac
-    for key in access_key secret_key ssh_private_key ssh_passphrase rest_username rest_password; do
+    ov_destination_credential_fields "$kind" fields
+    record=$(jq --args '.credentials |= with_entries(select(.key as $k | $ARGS.positional | index($k)))' -- "${fields[@]}" <<<"$record")
+    for key in "${fields[@]}"; do
         value=$(jq -r --arg key "$key" '.[$key] // empty' <<<"$OV_PARAMS")
         [[ -n $value ]] || continue
         [[ $key == ssh_private_key ]] || ov_backup_string "$value" "$key"
-        reference="destination-${id}-${key}"
-        ov_credential_set "$reference" "$value"
+        ov_backup_workspace
+        reference=$(ov_backup_new_reference "destination-$id")
         record=$(jq --arg key "$key" --arg reference "$reference" '.credentials[$key]=$reference' <<<"$record")
+        OV_PENDING_DESTINATION=$record
+        ov_credential_set "$reference" "$value"
     done
     case $kind in
         s3) jq -e '.credentials.access_key and .credentials.secret_key' >/dev/null <<<"$record" || ov_fail credentials_required 'S3 access key and secret access key are required.' ;;
@@ -577,7 +647,12 @@ ov_destination_save() {
     esac
     if systemd-creds has-tpm2 >/dev/null 2>&1; then value='tpm2-and-host'; else value='host-key'; fi
     record=$(jq --arg protection "$value" '.credential_protection=$protection' <<<"$record")
+    exec {credential_lock}<"$OV_ROOT"
+    flock -x "$credential_lock" || ov_fail busy 'Cannot update destination credentials safely.'
     ov_backup_save_record destinations "$id" "$record"
+    OV_PENDING_DESTINATION=
+    ov_backup_retire_credentials "$old"
+    exec {credential_lock}>&-
     ov_load destinations "$id"
     ov_ok "$OV_RECORD"
 }
@@ -671,14 +746,16 @@ ov_repository_create() {
 
 ov_repository_recovery() {
     local record=$1 destination result key reference value
+    local -a fields=()
     ov_backup_require_record "$record" repository
     ov_backup_get_destination "$(jq -r .destination_id <<<"$record")"; destination=$OV_DESTINATION
+    ov_destination_credential_fields "$(jq -r .type <<<"$destination")" fields
     # Secret values enter jq through stdin, never its argv. jq --rawfile reads
     # only transient files whose names contain no secret information.
     ov_backup_workspace
     ov_backup_secret_file "$(jq -r .credential_id <<<"$record")" "$OV_BACKUP_TMP/recovery-password"
     result=$(jq --rawfile password "$OV_BACKUP_TMP/recovery-password" --argjson d "$destination" '{name,repository,repository_id,RESTIC_REPOSITORY:.repository,RESTIC_PASSWORD:$password,destination_type:$d.type,endpoint:$d.endpoint,region:$d.region,AWS_DEFAULT_REGION:(if $d.type == "s3" then ($d.region // "us-east-1") else null end),bucket:$d.bucket,ssh_host:$d.host,ssh_port:$d.port,ssh_user:$d.user,ssh_host_fingerprint:$d.host_fingerprint,ssh_known_hosts:$d.known_hosts} | with_entries(select(.value != null))' <<<"$record")
-    for key in access_key secret_key ssh_private_key ssh_passphrase rest_username rest_password; do
+    for key in "${fields[@]}"; do
         reference=$(jq -r --arg key "$key" '.credentials[$key] // empty' <<<"$destination")
         [[ -n $reference ]] || continue
         ov_backup_secret_file "$reference" "$OV_BACKUP_TMP/recovery-secret"
@@ -774,7 +851,7 @@ ov_repository_action() {
             new_password=$(ov_param password)
             [[ -n $new_password ]] || new_password=$(head -c 48 /dev/urandom | base64 -w 0)
             id=$(jq -r .id <<<"$record")
-            new_credential="repository-$id-$(ov_new_id | cut -c1-8)"
+            new_credential=$(ov_backup_new_reference "repository-$id")
             ov_credential_set "$new_credential" "$new_password"
             ov_backup_secret_file "$new_credential" "$OV_BACKUP_IO/new-password"
             args=(key passwd --new-password-file "$OV_BACKUP_IO/new-password")
@@ -792,8 +869,9 @@ ov_repository_action() {
     fi
     ov_backup_check_result
     if [[ $action == password ]]; then
-        record=$(jq --arg cid "$new_credential" '.credential_id=$cid' <<<"$record")
-        ov_backup_save_record repositories "$id" "$record"
+        result=$(jq --arg cid "$new_credential" '.credential_id=$cid' <<<"$record")
+        ov_backup_save_record repositories "$id" "$result"
+        ov_backup_retire_credentials "$record"
         ov_ok '{"changed":true,"recovery_required":true}'
     elif [[ $action == check ]]; then
         ov_ok "$(jq .last_check <<<"$record")"
@@ -1032,7 +1110,7 @@ ov_repository_copy() {
 }
 
 ov_backup_remove() {
-    local collection=$1 id=$2 files
+    local collection=$1 id=$2 record=$3 files
     case $collection in
         destinations)
             for files in "$OV_ROOT/repositories/"*.json; do
@@ -1048,6 +1126,7 @@ ov_backup_remove() {
             ;;
     esac
     rm -f -- "$OV_ROOT/$collection/$id.json"
+    if [[ $collection != plans ]]; then ov_backup_retire_credentials "$record"; fi
     if [[ $collection == plans ]] && declare -F ov_schedule_sync >/dev/null; then ov_schedule_sync >/dev/null; fi
     ov_ok '{"removed":true,"data_preserved":true}'
 }
@@ -1076,7 +1155,7 @@ ov_backup_dispatch() {
     esac
     case "$OV_OP" in
         destination.get|repository.get|backup.get) ov_ok "$record" ;;
-        destination.remove|repository.remove|backup.remove) ov_backup_remove "$collection" "$id" ;;
+        destination.remove|repository.remove|backup.remove) ov_backup_remove "$collection" "$id" "$record" ;;
         destination.test) ov_destination_test "$record" ;;
         repository.recovery) ov_repository_recovery "$record" ;;
         repository.copy) ov_repository_copy "$record" ;;
