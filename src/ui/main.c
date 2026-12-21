@@ -3064,6 +3064,7 @@ static char *dashboard_vault_summary(JsonArray *locations){
     JsonNode *node=json_array_get_element(locations,i);
     if(JSON_NODE_HOLDS_OBJECT(node)&&boolean(json_node_get_object(node),"active"))mounted++;
   }
+  if(count==1&&!mounted)return g_strdup("1 location not mounted");
   if(mounted<count)return g_strdup_printf("%u of %u locations mounted",mounted,count);
   return g_strdup_printf("%u mounted %s",count,count==1?"location":"locations");
 }
@@ -3512,7 +3513,9 @@ static void activate(GApplication*application,gpointer data){
   app->window=GTK_WINDOW(adw_application_window_new(GTK_APPLICATION(application)));
   gtk_window_set_title(app->window,"OctoVault");
   gtk_window_set_default_size(app->window,1100,780);
-  gtk_widget_set_size_request(GTK_WIDGET(app->window),500,420);
+  GtkSettings *settings=gtk_widget_get_settings(GTK_WIDGET(app->window));
+  int text_width=(int)adw_length_unit_to_px(ADW_LENGTH_UNIT_SP,400,settings);
+  gtk_widget_set_size_request(GTK_WIDGET(app->window),MAX(500,text_width),420);
   gtk_widget_add_css_class(GTK_WIDGET(app->window),"ov-window");
   ui_install_palette(GTK_WIDGET(app->window));
   app->pages=GTK_STACK(gtk_stack_new());
@@ -3548,9 +3551,6 @@ static void activate(GApplication*application,gpointer data){
   adw_overlay_split_view_set_min_sidebar_width(app->split,214);
   adw_overlay_split_view_set_max_sidebar_width(app->split,224);
   gtk_stack_add_named(app->pages,GTK_WIDGET(app->split),"dashboard");
-  AdwBreakpoint *compact=adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 960sp"));
-  adw_breakpoint_add_setters(compact,G_OBJECT(app->split),"collapsed",TRUE,NULL);
-  adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(app->window),compact);
 
   GtkWidget *navigation=gtk_scrolled_window_new();
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(navigation),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);
@@ -3636,6 +3636,10 @@ static void activate(GApplication*application,gpointer data){
   app->body=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,12));
   margin(GTK_WIDGET(app->body),22);
   adw_clamp_set_child(ADW_CLAMP(clamp),GTK_WIDGET(app->body));
+  AdwBreakpoint *compact=adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 960sp"));
+  adw_breakpoint_add_setters(compact,G_OBJECT(app->split),"collapsed",TRUE,
+      app->body,"margin-start",10,app->body,"margin-end",10,NULL);
+  adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(app->window),compact);
   GtkScrolledWindow *job_scroll=GTK_SCROLLED_WINDOW(gtk_scrolled_window_new());
   gtk_scrolled_window_set_policy(job_scroll,GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);
   gtk_scrolled_window_set_propagate_natural_height(job_scroll,TRUE);

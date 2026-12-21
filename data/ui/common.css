@@ -18,7 +18,7 @@ window.ov-window, window.ov-dialog { background-color: @ov_bg; color: @ov_text; 
 .ov-group { padding: 0; }
 .ov-row { padding: 10px 14px; }
 .ov-row + .ov-row { border-top: 1px solid @ov_line; }
-.ov-row button, .ov-row menubutton > button { padding: 5px 9px; }
+.ov-row button, .ov-row menubutton > button { padding: 5px 7px; }
 button.ov-disclosure, button.ov-disclosure:checked { padding: 5px 2px; background: transparent; }
 button.ov-disclosure:hover { background-color: alpha(currentColor, .06); }
 .ov-tile, .ov-status {
