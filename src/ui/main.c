@@ -258,10 +258,10 @@ static gboolean access_record_requires_system(App *app,const char *operation,Jso
         return strcmp(str(candidate,"execution_scope"),"personal")!=0;
     }
   }
-  /* A plan or fresh import can deliver the repository ID before inventory.
-   * The worker reads the saved scope before every recovery operation. Let it
+  /* A plan, creation or fresh import can deliver the repository ID before inventory.
+   * The service checks the saved scope before every recovery operation. Let it
    * decide unknown references; a cached legacy row above still means system. */
-  static const char *const recovery_operations[]={"repository.snapshots","repository.files",
+  static const char *const recovery_operations[]={"repository.recovery","repository.snapshots","repository.files",
     "repository.find","repository.restore-options","repository.restore",NULL};
   return !g_strv_contains(recovery_operations,operation);
 }
@@ -633,7 +633,7 @@ static void dismiss_access_windows(App *app){
     Form *form=g_object_get_data(G_OBJECT(window),"form");
     if(form&&!form->dismissed){
       form->dismissed=TRUE;form->guided_backup=FALSE;clear_form_secrets(form);
-      
+
     }
     gtk_window_destroy(window);
   }

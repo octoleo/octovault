@@ -29,14 +29,14 @@ Download the `.deb` and checksum manifest matching **your Ubuntu release and CPU
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu24.04
-sudo apt install ./octovault_1.5.3_ubuntu24.04_amd64.deb
+sudo apt install ./octovault_1.5.4_ubuntu24.04_amd64.deb
 ```
 
 **Ubuntu 26.04:**
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu26.04
-sudo apt install ./octovault_1.5.3_ubuntu26.04_amd64.deb
+sudo apt install ./octovault_1.5.4_ubuntu26.04_amd64.deb
 ```
 
 APT installs the required encryption, backup, desktop, and system-integration dependencies. The checksum detects damaged or changed downloads; it is not an independent publisher signature. A downloaded Debian package does not enroll the computer into an automatic update repository.
@@ -47,11 +47,15 @@ Launch **OctoVault** from GNOME, or run `octovault-gtk`. Run both interfaces as 
 
 ## Authorization and personal access
 
-On first launch after installation or upgrade, unlock OctoVault with the system administrator prompt. The locked window reveals no vaults, backups, or activity. Cancelling returns to that window. Choose **Lock application** to hide the dashboard again. Mounted vaults follow their own close policies.
+New accounts start with the administrator prompt. Upgrading keeps your existing login method. The locked window reveals no vaults, backups, or activity. Cancelling returns to that window. Choose **Lock application** to hide the dashboard again. Mounted vaults follow their own close policies.
 
 Dashboard vault cards start collapsed. Select a vault's heading to see its mounted paths and other details. Actions and warnings stay visible while collapsed, and each vault remembers its expanded state through dashboard refreshes until the application locks.
 
-Open **Settings → Application security…** to choose how this account enters OctoVault. The choices are administrator password (default), administrator password plus an OctoVault PIN, administrator password plus an enrolled FIDO2 security key, and opening without an application prompt. Each change requires fresh administrator approval. When adding a PIN or key, save the application recovery code somewhere accessible outside OctoVault. Replacing an existing factor requires that factor or its recovery code. An application security key is enrolled separately from any key used to decrypt a vault.
+Open **Settings → Application security…** to choose how this account opens OctoVault. Use the administrator password alone, with an OctoVault PIN or with a FIDO2 security key. You can also use a PIN alone, a security key alone, a PIN and key together, or no application prompt. The last four choices give you personal access when granted, otherwise a view-only dashboard. System management still requires administrator authorization.
+
+Under **Authenticate again**, choose **Same as opening OctoVault**, a different method or **No extra prompt** for each action. The default repeats your opening method for backup recovery, credential edits, restores and snapshot copies, deletion and pruning, vault key export or replacement, passphrase changes, security key management and security settings. For example, you can open the dashboard with your PIN and require both PIN and security key to reveal recovery information. With no prompt, anyone at your unlocked desktop can perform those actions within your existing permissions. Scheduling and vault unlock requirements stay independent.
+
+Changing security settings or personal grants requires fresh administrator approval. Removing or replacing a PIN or key also requires proof of the existing factor or the application recovery code. Save any new code outside OctoVault. Application security keys are enrolled separately from the keys used to open individual vaults.
 
 Use **Settings → Manage personal access…** to grant eligible local accounts permission to manage their own personal vaults and backups. The configured application lock still applies. Personal backup and restore processes run under the resource owner's account. Choosing to open the application without a prompt keeps system administration behind its own authorization.
 
@@ -94,13 +98,15 @@ These locations serve different purposes:
 | Unlocked vault folder | The decrypted view of the container while it is open | Managed automatically under `~/.local/share/octovault/mounts/` |
 | Protected original path, such as `~/Documents` | The protected folder while unlocked; a separate ordinary folder while locked | Remains the familiar path your applications use after folder protection succeeds |
 
-OctoVault generates a new encryption key automatically. Choose a passphrase and confirm it; OctoVault remembers the encrypted key's location. Passphrases are not stored in plaintext; optional FIDO2 enrollment stores a hardware-protected encrypted copy for unlocking. The private managed key folder is accessible only to your account. Select **Reuse an existing vault key file** only when you want to reuse an existing compatible vault key or protected carrier. Capacity is converted to whole MiB for the underlying engine; filesystem overhead reduces usable space.
+OctoVault generates a new encryption key automatically. Choose a passphrase and confirm it. OctoVault remembers the encrypted key's location and leaves you in charge of the passphrase. The private managed key folder is accessible only to your account. Select **Reuse an existing vault key file** only when you want to reuse an existing compatible vault key or protected carrier. Capacity is converted to whole MiB for the underlying engine. Filesystem overhead reduces usable space.
 
 Choose how the generated key is protected. **Passphrase (encrypted key file)** is the default. **Key hidden in an image** asks for a cover image and saves a separate protected copy; the original image is unchanged. **Key hidden in text** generates a text carrier automatically, so no source text is needed. The image or generated text still requires your passphrase. **Software OpenPGP key** and **OpenPGP security key** are separate choices. OctoVault generates the vault key and encrypts it for the selected recipient. GnuPG handles the private-key passphrase or token PIN; touch the token when its policy requires it.
 
 The OpenPGP security key option requires a usable OpenPGP encryption key and its matching public key in your GnuPG keyring. FIDO-only devices, including the Security Key NFC, use the separate FIDO2 option described below. An SSH security-key credential is a signing credential and cannot be selected as a Tomb key file. OctoVault checks the selected key, token when required, and an actual decryption challenge before allocating a new vault. A detected USB device or a public key alone does not establish that you can unlock it. Resolve the specific authentication error before trying creation again.
 
-**FIDO2 security key** supports devices advertising the `hmac-secret` extension, including compatible FIDO-only security keys. Create a passphrase-protected vault, then choose **Add FIDO2 security key…** in its ready dialog or vault menu. The same menu action enrolls an existing passphrase-protected vault. Enter the current vault passphrase and the device's existing FIDO2 PIN, then touch when requested. Enrollment creates a dedicated OctoVault credential and protects an encrypted copy of that passphrase using the device. Your original passphrase remains the recovery method, and your SSH credentials are unchanged. The unlock dialog offers **Use the recovery passphrase instead** when the hardware is unavailable. Choose **Remove FIDO2 security key…** in the vault menu to remove the encrypted passphrase from the current record. Enter the original vault passphrase to confirm. The existing Tomb key and passphrase still work, and earlier backups may retain the enrollment. After changing the passphrase, enroll FIDO2 again. See [FIDO2 recovery](docs/recovery.md#fido2-security-keys).
+**FIDO2 security key** offers a second way to open a passphrase-protected vault. Choose **Add FIDO2 security key…** after creation or in the vault menu. Use a device supporting `hmac-secret`, enter the current vault passphrase and the device's FIDO2 PIN, then touch the key when it flashes. Tomb protects a separate copy of the vault key with a secret derived from the device. New enrollments save no copy of your personal passphrase. Your original key file and passphrase still work independently through **Use the recovery passphrase instead**.
+
+**Upgrading from an earlier release?** Existing FIDO2 registrations retain an encrypted copy of the passphrase until you upgrade or remove them. Choose **Upgrade FIDO2 security key…** for each affected vault. OctoVault verifies both ways to open the vault before replacing the old registration. See [FIDO2 recovery](docs/recovery.md#fido2-security-keys) for lost devices and key changes.
 
 **Reuse an existing vault key file** refers to an existing encrypted vault key file or carrier created by Tomb or OctoVault. It does not mean that you already own a YubiKey or an OpenPGP key. Leave it unchecked when creating a new vault using your existing token; OctoVault will create and manage the vault key file for you. When reusing a vault key, OctoVault first checks that it can be decrypted.
 
@@ -148,7 +154,9 @@ Choose **Create backup** for guided setup. Give the backup a name, choose an exi
 
 Storage can be a local directory, an S3-compatible endpoint and bucket, an SFTP server, or a REST server. Each type shows its relevant connection fields. Local storage uses a folder picker; server paths refer to folders on the remote server. Remote access is separate from the repository's encryption password. For SFTP, verify the server host-key fingerprint with the server administrator or provider.
 
-Create a repository within that destination, or register an existing repository with its password. A new repository receives a generated password. Save the recovery information into your own password manager when it is shown: it includes the repository address and the credentials needed to access and decrypt it. The explicit **Recovery** action requires fresh authentication: your own authentication when using personal access to a personal repository, administrator authentication when using management access. Keep that copy outside this computer; encrypted local credential files alone are not a portable recovery kit.
+Create a repository within that destination or register an existing repository with its password. A new repository receives a generated password. **Recovery information…** applies your recovery rule before fetching the repository address, password and applicable storage credentials. Choose **Reveal recovery information** before copying. Save the complete record in a password manager outside this computer. Clipboard history may keep copies.
+
+Before removing a storage registration, confirm you have a working recovery record. Removal retires its unshared credentials on this computer and leaves the backup data in place. After changing credentials, update your saved record.
 
 The **Advanced options** checkbox exposes exclusions, filesystem boundaries, encrypted container backups, power and network preferences, and retention. You can collapse these options without losing changes you made to the plan. Retention keeps all snapshots until you choose a policy; pruning is a separate action.
 

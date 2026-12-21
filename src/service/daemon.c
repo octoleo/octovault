@@ -797,6 +797,18 @@ static gchar *serialize_job(Job *j, gboolean reveal_result)
     json_node_unref(root); g_object_unref(b); return json;
 }
 
+/* A recovery disclosure belongs to one successful read. Once the reply
+ * owns a copy, drop the job instead of retaining secrets for later polls. */
+static gchar *poll_job(Job *j, gboolean visible)
+{
+    access_protect_result(j);
+    gchar *json = serialize_job(j, visible);
+    if (visible && terminal(j) && g_str_equal(j->op, "repository.recovery") &&
+        g_str_equal(j->state, "succeeded"))
+        g_hash_table_remove(jobs, j->id);
+    return json;
+}
+
 static void uid_done(GObject *bus, GAsyncResult *result, gpointer data)
 {
     Pending *p = data;
@@ -814,8 +826,7 @@ static void uid_done(GObject *bus, GAsyncResult *result, gpointer data)
         dbus_error(p, "NotFound", "This job is not available or has expired."); return;
     }
     if (poll) {
-        access_protect_result(j);
-        gchar *json = serialize_job(j, visible);
+        gchar *json = poll_job(j, visible);
         g_dbus_method_invocation_return_value(p->invocation, g_variant_new("(s)", json));
         wipe(json); g_free(json);
     } else {

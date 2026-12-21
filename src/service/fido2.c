@@ -135,8 +135,13 @@ static gboolean derive(fido_dev_t *d, const char *pin, const Enrollment *e, unsi
     gboolean ok = FALSE;
     EVP_PKEY_CTX *ctx = NULL;
     size_t n = 32;
-    g_autofree char *context = e->version == 1 ? g_strdup(LEGACY_DOMAIN) :
-        g_strconcat(TOMB_DOMAIN, ":", e->vault_id, ":", NULL);
+    /* Some OpenSSL providers replace the previous HKDF info on a second
+     * call. Pass the whole context once, including any NUL bytes in the ID. */
+    g_autoptr(GString) context = g_string_new(e->version == 1 ? LEGACY_DOMAIN : TOMB_DOMAIN);
+    if (e->version == 2) {
+        g_string_append_printf(context, ":%s:", e->vault_id);
+        g_string_append_len(context, (const char *)e->credential, e->credential_len);
+    }
 
     if (!a || RAND_bytes(challenge, sizeof(challenge)) != 1 ||
         fido_assert_set_rp(a, RP) != FIDO_OK ||
@@ -155,8 +160,7 @@ static gboolean derive(fido_dev_t *d, const char *pin, const Enrollment *e, unsi
         EVP_PKEY_CTX_set_hkdf_md(ctx, EVP_sha256()) <= 0 ||
         EVP_PKEY_CTX_set1_hkdf_salt(ctx, e->salt, sizeof(e->salt)) <= 0 ||
         EVP_PKEY_CTX_set1_hkdf_key(ctx, fido_assert_hmac_secret_ptr(a, 0), 32) <= 0 ||
-        EVP_PKEY_CTX_add1_hkdf_info(ctx, (const unsigned char *)context, strlen(context)) <= 0 ||
-        (e->version == 2 && EVP_PKEY_CTX_add1_hkdf_info(ctx, e->credential, e->credential_len) <= 0) ||
+        EVP_PKEY_CTX_add1_hkdf_info(ctx, (const unsigned char *)context->str, context->len) <= 0 ||
         EVP_PKEY_derive(ctx, key, &n) <= 0 || n != 32) goto done;
     ok = TRUE;
 done:

@@ -15,7 +15,7 @@ work=$(dirname -- "$0")
 request=$(cat)
 case $(jq -r .op <<<"$request") in
     vault.update)
-        if jq -e '.params.fido2 == null and .params.password == "fixture-original"' <<<"$request" >/dev/null; then
+        if jq -e '(.params.fido2 == null or .params.fido2 == {pin:"fixture-pin"}) and .params.password == "fixture-original"' <<<"$request" >/dev/null; then
             printf '%s\n' '{"ok":true,"data":{"verified":true}}'
             exit 0
         fi
@@ -107,6 +107,7 @@ output=$("$work/cli" --json vault create --size-gb 1.5 --name 'My documents' --c
 jq -e --arg uid "$(id -u)" '.ok and .data.uid == $uid and .data.request.params.size_gb == "1.5" and .data.request.params.close_on == ["sleep","shutdown"] and .data.request.params.close_apps == ["browsers","terminals"] and .data.request.params.force_close == false' <<<"$output" >/dev/null
 stage='delivering isolated vault credentials over an anonymous descriptor'
 for request in '{"op":"vault.update","params":{"id":"sample","password":"fixture-original","fido2":null}}' \
+    '{"op":"vault.update","params":{"id":"sample","password":"fixture-original","fido2":{"pin":"fixture-pin"}}}' \
     '{"op":"task.open","params":{"id":"sample","fido2_pin":"fixture-pin","fido2_credential":"key","fido2_generation":"current"}}'; do
     printf '%s\n' "$request" | "$work/cli" --json request - | jq -e '.data.verified == true' >/dev/null
 done

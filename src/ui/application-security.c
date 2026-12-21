@@ -189,7 +189,7 @@ static const char *security_action_title(const char *id) {
   if (!strcmp(id, "recovery")) return "Reveal backup recovery information";
   if (!strcmp(id, "credentials")) return "Edit backup credentials or remove storage";
   if (!strcmp(id, "restore")) return "Restore files or copy a snapshot";
-  if (!strcmp(id, "delete")) return "Delete snapshots or prune data";
+  if (!strcmp(id, "delete")) return "Manually delete snapshots or prune data";
   if (!strcmp(id, "export")) return "Export a vault key";
   if (!strcmp(id, "replace")) return "Replace a vault key";
   if (!strcmp(id, "passphrase")) return "Change a vault passphrase";
@@ -398,9 +398,8 @@ static void security_recovery_toggled(GtkCheckButton *check, gpointer data) {
 
 static void security_copy_code(GtkButton *button, gpointer data) {
   SecurityForm *form = data;
-  Recovery recovery = {.app = form->app, .window = form->window,
-                       .text = (char *)str(form->reply, "new_recovery_code")};
-  copy_recovery(button, &recovery);
+  copy_private_text(form->app, str(form->reply, "new_recovery_code"));
+  gtk_button_set_label(button, "Copied — save it outside this computer");
 }
 
 static void security_focus_confirm(GtkPasswordEntry *entry, gpointer data) {

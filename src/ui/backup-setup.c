@@ -1,6 +1,6 @@
 /* Guided backup setup. Included by main.c after the reusable form helpers.
  * Copyright (C) 2026 Vast Development Method. Apache-2.0.
- * This controller remembers only labels and record identifiers. Passwords and
+ * This controller remembers only labels, record identifiers and scope. Passwords and
  * connection credentials stay in the existing short-lived form/job handling.
  */
 typedef enum {
@@ -72,8 +72,10 @@ static void backup_setup_show(BackupSetup *setup, const char *message) {
 
 /* Insert newly created records immediately. Collection refreshes are async, so
  * the next step must not depend on whether its background list job has finished.
- * Only identifiers and display names are needed for reference selection. */
-static void backup_setup_cache(App *app, guint index, const char *id, const char *name) {
+ * An omitted scope on a cached record means legacy system access. Preserve
+ * the service's scope so personal users can open recovery immediately. */
+static void backup_setup_cache_scoped(App *app, guint index, const char *id, const char *name,
+                                      const char *scope) {
   JsonArray *records = json_array_new();
   gboolean found = FALSE;
   if (app->collections[index] && JSON_NODE_HOLDS_ARRAY(app->collections[index])) {
@@ -88,11 +90,16 @@ static void backup_setup_cache(App *app, guint index, const char *id, const char
     JsonObject *record = json_object_new();
     json_object_set_string_member(record, "id", id);
     json_object_set_string_member(record, "name", name);
+    if (scope && *scope) json_object_set_string_member(record, "execution_scope", scope);
     json_array_add_object_element(records, record);
   }
   g_clear_pointer(&app->collections[index], json_node_free);
   app->collections[index] = json_node_new(JSON_NODE_ARRAY);
   json_node_take_array(app->collections[index], records);
+}
+
+static void backup_setup_cache(App *app, guint index, const char *id, const char *name) {
+  backup_setup_cache_scoped(app, index, id, name, NULL);
 }
 
 static void backup_setup_open_form(BackupSetup *setup, const char *operation,
@@ -132,7 +139,11 @@ static void backup_setup_begin_recovery(BackupSetup *setup) {
   backup_setup_show(setup, "Opening your recovery information…");
   JsonObject *params = json_object_new();
   json_object_set_string_member(params, "id", setup->repository_id);
-  start_operation(setup->app, "repository.recovery", params, "Save your recovery information", -1, TRUE);
+  if (!start_operation(setup->app, "repository.recovery", params, "Save your recovery information", -1, TRUE)) {
+    setup->waiting = FALSE;
+    setup->expected_operation = NULL;
+    backup_setup_show(setup, "Recovery information could not be opened. Try again when authorized.");
+  }
   json_object_unref(params);
 }
 
@@ -260,7 +271,7 @@ static gboolean backup_setup_handle_result(App *app, const char *operation,
   if (!strcmp(operation, "destination.save")) {
     g_free(setup->destination_id);
     setup->destination_id = g_strdup(id);
-    backup_setup_cache(app, 1, id, str(record, "name"));
+    backup_setup_cache_scoped(app, 1, id, str(record, "name"), str(record, "execution_scope"));
     setup->stage = BACKUP_SETUP_STORAGE;
     backup_setup_continue(NULL, setup);
   } else if (!strcmp(operation, "repository.create")) {
@@ -268,11 +279,12 @@ static gboolean backup_setup_handle_result(App *app, const char *operation,
     g_free(setup->repository_name);
     setup->repository_id = g_strdup(id);
     setup->repository_name = g_strdup(str(record, "name"));
-    backup_setup_cache(app, 2, id, str(record, "name"));
+    backup_setup_cache_scoped(app, 2, id, str(record, "name"), str(record, "execution_scope"));
     backup_setup_begin_recovery(setup);
   } else if (!strcmp(operation, "backup.save")) {
     g_free(setup->plan_id);
     setup->plan_id = g_strdup(id);
+    backup_setup_cache_scoped(app, 3, id, str(record, "name"), str(record, "execution_scope"));
     setup->stage = BACKUP_SETUP_COMPLETE;
     backup_setup_show(setup, "You can edit files, scheduling, and advanced options from this backup's menu at any time.");
   }
@@ -406,9 +418,11 @@ static void backup_setup_smoke(App *app) {
   JsonNode *old_vaults = app->collections[0];
   JsonNode *old_destinations = app->collections[1];
   JsonNode *old_repositories = app->collections[2];
+  JsonNode *old_plans = app->collections[3];
   app->collections[0] = NULL;
   app->collections[1] = NULL;
   app->collections[2] = NULL;
+  app->collections[3] = NULL;
   open_backup_setup(app);
   BackupSetup *setup = app->backup_setup;
   g_assert_nonnull(setup);
@@ -509,7 +523,9 @@ static void backup_setup_smoke(App *app) {
   g_clear_pointer(&app->collections[0], json_node_free);
   g_clear_pointer(&app->collections[1], json_node_free);
   g_clear_pointer(&app->collections[2], json_node_free);
+  g_clear_pointer(&app->collections[3], json_node_free);
   app->collections[0] = old_vaults;
   app->collections[1] = old_destinations;
   app->collections[2] = old_repositories;
+  app->collections[3] = old_plans;
 }
