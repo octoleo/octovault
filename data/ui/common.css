@@ -16,7 +16,7 @@ window.ov-window, window.ov-dialog { background-color: @ov_bg; color: @ov_text; 
   padding: 14px;
 }
 .ov-group { padding: 0; }
-.ov-row { padding: 12px 14px; }
+.ov-row { padding: 10px 14px; }
 .ov-row + .ov-row { border-top: 1px solid @ov_line; }
 .ov-row button, .ov-row menubutton > button { padding: 5px 9px; }
 button.ov-disclosure, button.ov-disclosure:checked { padding: 5px 2px; background: transparent; }
@@ -40,7 +40,7 @@ button.ov-disclosure:hover { background-color: alpha(currentColor, .06); }
 .ov-kicker { letter-spacing: 1.2px; font-size: .84em; font-weight: 700; }
 .ov-large { font-size: 1.85em; font-weight: 700; }
 .ov-nav, .ov-row .heading { font-size: 1.04em; }
-.ov-row .dim-label, .ov-sidebar .dim-label { font-size: .95em; opacity: .76; }
+.ov-row .dim-label, .ov-sidebar .dim-label { font-size: .95em; font-weight: 400; opacity: .76; }
 .ov-window button.suggested-action, .ov-dialog button.suggested-action {
   background-color: @ov_accent; color: @ov_on_accent;
 }
@@ -48,3 +48,6 @@ button.suggested-action:hover { background-image: image(alpha(currentColor, .10)
 button.suggested-action:active { background-image: image(alpha(currentColor, .18)); }
 .ov-row button.suggested-action { background-color: alpha(@ov_accent, .12); color: @ov_accent; }
 .ov-gate button.suggested-action { min-width: 182px; min-height: 32px; }
+.ov-files.boxed-list { background-color: @ov_panel; box-shadow: 0 0 0 1px @ov_line; }
+.ov-files.boxed-list > row + row { border-top-color: @ov_line; }
+.ov-dialog .dim-label { opacity: .76; }

@@ -2,7 +2,7 @@
 /* Dedicated operation client. It owns its own D-Bus connection and has no
  * dashboard, inventory, file browser, management settings or access lease. */
 #include "../service/client.h"
-#include <gtk/gtk.h>
+#include <adwaita.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -197,6 +197,12 @@ static gboolean expire_prompt(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+static void prompt_message(Prompt *p, const gchar *text)
+{
+    gtk_label_set_text(p->message, text);
+    gtk_widget_set_visible(GTK_WIDGET(p->message), *text != '\0');
+}
+
 static void completed(GObject *source, GAsyncResult *async, gpointer data)
 {
     (void)source;
@@ -222,7 +228,7 @@ static void completed(GObject *source, GAsyncResult *async, gpointer data)
             finish_prompt(p, OV_PROMPT_DISMISSED);
             return;
         }
-        gtk_label_set_text(p->message, error->message);
+        prompt_message(p, error->message);
         p->renew = r->submit && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
         g_error_free(error);
         /* Keep a genuine error on screen until it is acknowledged. Retrying a
@@ -245,7 +251,7 @@ static void completed(GObject *source, GAsyncResult *async, gpointer data)
     p->expiry = g_timeout_add_seconds(300, expire_prompt, p);
     const gchar *name = field(result, "name");
     gtk_label_set_text(p->name, *name ? name : "Unlock a vault");
-    gtk_label_set_text(p->message, "");
+    prompt_message(p, "");
     gtk_widget_set_visible(p->submit, TRUE);
     gtk_widget_set_visible(p->recovery, token_available(result));
     credentials_changed(NULL, p);
@@ -257,7 +263,7 @@ static void start(Prompt *p, gboolean submit)
     if (p->renew) {
         p->renew = FALSE; submit = FALSE;
         gtk_widget_set_sensitive(p->submit, FALSE);
-        gtk_label_set_text(p->message, "Checking permission for another unlock attempt…");
+        prompt_message(p, "Checking permission for another unlock attempt…");
     }
     gboolean hardware = submit && token_available(p->details) &&
         !gtk_check_button_get_active(GTK_CHECK_BUTTON(p->recovery));
@@ -273,7 +279,7 @@ static void start(Prompt *p, gboolean submit)
         /* Once submitted, the service decides whether the ticket was still
          * valid. Its time limit must not cancel an already authorized mount. */
         if (p->expiry) { g_source_remove(p->expiry); p->expiry = 0; }
-        gtk_label_set_text(p->message, hardware ? "Touch your security key when it flashes…" : "Unlocking…");
+        prompt_message(p, hardware ? "Touch your security key when it flashes…" : "Unlocking…");
         gtk_widget_set_sensitive(p->submit, FALSE); gtk_widget_set_sensitive(p->secret, FALSE);
         gtk_widget_set_sensitive(p->recovery, FALSE);
     }
@@ -347,24 +353,62 @@ static void service_changed(GDBusConnection *bus, const gchar *sender, const gch
 
 static void show_prompt(Prompt *p)
 {
+    adw_init();
     p->window = GTK_WINDOW(gtk_window_new());
     gtk_window_set_title(p->window, "OctoVault · Unlock vault");
     gtk_window_set_icon_name(p->window, "io.vdm.OctoVault");
-    gtk_window_set_default_size(p->window, 380, -1);
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_window_set_default_size(p->window, 440, -1);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_set_margin_start(box, 20); gtk_widget_set_margin_end(box, 20);
     gtk_widget_set_margin_top(box, 20); gtk_widget_set_margin_bottom(box, 20);
     gtk_window_set_child(p->window, box);
+    GtkBox *header = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
+    GtkWidget *icon = gtk_image_new_from_icon_name("changes-prevent-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(icon), 28);
+    gtk_widget_add_css_class(icon, "accent");
+    gtk_box_append(header, icon);
+    GtkBox *titles = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 3));
     p->name = GTK_LABEL(gtk_label_new("Unlock a vault"));
-    gtk_label_set_wrap(p->name, TRUE); gtk_widget_add_css_class(GTK_WIDGET(p->name), "title-3");
+    gtk_label_set_xalign(p->name, 0);
+    gtk_label_set_wrap(p->name, TRUE);
+    gtk_label_set_wrap_mode(p->name, PANGO_WRAP_WORD_CHAR);
+    gtk_widget_add_css_class(GTK_WIDGET(p->name), "title-3");
+    gtk_box_append(titles, GTK_WIDGET(p->name));
+    GtkWidget *scope = gtk_label_new("Vault access");
+    gtk_label_set_xalign(GTK_LABEL(scope), 0);
+    gtk_widget_add_css_class(scope, "dim-label");
+    gtk_widget_add_css_class(scope, "caption");
+    gtk_box_append(titles, scope);
+    gtk_box_append(header, GTK_WIDGET(titles));
+    gtk_box_append(GTK_BOX(box), GTK_WIDGET(header));
+
     p->instruction = GTK_LABEL(gtk_label_new("Checking permission to open this vault…"));
     p->message = GTK_LABEL(gtk_label_new(""));
+    gtk_widget_set_visible(GTK_WIDGET(p->message), FALSE);
     gtk_label_set_wrap(p->instruction, TRUE); gtk_label_set_wrap(p->message, TRUE);
-    gtk_box_append(GTK_BOX(box), GTK_WIDGET(p->name)); gtk_box_append(GTK_BOX(box), GTK_WIDGET(p->instruction));
+    gtk_label_set_xalign(p->instruction, 0);
+    gtk_label_set_xalign(p->message, 0);
+    gtk_label_set_wrap_mode(p->message, PANGO_WRAP_WORD_CHAR);
+    gtk_box_append(GTK_BOX(box), GTK_WIDGET(p->instruction));
     p->secret = gtk_password_entry_new(); gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(p->secret), TRUE);
     gtk_box_append(GTK_BOX(box), p->secret);
     p->recovery = gtk_check_button_new_with_label("Use the recovery passphrase instead");
-    gtk_box_append(GTK_BOX(box), p->recovery); gtk_box_append(GTK_BOX(box), GTK_WIDGET(p->message));
+    gtk_box_append(GTK_BOX(box), p->recovery);
+    gtk_box_append(GTK_BOX(box), GTK_WIDGET(p->message));
+    GtkBox *note = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10));
+    gtk_widget_add_css_class(GTK_WIDGET(note), "card");
+    GtkWidget *info = gtk_image_new_from_icon_name("dialog-information-symbolic");
+    gtk_widget_set_margin_start(info, 12);
+    gtk_box_append(note, info);
+    GtkWidget *explanation = gtk_label_new("This prompt opens one vault. OctoVault has separate application access settings.");
+    gtk_widget_set_hexpand(explanation, TRUE);
+    gtk_label_set_wrap(GTK_LABEL(explanation), TRUE);
+    gtk_widget_set_margin_end(explanation, 12);
+    gtk_widget_set_margin_top(explanation, 12);
+    gtk_widget_set_margin_bottom(explanation, 12);
+    gtk_box_append(note, explanation);
+    gtk_box_append(GTK_BOX(box), GTK_WIDGET(note));
+    gtk_box_append(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
     GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8); gtk_widget_set_halign(buttons, GTK_ALIGN_END);
     GtkWidget *cancel = gtk_button_new_with_label("Cancel");
     p->submit = gtk_button_new_with_mnemonic("_Unlock"); gtk_widget_add_css_class(p->submit, "suggested-action");

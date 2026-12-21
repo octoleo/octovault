@@ -80,8 +80,12 @@ static void test_application_security(void)
     g_assert_true(gtk_widget_get_visible(GTK_WIDGET(dashboard->replace)));
     gtk_drop_down_set_selected(choices, security_mode_index("pin-only"));
     for (guint i = 0; ov_action_ids[i]; i++) {
+        AdwComboRow *rule = dashboard->rules[i];
         if (!strcmp(ov_action_ids[i], "restore"))
-            adw_combo_row_set_selected(dashboard->rules[i], security_mode_index("key-only") + 1);
+            adw_combo_row_set_selected(rule, security_mode_index("key-only") + 1);
+        /* Inherited choices must be visible even before the first selection. */
+        GtkStringObject *choice = GTK_STRING_OBJECT(adw_combo_row_get_selected_item(rule));
+        g_assert_cmpstr(adw_action_row_get_subtitle(ADW_ACTION_ROW(rule)), ==, gtk_string_object_get_string(choice));
     }
     g_autoptr(JsonObject) settings_params = security_settings_parameters(dashboard);
     g_assert_cmpstr(str(settings_params, "mode"), ==, "pin-only");

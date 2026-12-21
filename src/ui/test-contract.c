@@ -685,7 +685,7 @@ static void test_managed_script_monitor(void)
 
 static GtkWidget *test_action_label(GtkWidget *widget, const char *label)
 {
-    if (GTK_IS_BUTTON(widget) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(widget)), label)) return widget;
+    if (GTK_IS_BUTTON(widget) && !g_strcmp0(ui_button_label(GTK_BUTTON(widget)), label)) return widget;
     for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
         GtkWidget *found = test_action_label(child, label);
         if (found) return found;
@@ -820,7 +820,7 @@ static void test_native_vault_lock_settings(void)
 
     app.body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
     gtk_window_set_child(app.window, GTK_WIDGET(app.body));
-    show_record(&app, record, 0);
+    show_record(&app, record, 0, app.body);
     g_string_truncate(labels, 0);
     smoke_label_text(GTK_WIDGET(app.body), labels);
     g_assert_nonnull(strstr(labels->str, "Applications to close before locking\nGoogle Chrome, Ptyxis terminal"));
@@ -842,12 +842,12 @@ static void test_native_vault_credential_removal(void)
     access_apply(&app, json_node_get_object(grant));
     app.collections[0] = parse_json("[{\"id\":\"v\",\"name\":\"Vault\",\"auth\":\"key\",\"status\":\"closed\"}]", NULL);
     JsonObject *vault = json_array_get_object_element(json_node_get_array(app.collections[0]), 0);
-    show_record(&app, vault, 0);
+    show_record(&app, vault, 0, app.body);
     g_assert_null(test_action_label(GTK_WIDGET(app.body), "Remove FIDO2 security key…"));
     json_object_set_string_member(vault, "fido2_credential", "enrolled-credential");
     g_assert_cmpstr(vault_fido_generation(vault), ==, "enrolled-credential");
     json_object_set_string_member(vault, "fido2_generation", "first-registration");
-    show_record(&app, vault, 0);
+    show_record(&app, vault, 0, app.body);
     GtkWidget *remove = test_action_label(GTK_WIDGET(app.body), "Remove FIDO2 security key…");
     g_assert_nonnull(remove);
     g_signal_emit_by_name(remove, "clicked");
@@ -943,8 +943,6 @@ static void test_native_connect_existing_backup(void)
     app.jobs = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,4));
     g_object_ref_sink(app.jobs);
     app.page = g_strdup("Backups");
-    g_autoptr(GtkWidget) title = g_object_ref_sink(gtk_label_new(NULL));
-    app.title = GTK_LABEL(title);
     g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"personal\",\"capabilities\":[\"repository.import\",\"repository.snapshots\",\"destination.save\"]}", NULL);
     render_page(&app);
     g_assert_null(test_action_label(GTK_WIDGET(app.body),"Connect existing backup…"));
@@ -988,9 +986,10 @@ static void test_native_connect_existing_backup(void)
     json_object_set_string_member(reference,"id","old-repository");
     g_assert_false(access_record_requires_system(&app,"repository.snapshots",reference));
     g_autoptr(JsonNode) plan = parse_json("{\"id\":\"plan\",\"repository_id\":\"old-repository\"}", NULL);
-    show_record(&app,json_node_get_object(plan),3);
+    show_record(&app, json_node_get_object(plan), 3, app.body);
     GtkWidget *restore_plan=test_action_label(GTK_WIDGET(app.body),"Restore files…");
     g_assert_nonnull(restore_plan);
+    g_assert_null(gtk_widget_get_ancestor(restore_plan,GTK_TYPE_POPOVER));
     /* A stale list reply arrives just before the plan click. Assert the real
      * operation selects the repository rather than the plan or a new backup. */
     g_clear_pointer(&app.collections[2],json_node_free);
@@ -1297,6 +1296,14 @@ static void test_native_dashboard_lock(void)
     access_apply(&app, json_node_get_object(grant));
     g_assert_cmpstr(gtk_stack_get_visible_child_name(app.pages), ==, "dashboard");
     guint generation = app.content_generation;
+    /* A button's child now includes an icon. Navigation must still resolve
+     * to the same pages, independent of the rendered caption. */
+    for (guint i = 0; i < G_N_ELEMENTS(app.navigation); i++) {
+        gtk_toggle_button_set_active(app.navigation[i], TRUE);
+        g_assert_cmpstr(app.page, ==, page_names[i]);
+        g_assert_nonnull(gtk_widget_get_first_child(GTK_WIDGET(app.body)));
+    }
+    gtk_toggle_button_set_active(app.navigation[0], TRUE);
     app.collections[0] = parse_json("[{\"id\":\"test-vault\",\"name\":\"Private location\"}]", NULL);
     app.shared_password = g_strdup("test-only-passphrase");
     g_ptr_array_add(app.activity, g_strdup("test-only-file-name"));
@@ -1323,6 +1330,8 @@ static void test_native_dashboard_lock(void)
     Operation check={.app=&app,.op="repository.check",.title="Repository structure check · Private storage",.record_id="test-repo"};
     app.repository_checks=g_list_prepend(NULL,&check);
     show_job(&check);
+    GtkWidget *jobs = gtk_widget_get_ancestor(GTK_WIDGET(app.jobs), GTK_TYPE_SCROLLED_WINDOW);
+    g_assert_true(gtk_widget_get_visible(jobs));
     g_assert_true(repository_check_pending(&app,"test-repo"));
     g_assert_false(repository_check_pending(&app,"other-repo"));
     g_assert_true(foreground_available(&app,"vault.open"));
@@ -1340,6 +1349,8 @@ static void test_native_dashboard_lock(void)
     g_assert_null(app.shared_password);
     g_assert_null(app.repository_checks);
     g_assert_null(gtk_widget_get_parent(check.row));
+    g_assert_false(gtk_widget_get_visible(jobs));
+    g_assert_null(gtk_widget_get_first_child(GTK_WIDGET(app.body)));
     g_clear_object(&check.row);
     g_assert_null(app.vault_monitors);
     g_assert_cmpuint(app.activity->len, ==, 0);
@@ -1408,7 +1419,7 @@ static void test_inventory_failure_preserves_records(void)
     collection_refresh_complete(&app,0,NULL,&error);
     g_assert_true(app.collections[0]==saved);g_assert_cmpint(collection_count(&app,0),==,1);
     summary=collection_summary(&app,0);
-    g_assert_cmpstr(summary,==,"1 vaults (last known)");g_free(summary);
+    g_assert_cmpstr(summary,==,"1 vault (last known)");g_free(summary);
     g_assert_nonnull(strstr(collection_notice(&app,0),"last loaded records"));g_clear_error(&error);
 
     /* A successful reply with a missing or malformed list cannot erase inventory. */
@@ -1498,6 +1509,21 @@ static void test_unknown_vault_status_keeps_registration(void)
     g_queue_free_full(app.pending_unlocks,g_free);json_node_free(app.collections[0]);
 }
 
+static void test_dashboard_overview(void)
+{
+    App app = {0};
+    g_autoptr(JsonNode) records = parse_json("[{\"status\":\"open\"},{\"status\":\"closed\"}]", NULL);
+    app.collections[0] = records;
+    g_autofree char *current = vault_overview(&app);
+    g_assert_cmpstr(current, ==, "1 of 2 vaults unlocked");
+    json_object_set_string_member(json_array_get_object_element(json_node_get_array(records),1),"status","unknown");
+    g_autofree char *busy = vault_overview(&app);
+    g_assert_nonnull(strstr(busy,"1 unconfirmed"));
+    app.collection_failed[0] = TRUE;
+    g_autofree char *stale = vault_overview(&app);
+    g_assert_cmpstr(stale, ==, "2 vaults (last known)");
+}
+
 #include "test-application-security.c"
 
 int main(int argc, char **argv)
@@ -1515,6 +1541,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/native-connect-existing-backup",test_native_connect_existing_backup);
     g_test_add_func("/ui/native-snapshot-item-restore",test_native_snapshot_item_restore);
     g_test_add_func("/ui/native-dashboard-lock",test_native_dashboard_lock);
+    g_test_add_func("/ui/dashboard-overview",test_dashboard_overview);
     g_test_add_func("/ui/old-job-preserves-new-lease",test_old_job_does_not_revoke_new_lease);
     g_test_add_func("/ui/protected-location-browsing",test_protected_location_browsing);
     g_test_add_func("/ui/live-vault-monitor",test_live_vault_monitor);

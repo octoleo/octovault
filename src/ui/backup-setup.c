@@ -17,6 +17,7 @@ struct BackupSetup {
   GtkWindow *window;
   GtkWidget *name, *existing, *create, *repositories, *destinations;
   GtkWidget *repository_box, *destination_box, *location_box, *next, *cancel;
+  GtkWidget *steps[4];
   GtkLabel *heading, *description, *status;
   GPtrArray *repository_ids, *destination_ids;
   char *backup_name, *destination_id, *repository_id, *repository_name, *plan_id;
@@ -44,9 +45,9 @@ static void backup_setup_free(gpointer data) {
 
 static void backup_setup_show(BackupSetup *setup, const char *message) {
   static const char *headings[] = {
-    "1. Choose a backup location", "1. Connect a backup location",
-    "2. Create encrypted backup storage", "2. Save your recovery information",
-    "3. Choose files and a schedule", "Your backup is ready"
+    "Choose a backup location", "Connect a backup location",
+    "Create encrypted backup storage", "Save your recovery information",
+    "Choose files and a schedule", "Your backup is ready"
   };
   static const char *descriptions[] = {
     "Give your backup a name, then choose where its encrypted copies will be kept. You can use a drive, a server, or cloud storage.",
@@ -56,6 +57,18 @@ static void backup_setup_show(BackupSetup *setup, const char *message) {
     "Add any number of files and folders. Daily backups are selected for you; change the schedule or open advanced settings whenever needed.",
     "Your selected schedule has been saved. You can make the first backup now, or close this window and let the schedule run it."
   };
+  /* Existing storage skips recovery. Highlight the active page only, without
+   * implying that a recovery record has been shown or acknowledged. */
+  static const guint step[] = {0, 0, 0, 1, 2, 3};
+  const char *current[] = {"ov-status", "teal", "heading", NULL};
+  const char *other[] = {NULL};
+  for (guint i = 0; i < G_N_ELEMENTS(setup->steps); i++) {
+    gboolean active = i == step[setup->stage];
+    gtk_widget_set_css_classes(setup->steps[i], active ? current : other);
+    GtkAccessible *item = GTK_ACCESSIBLE(setup->steps[i]);
+    if (active) gtk_accessible_update_property(item, GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, "Current step", -1);
+    else gtk_accessible_reset_property(item, GTK_ACCESSIBLE_PROPERTY_DESCRIPTION);
+  }
   gtk_label_set_text(setup->heading, headings[setup->stage]);
   gtk_label_set_text(setup->description, descriptions[setup->stage]);
   gtk_label_set_text(setup->status, message ? message : "");
@@ -320,6 +333,22 @@ static void backup_setup_mode_changed(GtkCheckButton *button, gpointer data) {
   gtk_widget_set_visible(setup->destination_box, !existing);
 }
 
+static GtkBox *backup_storage_choice(GtkBox *content, GtkWidget *option,
+                                     const char *icon, const char *tone) {
+  GtkBox *card = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
+  gtk_widget_add_css_class(GTK_WIDGET(card), "ov-panel");
+  GtkWidget *tile = ui_icon(icon, tone);
+  gtk_widget_set_valign(tile, GTK_ALIGN_START);
+  gtk_box_append(card, tile);
+  GtkBox *fields = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
+  gtk_widget_set_hexpand(GTK_WIDGET(fields), TRUE);
+  gtk_widget_add_css_class(option, "heading");
+  gtk_box_append(fields, option);
+  gtk_box_append(card, GTK_WIDGET(fields));
+  gtk_box_append(content, GTK_WIDGET(card));
+  return fields;
+}
+
 static void open_backup_setup(App *app) {
   if (app->backup_setup) {
     gtk_window_present(app->backup_setup->window);
@@ -336,26 +365,40 @@ static void open_backup_setup(App *app) {
   char *unique = g_uuid_string_random();
   setup->storage_path = g_strconcat("octovault-", unique, NULL);
   g_free(unique);
-  setup->window = dialog_window(app, "Create a backup", 620, 650);
+  setup->window = dialog_window(app, "Create a backup", 620, 580);
   app->backup_setup = setup;
   g_object_set_data_full(G_OBJECT(setup->window), "backup-setup", setup, backup_setup_free);
-  GtkBox *root = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 16));
-  margin(GTK_WIDGET(root), 24);
+  GtkBox *root = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 12));
+  margin(GTK_WIDGET(root), 20);
+  const char *steps[] = {"Storage", "Recovery", "Files & schedule", "First backup"};
+  GtkBox *progress = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
+  for (guint i = 0; i < G_N_ELEMENTS(steps); i++) {
+    if (i) gtk_box_append(progress, ui_icon("go-next-symbolic", NULL));
+    setup->steps[i] = label(steps[i], NULL);
+    gtk_widget_set_hexpand(setup->steps[i], TRUE);
+    gtk_label_set_xalign(GTK_LABEL(setup->steps[i]), 0.5);
+    gtk_box_append(progress, setup->steps[i]);
+  }
+  gtk_box_append(root, GTK_WIDGET(progress));
+  gtk_box_append(root, gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
   setup->heading = GTK_LABEL(label("", "title-2"));
-  setup->description = GTK_LABEL(label("", NULL));
+  setup->description = GTK_LABEL(label("", "dim-label"));
   gtk_box_append(root, GTK_WIDGET(setup->heading));
   gtk_box_append(root, GTK_WIDGET(setup->description));
   GtkWidget *scroll = gtk_scrolled_window_new();
   gtk_widget_set_vexpand(scroll, TRUE);
   gtk_box_append(root, scroll);
-  GtkBox *content = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 14));
+  GtkBox *content = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 10));
   margin(GTK_WIDGET(content), 4);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(content));
   setup->location_box = GTK_WIDGET(content);
   GtkWidget *caption = gtk_label_new_with_mnemonic("_Backup name");
+  gtk_widget_add_css_class(caption, "heading");
   gtk_widget_set_halign(caption, GTK_ALIGN_START);
   gtk_box_append(content, caption);
   setup->name = gtk_entry_new();
+  gtk_entry_set_icon_from_icon_name(GTK_ENTRY(setup->name), GTK_ENTRY_ICON_PRIMARY, "folder-documents-symbolic");
+  gtk_entry_set_icon_activatable(GTK_ENTRY(setup->name), GTK_ENTRY_ICON_PRIMARY, FALSE);
   gtk_entry_set_placeholder_text(GTK_ENTRY(setup->name), "For example, My documents");
   gtk_label_set_mnemonic_widget(GTK_LABEL(caption), setup->name);
   gtk_accessible_update_property(GTK_ACCESSIBLE(setup->name), GTK_ACCESSIBLE_PROPERTY_LABEL, "Backup name", -1);
@@ -363,33 +406,33 @@ static void open_backup_setup(App *app) {
   setup->existing = gtk_check_button_new_with_mnemonic("Use _existing encrypted backup storage");
   setup->create = gtk_check_button_new_with_mnemonic("Create _new encrypted backup storage");
   gtk_check_button_set_group(GTK_CHECK_BUTTON(setup->create), GTK_CHECK_BUTTON(setup->existing));
-  gtk_box_append(content, setup->existing);
+  GtkBox *existing = backup_storage_choice(content, setup->existing, "drive-multidisk-symbolic", "blue");
   setup->repository_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
   setup->repositories = backup_setup_choices(app, 2, setup->repository_ids, NULL);
   gtk_accessible_update_property(GTK_ACCESSIBLE(setup->repositories), GTK_ACCESSIBLE_PROPERTY_LABEL, "Existing encrypted backup storage", -1);
   gtk_box_append(GTK_BOX(setup->repository_box), setup->repositories);
   append_text(GTK_BOX(setup->repository_box), "Your new backup can share this storage and its recovery information.", "dim-label");
-  gtk_box_append(content, setup->repository_box);
-  gtk_box_append(content, setup->create);
+  gtk_box_append(existing, setup->repository_box);
+  GtkBox *create = backup_storage_choice(content, setup->create, "folder-new-symbolic", "teal");
   setup->destination_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
   setup->destinations = backup_setup_choices(app, 1, setup->destination_ids, "Add a new backup location…");
   gtk_accessible_update_property(GTK_ACCESSIBLE(setup->destinations), GTK_ACCESSIBLE_PROPERTY_LABEL, "Backup location", -1);
   gtk_box_append(GTK_BOX(setup->destination_box), setup->destinations);
   append_text(GTK_BOX(setup->destination_box), "Choose a saved drive or server, or add a new location. OctoVault will create an encrypted backup area inside it.", "dim-label");
-  gtk_box_append(content, setup->destination_box);
+  gtk_box_append(create, setup->destination_box);
   gboolean has_repository = setup->repository_ids->len > 0;
   gtk_widget_set_sensitive(setup->existing, has_repository);
   gtk_check_button_set_active(GTK_CHECK_BUTTON(has_repository ? setup->existing : setup->create), TRUE);
   g_signal_connect(setup->existing, "toggled", G_CALLBACK(backup_setup_mode_changed), setup);
   backup_setup_mode_changed(NULL, setup);
-  append_text(root, "Next: save recovery information → choose files and folders → set a schedule.", "dim-label");
   setup->status = GTK_LABEL(label("", NULL));
   gtk_label_set_selectable(setup->status, TRUE);
   gtk_box_append(root, GTK_WIDGET(setup->status));
   GtkBox *buttons = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10));
-  gtk_widget_set_halign(GTK_WIDGET(buttons), GTK_ALIGN_END);
   gtk_box_append(root, GTK_WIDGET(buttons));
   setup->cancel = gtk_button_new_with_mnemonic("_Finish later");
+  gtk_widget_set_hexpand(setup->cancel, TRUE);
+  gtk_widget_set_halign(setup->cancel, GTK_ALIGN_START);
   setup->next = gtk_button_new_with_mnemonic("_Continue");
   gtk_widget_add_css_class(setup->next, "suggested-action");
   gtk_box_append(buttons, setup->cancel);

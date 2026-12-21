@@ -129,7 +129,7 @@ Manual Lock and automatic close policies use the saved selection. OctoVault requ
 To protect an existing folder or file:
 
 1. Create the empty vault, then unlock it.
-2. Close applications using the folder or file. Choose **Protect a folder or file…** and select the existing path, such as `~/Documents`.
+2. Close applications using the folder or file. Choose **Protect…** and select the existing path, such as `~/Documents`.
 3. OctoVault keeps the folder or file name automatically, such as `Documents`. **Advanced options** lets you choose a different name inside the vault when needed.
 4. Let OctoVault finish copying, mapping, closing, reopening, and checking the files. Keep the application running until it reports completion. A temporary original remains available until the verification succeeds.
 5. Work through `~/Documents` while the vault is unlocked. Lock the vault to hide that protected view; unlock it to show those same protected files at `~/Documents` again.
@@ -144,7 +144,7 @@ If an earlier OctoVault release stored your script paths outside the vault, unlo
 
 After successful protection, the original folder remains present when the vault locks. It starts empty. You can put separate files there while locked, but those files are **outside the encrypted vault**. Unlocking covers that ordinary folder with the protected contents; locking reveals the ordinary folder again. OctoVault does not monitor, erase, merge, or reconcile files written there. A mapped individual file similarly has a separate underlying file while locked.
 
-If the original folder disappears or a `.octovault-staging-…` folder remains, protection has not finished normally. That staging folder is a retained, unencrypted original, not the encrypted container. Do not delete it or repeat protection on it. Open **Folder protection & recovery** for the recorded operation and follow the [interrupted protection guidance](docs/recovery.md#interrupted-folder-protection). **Resume protection…** finishes the move into the vault. **Restore original location…** cancels protection and leaves ordinary files at their original path; choose **Protect a folder or file…** again to protect those restored files.
+If the original folder disappears or a `.octovault-staging-…` folder remains, protection has not finished normally. That staging folder is a retained, unencrypted original, not the encrypted container. Do not delete it or repeat protection on it. Open **Folder protection & recovery** for the recorded operation and follow the [interrupted protection guidance](docs/recovery.md#interrupted-folder-protection). **Resume protection…** finishes the move into the vault. **Restore original location…** cancels protection and leaves ordinary files at their original path; choose **Protect…** again to protect those restored files.
 
 A vault protects the working copy in its container. It does not create versioned backups or protect against losing the only container and key. Configure a separate backup plan for recoverable copies. When copying a closed vault for recovery, preserve both its encrypted container and its encrypted key or carrier, with the required passphrase or OpenPGP recovery arrangement.
 
