@@ -36,29 +36,90 @@ static int token_assert(fido_dev_t *d,fido_assert_t *a,const char *pin){
     return fido_assert_set_hmac_secret(a,0,secret,sizeof(secret));
 }
 static void release(Enrollment *e){g_free(e->credential);g_free(e->vault_id);wipe(e,sizeof(*e));}
-static void fixture(Enrollment *e,unsigned char key[32]){
-    e->vault_id=g_strdup("documents");memset(e->salt,3,32);memset(e->nonce,4,12);
-    token_result=FIDO_OK;flags=5;exchanges=0;
-    g_assert_true(create_credential(NULL,"123456",e));g_assert_true(derive(NULL,"123456",e,key));g_assert_cmpuint(exchanges,==,2);
+static void fixture(Enrollment *e, unsigned char key[32])
+{
+    e->version = 2;
+    e->vault_id = g_strdup("documents");
+    memset(e->salt, 3, sizeof(e->salt));
+    token_result = FIDO_OK;
+    flags = 5;
+    exchanges = 0;
+    g_assert_true(create_credential(NULL, "123456", e));
+    g_assert_true(derive(NULL, "123456", e, key));
+    g_assert_cmpuint(exchanges, ==, 2);
 }
-static void round_trip(void){
-    Enrollment e={0},decoded={0};unsigned char key[32],other[32],text[PASSWORD_LIMIT+1]="recovery password";size_t n=strlen((char *)text);
-    fixture(&e,key);g_assert_true(crypt_password(&e,key,text,&n,TRUE));JsonObject *json=serialize(&e);
-    g_assert_true(parse_enrollment(json,&decoded));json_object_unref(json);g_assert_true(derive(NULL,"123456",&decoded,other));g_assert_cmpmem(key,32,other,32);
-    memset(text,0,sizeof(text));g_assert_true(crypt_password(&decoded,other,text,&n,FALSE));g_assert_cmpstr((char *)text,==,"recovery password");
-    release(&e);release(&decoded);wipe(key,32);wipe(other,32);wipe(text,sizeof(text));
-}
-static void tampering(void){
-    Enrollment e={0};unsigned char key[32],text[PASSWORD_LIMIT+1]="recovery password";size_t n=strlen((char *)text);fixture(&e,key);g_assert_true(crypt_password(&e,key,text,&n,TRUE));
-    for(guint i=0;i<5;i++){
-        unsigned char *changed=i==0?e.tag:i==1?e.ciphertext:i==2?e.nonce:i==3?key:(unsigned char *)e.vault_id;
-        changed[0]^=1;memset(text,0xa5,sizeof(text));g_assert_false(crypt_password(&e,key,text,&n,FALSE));
-        for(guint j=0;j<sizeof(text);j++){g_assert_cmpuint(text[j],==,0);}
-        changed[0]^=1;
+
+static void round_trip(void)
+{
+    Enrollment e = {0}, decoded = {0};
+    unsigned char key[32], other[32], text[65];
+    fixture(&e, key);
+    JsonObject *json = serialize(&e);
+    g_assert_cmpuint(json_object_get_size(json), ==, 4);
+    g_assert_cmpint(json_object_get_int_member(json, "version"), ==, 2);
+    g_assert_false(json_object_has_member(json, "ciphertext"));
+    g_assert_false(json_object_has_member(json, "password"));
+    g_assert_true(parse_enrollment(json, &decoded));
+    json_object_unref(json);
+    g_assert_true(derive(NULL, "123456", &decoded, other));
+    g_assert_cmpmem(key, 32, other, 32);
+    g_assert_cmpuint(tomb_secret(other, text), ==, 64);
+    g_assert_cmpstr((char *)text, ==, "c3376955c95429a4bca6759d6b796a68d335b5225b8b849a000db7fe3e938bcb");
+    for (guint i = 0; i < 3; i++) {
+        unsigned char *changed = i == 0 ? decoded.salt : i == 1 ? decoded.credential :
+            (unsigned char *)decoded.vault_id;
+        changed[0] ^= 1;
+        g_assert_true(derive(NULL, "123456", &decoded, other));
+        g_assert_cmpint(memcmp(key, other, 32), !=, 0);
+        changed[0] ^= 1;
     }
-    unsigned char original[32];memcpy(original,key,32);e.salt[0]^=1;g_assert_true(derive(NULL,"123456",&e,key));g_assert_cmpint(memcmp(original,key,32),!=,0);
-    g_assert_false(crypt_password(&e,key,text,&n,FALSE));release(&e);wipe(key,32);wipe(original,32);
+    release(&e);
+    release(&decoded);
+    wipe(key, sizeof(key));
+    wipe(other, sizeof(other));
+    wipe(text, sizeof(text));
 }
+
+/* Fixed 1.5.3 test enrollment, created independently of the reader with
+ * the simulated hmac-secret above. No production legacy writer is needed. */
+static void legacy(void)
+{
+    Enrollment e = {0};
+    unsigned char key[32], text[PASSWORD_LIMIT + 1];
+    size_t n = 0;
+    JsonObject *json = json_object_new();
+    json_object_set_int_member(json, "version", 1);
+    json_object_set_string_member(json, "vault_id", "documents");
+    json_object_set_string_member(json, "credential", "AQIDBA==");
+    json_object_set_string_member(json, "salt", "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=");
+    json_object_set_string_member(json, "nonce", "BAQEBAQEBAQEBAQE");
+    json_object_set_string_member(json, "tag", "l7Cxcx0eeDctc5IqaFh52w==");
+    json_object_set_string_member(json, "ciphertext", "NiiWc/HGuWaSaixmO/5044k=");
+    g_assert_true(parse_enrollment(json, &e));
+    json_object_unref(json);
+    token_result = FIDO_OK;
+    flags = 5;
+    g_assert_true(derive(NULL, "123456", &e, key));
+    g_assert_true(open_legacy(&e, key, text, &n));
+    g_assert_cmpstr((char *)text, ==, "recovery password");
+    g_assert_cmpuint(n, ==, strlen("recovery password"));
+    for (guint i = 0; i < 5; i++) {
+        unsigned char *changed = i == 0 ? e.tag : i == 1 ? e.ciphertext :
+            i == 2 ? e.nonce : i == 3 ? key : (unsigned char *)e.vault_id;
+        changed[0] ^= 1;
+        memset(text, 0xa5, sizeof(text));
+        g_assert_false(open_legacy(&e, key, text, &n));
+        g_assert_cmpuint(n, ==, 0);
+        for (guint j = 0; j < sizeof(text); j++) g_assert_cmpuint(text[j], ==, 0);
+        changed[0] ^= 1;
+    }
+    e.salt[0] ^= 1;
+    g_assert_true(derive(NULL, "123456", &e, key));
+    g_assert_false(open_legacy(&e, key, text, &n));
+    release(&e);
+    wipe(key, sizeof(key));
+}
+
 static void pin_presence(void){
     Enrollment e={0};unsigned char key[32];fixture(&e,key);token_result=FIDO_ERR_PIN_INVALID;exchanges=0;
     g_assert_false(derive(NULL,"123456",&e,key));g_assert_cmpstr(failure_code,==,"pin_invalid");g_assert_cmpuint(exchanges,==,1);
@@ -67,12 +128,32 @@ static void pin_presence(void){
     wrong_id=TRUE;g_assert_false(derive(NULL,"123456",&e,key));wrong_id=FALSE;
     token_result=FIDO_ERR_KEEPALIVE_CANCEL;g_assert_false(derive(NULL,"123456",&e,key));g_assert_cmpstr(failure_code,==,"cancelled");release(&e);wipe(key,32);
 }
-static void malformed(void){
-    Enrollment e={0},bad={0};unsigned char key[32],text[PASSWORD_LIMIT+1]="password";size_t n=8;fixture(&e,key);g_assert_true(crypt_password(&e,key,text,&n,TRUE));
-    JsonObject *json=serialize(&e);json_object_set_string_member(json,"credential","!!AA==");g_assert_false(parse_enrollment(json,&bad));release(&bad);
-    json_object_set_string_member(json,"vault_id","../documents");g_assert_false(parse_enrollment(json,&bad));release(&bad);json_object_unref(json);release(&e);wipe(key,32);wipe(text,sizeof(text));
+static void malformed(void)
+{
+    Enrollment e = {0}, bad = {0};
+    unsigned char key[32];
+    fixture(&e, key);
+    JsonObject *json = serialize(&e);
+    json_object_set_int_member(json, "version", 3);
+    g_assert_false(parse_enrollment(json, &bad));
+    json_object_set_int_member(json, "version", 1);
+    g_assert_false(parse_enrollment(json, &bad));
+    json_object_set_int_member(json, "version", 2);
+    json_object_set_string_member(json, "ciphertext", "invalid");
+    g_assert_false(parse_enrollment(json, &bad));
+    json_object_remove_member(json, "ciphertext");
+    json_object_set_string_member(json, "credential", "!!AA==");
+    g_assert_false(parse_enrollment(json, &bad));
+    release(&bad);
+    json_object_set_string_member(json, "vault_id", "../documents");
+    g_assert_false(parse_enrollment(json, &bad));
+    release(&bad);
+    json_object_unref(json);
+    release(&e);
+    wipe(key, sizeof(key));
 }
+
 int main(int argc,char **argv){
     g_test_init(&argc,&argv,NULL);fido_init(0);(void)open_device;(void)output;(void)wipe_string;
-    g_test_add_func("/fido2/round-trip",round_trip);g_test_add_func("/fido2/tampering",tampering);g_test_add_func("/fido2/pin-presence-cancel",pin_presence);g_test_add_func("/fido2/malformed",malformed);return g_test_run();
+    g_test_add_func("/fido2/round-trip",round_trip);g_test_add_func("/fido2/legacy",legacy);g_test_add_func("/fido2/pin-presence-cancel",pin_presence);g_test_add_func("/fido2/malformed",malformed);return g_test_run();
 }

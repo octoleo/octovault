@@ -1,4 +1,4 @@
-/* FIDO2 hmac-secret passphrase wrapping. SPDX-License-Identifier: Apache-2.0 */
+/* FIDO2 hmac-secret for the separate Tomb key. SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include <fido.h>
 #include <fido/err.h>
@@ -19,11 +19,13 @@
 #include <string.h>
 #include <unistd.h>
 #define RP "io.vdm.octovault"
-#define DOMAIN "OctoVault FIDO2 passphrase v1"
+#define LEGACY_DOMAIN "OctoVault FIDO2 passphrase v1"
+#define TOMB_DOMAIN "OctoVault FIDO2 Tomb key v2"
 #define INPUT_LIMIT 32768
 #define PASSWORD_LIMIT 4096
 
 typedef struct {
+    int version;
     unsigned char *credential; size_t credential_len;
     unsigned char salt[32], nonce[12], tag[16], ciphertext[PASSWORD_LIMIT];
     size_t ciphertext_len; char *vault_id;
@@ -42,17 +44,42 @@ static gboolean decode(JsonObject *o,const char *name,unsigned char **bytes,size
     gboolean ok=n>=min&&n<=max&&!strcmp(canonical,s);g_free(canonical);if(!ok){g_free(p);return FALSE;}*bytes=p;*length=n;return TRUE;
 }
 static gboolean decode_fixed(JsonObject *o,const char *name,unsigned char *out,size_t length){unsigned char *p=NULL;size_t n=0;if(!decode(o,name,&p,&n,length,length))return FALSE;memcpy(out,p,n);g_free(p);return TRUE;}
-static gboolean parse_enrollment(JsonObject *o,Enrollment *e){
-    JsonNode *v=json_object_get_member(o,"version");const char *id=string_member(o,"vault_id");
-    if(!v||!JSON_NODE_HOLDS_VALUE(v)||json_node_get_value_type(v)!=G_TYPE_INT64||json_node_get_int(v)!=1||!valid_id(id))return FALSE;
-    e->vault_id=g_strdup(id);unsigned char *p=NULL;size_t n=0;
-    if(!decode(o,"credential",&e->credential,&e->credential_len,1,1024)||!decode_fixed(o,"salt",e->salt,32)||!decode_fixed(o,"nonce",e->nonce,12)||!decode_fixed(o,"tag",e->tag,16)||!decode(o,"ciphertext",&p,&n,1,PASSWORD_LIMIT))return FALSE;
-    memcpy(e->ciphertext,p,n);e->ciphertext_len=n;wipe(p,n);g_free(p);return TRUE;
+/* Version 1 is read-only until the owner replaces their enrollment. In
+ * version 2 the worker retains the encrypted Tomb key and only supplies
+ * public credential metadata to this unprivileged device helper. */
+static gboolean parse_enrollment(JsonObject *o, Enrollment *e)
+{
+    JsonNode *v = json_object_get_member(o, "version");
+    const char *id = string_member(o, "vault_id");
+    if (!v || json_node_get_value_type(v) != G_TYPE_INT64 || !valid_id(id)) return FALSE;
+    gint64 version = json_node_get_int(v);
+    if ((version != 1 && version != 2) || json_object_get_size(o) != (version == 1 ? 7u : 4u))
+        return FALSE;
+    e->version = (int)version;
+    e->vault_id = g_strdup(id);
+    if (!decode(o, "credential", &e->credential, &e->credential_len, 1, 1024) ||
+        !decode_fixed(o, "salt", e->salt, sizeof(e->salt))) return FALSE;
+    if (version == 2) return TRUE;
+    unsigned char *p = NULL;
+    size_t n = 0;
+    if (!decode_fixed(o, "nonce", e->nonce, sizeof(e->nonce)) ||
+        !decode_fixed(o, "tag", e->tag, sizeof(e->tag)) ||
+        !decode(o, "ciphertext", &p, &n, 1, PASSWORD_LIMIT)) return FALSE;
+    memcpy(e->ciphertext, p, n);
+    e->ciphertext_len = n;
+    wipe(p, n);
+    g_free(p);
+    return TRUE;
 }
 static void add_bytes(JsonObject *o,const char *name,const void *bytes,size_t n){char *s=g_base64_encode(bytes,n);json_object_set_string_member(o,name,s);g_free(s);}
-static JsonObject *serialize(const Enrollment *e){
-    JsonObject *o=json_object_new();json_object_set_int_member(o,"version",1);json_object_set_string_member(o,"vault_id",e->vault_id);
-    add_bytes(o,"credential",e->credential,e->credential_len);add_bytes(o,"salt",e->salt,32);add_bytes(o,"nonce",e->nonce,12);add_bytes(o,"tag",e->tag,16);add_bytes(o,"ciphertext",e->ciphertext,e->ciphertext_len);return o;
+static JsonObject *serialize(const Enrollment *e)
+{
+    JsonObject *o = json_object_new();
+    json_object_set_int_member(o, "version", 2);
+    json_object_set_string_member(o, "vault_id", e->vault_id);
+    add_bytes(o, "credential", e->credential, e->credential_len);
+    add_bytes(o, "salt", e->salt, sizeof(e->salt));
+    return o;
 }
 static gboolean fido_error(int rc){switch(rc){
 case FIDO_ERR_PIN_INVALID:return fail("pin_invalid","The security key PIN is incorrect. Try again carefully; repeated failures can block the key.");
@@ -83,8 +110,8 @@ rc=fido_dev_make_cred(d,c,pin);if(rc!=FIDO_OK)goto done;e->credential_len=fido_c
 done:wipe(challenge,32);wipe(user,32);fido_cred_free(&c);if(!ok)fido_error(rc);return ok;
 }
 /* With one allow-list entry CTAP permits the device to omit its credential
- * descriptor. The credential-specific hmac-secret must still authenticate the
- * saved GCM envelope before any plaintext can leave the helper. */
+ * descriptor. The returned secret must still unlock the selected Tomb key
+ * or authenticate the legacy GCM envelope. */
 static gboolean matches_assertion(const fido_assert_t *a, const Enrollment *e)
 {
     if (fido_assert_count(a) != 1 || (fido_assert_flags(a, 0) & 0x05) != 0x05 ||
@@ -100,33 +127,84 @@ static gboolean matches_assertion(const fido_assert_t *a, const Enrollment *e)
         length == sizeof(rp_hash) && CRYPTO_memcmp(rp_hash, auth, sizeof(rp_hash)) == 0;
 }
 
-static gboolean derive(fido_dev_t *d,const char *pin,const Enrollment *e,unsigned char key[32]){
-fido_assert_t *a=fido_assert_new();unsigned char challenge[32];int rc=FIDO_ERR_INTERNAL;gboolean ok=FALSE;EVP_PKEY_CTX *ctx=NULL;size_t n=32;
-if(!a||RAND_bytes(challenge,32)!=1)goto done;
-if(fido_assert_set_rp(a,RP)!=FIDO_OK||fido_assert_set_clientdata_hash(a,challenge,32)!=FIDO_OK||fido_assert_allow_cred(a,e->credential,e->credential_len)!=FIDO_OK||fido_assert_set_extensions(a,FIDO_EXT_HMAC_SECRET)!=FIDO_OK||fido_assert_set_hmac_salt(a,e->salt,32)!=FIDO_OK||fido_assert_set_up(a,FIDO_OPT_TRUE)!=FIDO_OK||fido_assert_set_uv(a,FIDO_OPT_TRUE)!=FIDO_OK)goto done;
-rc=fido_dev_get_assert(d,a,pin);if(rc!=FIDO_OK)goto done;
-if(!matches_assertion(a,e)){rc=FIDO_ERR_INVALID_SIG;goto done;}
-ctx=EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF,NULL);
-if(!ctx||EVP_PKEY_derive_init(ctx)<=0||EVP_PKEY_CTX_set_hkdf_md(ctx,EVP_sha256())<=0||EVP_PKEY_CTX_set1_hkdf_salt(ctx,e->salt,32)<=0||EVP_PKEY_CTX_set1_hkdf_key(ctx,fido_assert_hmac_secret_ptr(a,0),32)<=0||EVP_PKEY_CTX_add1_hkdf_info(ctx,(const unsigned char *)DOMAIN,strlen(DOMAIN))<=0||EVP_PKEY_derive(ctx,key,&n)<=0||n!=32)goto done;
-ok=TRUE;
-done:EVP_PKEY_CTX_free(ctx);wipe(challenge,32);fido_assert_free(&a);if(!ok)fido_error(rc);return ok;
+static gboolean derive(fido_dev_t *d, const char *pin, const Enrollment *e, unsigned char key[32])
+{
+    fido_assert_t *a = fido_assert_new();
+    unsigned char challenge[32];
+    int rc = FIDO_ERR_INTERNAL;
+    gboolean ok = FALSE;
+    EVP_PKEY_CTX *ctx = NULL;
+    size_t n = 32;
+    g_autofree char *context = e->version == 1 ? g_strdup(LEGACY_DOMAIN) :
+        g_strconcat(TOMB_DOMAIN, ":", e->vault_id, ":", NULL);
+
+    if (!a || RAND_bytes(challenge, sizeof(challenge)) != 1 ||
+        fido_assert_set_rp(a, RP) != FIDO_OK ||
+        fido_assert_set_clientdata_hash(a, challenge, sizeof(challenge)) != FIDO_OK ||
+        fido_assert_allow_cred(a, e->credential, e->credential_len) != FIDO_OK ||
+        fido_assert_set_extensions(a, FIDO_EXT_HMAC_SECRET) != FIDO_OK ||
+        fido_assert_set_hmac_salt(a, e->salt, sizeof(e->salt)) != FIDO_OK ||
+        fido_assert_set_up(a, FIDO_OPT_TRUE) != FIDO_OK ||
+        fido_assert_set_uv(a, FIDO_OPT_TRUE) != FIDO_OK) goto done;
+    rc = fido_dev_get_assert(d, a, pin);
+    if (rc != FIDO_OK) goto done;
+    if (!matches_assertion(a, e)) { rc = FIDO_ERR_INVALID_SIG; goto done; }
+
+    ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
+    if (!ctx || EVP_PKEY_derive_init(ctx) <= 0 ||
+        EVP_PKEY_CTX_set_hkdf_md(ctx, EVP_sha256()) <= 0 ||
+        EVP_PKEY_CTX_set1_hkdf_salt(ctx, e->salt, sizeof(e->salt)) <= 0 ||
+        EVP_PKEY_CTX_set1_hkdf_key(ctx, fido_assert_hmac_secret_ptr(a, 0), 32) <= 0 ||
+        EVP_PKEY_CTX_add1_hkdf_info(ctx, (const unsigned char *)context, strlen(context)) <= 0 ||
+        (e->version == 2 && EVP_PKEY_CTX_add1_hkdf_info(ctx, e->credential, e->credential_len) <= 0) ||
+        EVP_PKEY_derive(ctx, key, &n) <= 0 || n != 32) goto done;
+    ok = TRUE;
+done:
+    EVP_PKEY_CTX_free(ctx);
+    wipe(challenge, sizeof(challenge));
+    fido_assert_free(&a);
+    if (!ok) { wipe(key, 32); fido_error(rc); }
+    return ok;
 }
-static gboolean crypt_password(Enrollment *e,const unsigned char key[32],unsigned char *password,size_t *length,gboolean encrypt){
-EVP_CIPHER_CTX *c=EVP_CIPHER_CTX_new();int n=0,total=0;gboolean ok=FALSE;char *aad=g_strconcat(DOMAIN,":",e->vault_id,NULL);
-if(!c||EVP_CipherInit_ex(c,EVP_aes_256_gcm(),NULL,NULL,NULL,encrypt)!=1||EVP_CIPHER_CTX_ctrl(c,EVP_CTRL_GCM_SET_IVLEN,12,NULL)!=1||EVP_CipherInit_ex(c,NULL,NULL,key,e->nonce,encrypt)!=1||EVP_CipherUpdate(c,NULL,&n,(const unsigned char *)aad,strlen(aad))!=1)goto done;
-if(encrypt){
-if(*length<1||*length>PASSWORD_LIMIT||EVP_CipherUpdate(c,e->ciphertext,&n,password,*length)!=1)goto done;
-total=n;
-if(EVP_CipherFinal_ex(c,e->ciphertext+total,&n)!=1||EVP_CIPHER_CTX_ctrl(c,EVP_CTRL_GCM_GET_TAG,16,e->tag)!=1)goto done;
-e->ciphertext_len=total+n;
-}else{
-if(EVP_CipherUpdate(c,password,&n,e->ciphertext,e->ciphertext_len)!=1)goto done;
-total=n;
-if(EVP_CIPHER_CTX_ctrl(c,EVP_CTRL_GCM_SET_TAG,16,e->tag)!=1||EVP_CipherFinal_ex(c,password+total,&n)!=1)goto done;
-*length=total+n;password[*length]=0;
-if(!*length||memchr(password,0,*length)||!g_utf8_validate((const char *)password,*length,NULL))goto done;
-}ok=TRUE;
-done:if(!ok&&!encrypt)wipe(password,PASSWORD_LIMIT+1);g_free(aad);EVP_CIPHER_CTX_free(c);return ok;
+
+/* Preserve access to existing registrations without creating new copies of
+ * personal passphrases. Never release unauthenticated plaintext. */
+static gboolean open_legacy(Enrollment *e, const unsigned char key[32], unsigned char *password, size_t *length)
+{
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+    int n = 0, total = 0;
+    gboolean ok = FALSE;
+    g_autofree char *aad = g_strconcat(LEGACY_DOMAIN, ":", e->vault_id, NULL);
+    *length = 0;
+    if (e->version != 1 || !c ||
+        EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, e->nonce) != 1 ||
+        EVP_DecryptUpdate(c, NULL, &n, (const unsigned char *)aad, strlen(aad)) != 1 ||
+        EVP_DecryptUpdate(c, password, &total, e->ciphertext, e->ciphertext_len) != 1 ||
+        EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, sizeof(e->tag), e->tag) != 1 ||
+        EVP_DecryptFinal_ex(c, password + total, &n) != 1) goto done;
+    total += n;
+    if (!total || memchr(password, 0, total) || !g_utf8_validate((const char *)password, total, NULL))
+        goto done;
+    password[total] = 0;
+    *length = (size_t)total;
+    ok = TRUE;
+done:
+    if (!ok) wipe(password, PASSWORD_LIMIT + 1);
+    EVP_CIPHER_CTX_free(c);
+    return ok;
+}
+
+/* Tomb's pinentry input is a single text line. Encode all 256 derived bits
+ * without allocating a second string or including a trailing newline. */
+static size_t tomb_secret(const unsigned char key[32], unsigned char *password)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32; i++) {
+        password[2*i] = hex[key[i] >> 4];
+        password[2*i + 1] = hex[key[i] & 15];
+    }
+    password[64] = 0;
+    return 64;
 }
 #ifndef OCTOVAULT_FIDO_TEST
 static volatile sig_atomic_t interrupted;
@@ -151,7 +229,7 @@ static gboolean anonymous_root_pipe(int fd, gboolean output_pipe)
         !fstat(fd, &info) && S_ISFIFO(info.st_mode) && info.st_uid == 0 && g_str_has_prefix(link, "pipe:[");
 }
 
-/* Only the fixed privileged backend may start open. Drop its identity before
+/* Only the privileged backend may start enrollment or opening. Drop its identity before
  * accepting a PIN or touching USB. No worker lock or secret FD travels on. */
 static gboolean prepare_worker(const char *owner)
 {
@@ -191,12 +269,13 @@ int main(int argc, char **argv)
 {
     struct rlimit limit = {0,0};
     if (setrlimit(RLIMIT_CORE, &limit) != 0 || prctl(PR_SET_DUMPABLE, 0) != 0) return 1;
-    gboolean enrolling = argc == 2 && !strcmp(argv[1], "enroll");
-    if (!enrolling && (argc != 3 || strcmp(argv[1], "open"))) return 2;
+    if (argc != 3) return 2;
+    gboolean enrolling = !strcmp(argv[1], "enroll");
+    if (!enrolling && strcmp(argv[1], "open")) return 2;
     struct sigaction sig = {.sa_handler = interrupt_io};
     sigemptyset(&sig.sa_mask);
     if (sigaction(SIGTERM, &sig, NULL) || sigaction(SIGINT, &sig, NULL) || signal(SIGPIPE, SIG_IGN) == SIG_ERR) return 1;
-    if (!enrolling && !prepare_worker(argv[2])) return 1;
+    if (!prepare_worker(argv[2])) return 1;
     char input[INPUT_LIMIT + 1] = {0}, pin[64] = {0};
     unsigned char key[32] = {0}, password[PASSWORD_LIMIT + 1] = {0};
     size_t used = 0, password_len = 0;
@@ -212,26 +291,27 @@ int main(int argc, char **argv)
         if (n == 0) break;
         used += (size_t)n;
     }
-    if (interrupted || used > INPUT_LIMIT || !json_parser_load_from_data(parser, input, used, NULL) ||
+    if (interrupted || used > INPUT_LIMIT || memchr(input, 0, used) ||
+        !json_parser_load_from_data(parser, input, used, NULL) ||
         !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
         fail("invalid_request", "The FIDO2 request is invalid."); goto done;
     }
     request = json_node_get_object(json_parser_get_root(parser));
     const char *supplied = string_member(request, "pin"), *id = string_member(request, "id");
+    if (!valid_id(id) || json_object_get_size(request) != (enrolling ? 2u : 3u)) {
+        fail("invalid_request", "The FIDO2 request is invalid."); goto done;
+    }
     if (!supplied || !*supplied || strlen(supplied) >= sizeof(pin)) {
         fail("pin_required", "Enter the FIDO2 PIN for your security key."); goto done;
     }
     memcpy(pin, supplied, strlen(supplied));
     if (enrolling) {
-        const char *value = string_member(request, "password");
-        if (!valid_id(id) || !value || !*value || strlen(value) > PASSWORD_LIMIT || strchr(value, '\n') || strchr(value, '\r')) {
-            fail("invalid_request", "Provide the vault identity and recovery passphrase."); goto done;
-        }
-        e.vault_id = g_strdup(id); password_len = strlen(value); memcpy(password, value, password_len);
-        if (RAND_bytes(e.salt, 32) != 1 || RAND_bytes(e.nonce, 12) != 1) goto done;
+        e.version = 2;
+        e.vault_id = g_strdup(id);
+        if (RAND_bytes(e.salt, sizeof(e.salt)) != 1) goto done;
     } else {
         JsonNode *n = json_object_get_member(request, "enrollment");
-        if (!valid_id(id) || !n || !JSON_NODE_HOLDS_OBJECT(n) ||
+        if (!n || !JSON_NODE_HOLDS_OBJECT(n) ||
             !parse_enrollment(json_node_get_object(n), &e) || strcmp(e.vault_id, id)) {
             fail("invalid_enrollment", "The saved enrollment does not match the selected vault."); goto done;
         }
@@ -243,17 +323,20 @@ int main(int argc, char **argv)
     device = open_device();
     if (!device || interrupted || (enrolling && !create_credential(device, pin, &e)) ||
         interrupted || !derive(device, pin, &e, key) || interrupted) goto done;
-    if (!crypt_password(&e, key, password, &password_len, enrolling)) {
+    if (e.version == 2) {
+        password_len = tomb_secret(key, password);
+    } else if (!open_legacy(&e, key, password, &password_len)) {
         fail("invalid_enrollment", "The security key could not decrypt this enrollment."); goto done;
     }
+    /* stdout is exclusively the anonymous secret pipe, even during setup.
+     * Only public registration metadata and errors go to the status file. */
     if (!interrupted && enrolling) {
         JsonObject *result = json_object_new();
         json_object_set_object_member(result, "enrollment", serialize(&e));
-        output(stdout, result);
-        ok = !ferror(stdout) && !interrupted;
-    } else if (!interrupted) {
-        ok = write_secret(password, password_len);
+        output(stderr, result);
+        if (ferror(stderr)) goto done;
     }
+    if (!interrupted) ok = write_secret(password, password_len);
 done:
     wipe(input, sizeof(input)); wipe(password, sizeof(password)); wipe(key, sizeof(key)); wipe(pin, sizeof(pin));
     if (request) { wipe_member(request, "pin"); wipe_member(request, "password"); }
@@ -264,7 +347,7 @@ done:
         JsonObject *result = json_object_new();
         json_object_set_string_member(result, "error", failure_code);
         json_object_set_string_member(result, "message", failure);
-        output(enrolling ? stdout : stderr, result);
+        output(stderr, result);
     }
     return ok ? 0 : 1;
 }
