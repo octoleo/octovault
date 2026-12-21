@@ -1,0 +1,50 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+window.ov-window, window.ov-dialog { background-color: @ov_bg; color: @ov_text; }
+.ov-sidebar { background-color: @ov_side; color: @ov_text; }
+.ov-sidebar .ov-nav { padding: 8px 12px; min-height: 26px; border-radius: 10px; }
+.ov-nav:checked {
+  background-color: alpha(@ov_accent, .13);
+  color: @ov_accent;
+  box-shadow: inset 3px 0 @ov_accent;
+}
+.ov-nav:checked:dir(rtl) { box-shadow: inset -3px 0 @ov_accent; }
+.ov-main headerbar { background-color: @ov_bg; border-bottom: 1px solid @ov_line; }
+.ov-panel, .ov-group, .ov-jobs > box {
+  background-color: @ov_panel;
+  border: 1px solid @ov_line;
+  border-radius: 14px;
+  padding: 14px;
+}
+.ov-group { padding: 0; }
+.ov-row { padding: 12px 14px; }
+.ov-row + .ov-row { border-top: 1px solid @ov_line; }
+.ov-row button, .ov-row menubutton > button { padding: 5px 9px; }
+button.ov-disclosure, button.ov-disclosure:checked { padding: 5px 2px; background: transparent; }
+button.ov-disclosure:hover { background-color: alpha(currentColor, .06); }
+.ov-tile, .ov-status {
+  background-color: alpha(currentColor, .10);
+  border-radius: 10px;
+  padding: 8px;
+}
+.ov-status { padding: 4px 8px; font-size: .92em; font-weight: 600; border-radius: 8px; }
+.ov-tile.blue { color: @ov_blue; }
+.ov-tile.violet { color: @ov_violet; }
+.ov-tile.amber { color: @ov_amber; }
+.ov-tile.teal, .ov-link, .ov-kicker, .ov-status.teal { color: @ov_accent; }
+.ov-banner {
+  background-image: linear-gradient(110deg, @ov_start, @ov_end);
+  border: 1px solid alpha(@ov_accent, .25);
+  border-radius: 16px;
+}
+.ov-gate { background-image: radial-gradient(ellipse at 50% 40%, @ov_start, @ov_bg 72%); }
+.ov-kicker { letter-spacing: 1.2px; font-size: .84em; font-weight: 700; }
+.ov-large { font-size: 1.85em; font-weight: 700; }
+.ov-nav, .ov-row .heading { font-size: 1.04em; }
+.ov-row .dim-label, .ov-sidebar .dim-label { font-size: .95em; opacity: .76; }
+.ov-window button.suggested-action, .ov-dialog button.suggested-action {
+  background-color: @ov_accent; color: @ov_on_accent;
+}
+button.suggested-action:hover { background-image: image(alpha(currentColor, .10)); }
+button.suggested-action:active { background-image: image(alpha(currentColor, .18)); }
+.ov-row button.suggested-action { background-color: alpha(@ov_accent, .12); color: @ov_accent; }
+.ov-gate button.suggested-action { min-width: 182px; min-height: 32px; }

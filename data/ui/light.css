@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+@define-color ov_bg #f6f8fb;
+@define-color ov_side #edf1f6;
+@define-color ov_panel #ffffff;
+@define-color ov_text #162332;
+@define-color ov_line #d7e0eb;
+@define-color ov_accent #006d69;
+@define-color ov_on_accent #ffffff;
+@define-color ov_blue #205eab;
+@define-color ov_violet #7646bc;
+@define-color ov_amber #935019;
+@define-color ov_start #dcf7f5;
+@define-color ov_end #c5e6ff;
+@import url("common.css");

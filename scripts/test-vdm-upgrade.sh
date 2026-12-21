@@ -43,10 +43,10 @@ if [[ -n $prior ]]; then
     sudo apt-get install -y "octovault=$prior"
 else
     # Exercise upgrades from the previous stable release, including its existing vault records.
-    prior=1.5.3
+    prior=1.5.4
     case "$VERSION_ID" in
-        24.04) hash=7fe2a850922bff1aaa7e0e45bea967271d6776f68cb4b63c3ba87a04feda520b ;;
-        26.04) hash=57169a33f557232905d6c9bc9fb926f749a1d0495be364e31dcadf1a3919322d ;;
+        24.04) hash=a156130da85eefa80d4ec7c95d438a9313469f80494900ef0b393c01875732be ;;
+        26.04) hash=93d4c03d1d687905d20ebabc50e1a5f4099bb2d0a849d09b10d74dffca3fa0ba ;;
     esac
     asset="octovault_${prior}_ubuntu${VERSION_ID}_amd64.deb"
     curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
