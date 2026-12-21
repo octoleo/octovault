@@ -43,7 +43,7 @@ gboolean ov_session_valid(JsonNode *session)
     return valid;
 }
 
-/* Envelope changes and hardware-assisted opens transmit their one secret on
+/* Enrollment changes and hardware-assisted opens transmit their secrets on
  * an anonymous Unix socket. A D-Bus message contains only its file descriptor
  * and a request with an empty secret field. */
 const gchar *ov_vault_secret_field(const gchar *operation, JsonObject *params, gboolean private_submission)
@@ -61,12 +61,19 @@ const gchar *ov_vault_secret_field(const gchar *operation, JsonObject *params, g
     return NULL;
 }
 
+static JsonObject *request_object(JsonObject *object, const char *field)
+{
+    JsonNode *node = object ? json_object_get_member(object, field) : NULL;
+    return node && JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : NULL;
+}
+
 void ov_clear_vault_secrets(JsonObject *params)
 {
     if (!params) return;
-    static const char *const fields[] = {"password", "old_password", "fido2_pin", NULL};
+    static const char *const fields[] = {"password", "old_password", "fido2_pin", "pin", NULL};
     for (guint i = 0; fields[i]; i++) {
-        JsonNode *node = json_object_get_member(params, fields[i]);
+        JsonObject *source = !strcmp(fields[i], "pin") ? request_object(params, "fido2") : params;
+        JsonNode *node = source ? json_object_get_member(source, fields[i]) : NULL;
         if (!node || !JSON_NODE_HOLDS_VALUE(node) || json_node_get_value_type(node) != G_TYPE_STRING) continue;
         const gchar *secret = json_node_get_string(node);
         volatile gchar *bytes = (volatile gchar *)secret;
@@ -74,10 +81,13 @@ void ov_clear_vault_secrets(JsonObject *params)
     }
 }
 
-static JsonObject *request_params(JsonObject *object)
+static void clear_action_pin(JsonObject *object)
 {
-    JsonNode *params = json_object_get_member(object, "params");
-    return params && JSON_NODE_HOLDS_OBJECT(params) ? json_node_get_object(params) : NULL;
+    JsonObject *proof = request_object(object, "action_proof");
+    if (!proof) return;
+    const char *pin = json_object_get_string_member_with_default(proof, "pin", "");
+    volatile gchar *p = (volatile gchar *)pin;
+    for (gsize left = strlen(pin); left; left--) *p++ = 0;
 }
 
 gchar *ov_client_prepare_request(const gchar *request, GError **error)
@@ -105,7 +115,7 @@ gchar *ov_client_prepare_request(const gchar *request, GError **error)
         if (!session_text_valid(value)) {
             g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
                 "The %s session setting is invalid. Correct it before starting authentication.", session_fields[i].environment);
-            ov_clear_vault_secrets(request_params(object));
+            clear_action_pin(object); ov_clear_vault_secrets(request_object(object, "params"));
             json_object_unref(session); g_object_unref(parser);
             return NULL;
         }
@@ -114,7 +124,7 @@ gchar *ov_client_prepare_request(const gchar *request, GError **error)
     if (json_object_get_size(session)) json_object_set_object_member(object, "session", session);
     else json_object_unref(session);
     gchar *encoded = ov_json_encode(root, FALSE);
-    ov_clear_vault_secrets(request_params(object));
+    clear_action_pin(object); ov_clear_vault_secrets(request_object(object, "params"));
     g_object_unref(parser);
     if (strlen(encoded) > OV_REQUEST_LIMIT) {
         volatile gchar *p = encoded;
@@ -154,11 +164,11 @@ static GVariant *submit_prepared(GDBusConnection *bus, gchar *prepared, GCancell
     g_autoptr(JsonParser) parser = json_parser_new();
     if (!json_parser_load_from_data(parser, prepared, -1, error)) return NULL;
     JsonNode *root = json_parser_get_root(parser);
-    JsonObject *object = json_node_get_object(root), *params = request_params(object);
+    JsonObject *object = json_node_get_object(root), *params = request_object(object, "params");
     const gchar *op = json_object_get_string_member_with_default(object, "op", "");
     const gchar *field = ov_vault_secret_field(op, params, FALSE);
     if (!field) {
-        ov_clear_vault_secrets(params);
+        clear_action_pin(object); ov_clear_vault_secrets(params);
         return g_dbus_connection_call_sync(bus, OV_BUS_NAME, OV_OBJECT_PATH, OV_INTERFACE,
             "Submit", g_variant_new("(s)", prepared), G_VARIANT_TYPE("(s)"),
             G_DBUS_CALL_FLAGS_ALLOW_INTERACTIVE_AUTHORIZATION, 180000, cancellable, error);
@@ -168,9 +178,13 @@ static GVariant *submit_prepared(GDBusConnection *bus, gchar *prepared, GCancell
         json_node_get_string(node) : NULL;
     gsize length = secret ? strlen(secret) : 0;
     guint limit = !strcmp(field, "password") ? 4096 : 63;
-    if (!length || length > limit || (!strcmp(field, "fido2_pin") && json_object_has_member(params, "password"))) {
+    JsonObject *enrollment = !strcmp(op, "vault.update") ? request_object(params, "fido2") : NULL;
+    const char *pin = enrollment ? json_object_get_string_member_with_default(enrollment, "pin", "") : "";
+    gsize pin_length = strlen(pin);
+    if (!length || length > limit || (enrollment && (!pin_length || pin_length > 63 ||
+        json_object_get_size(enrollment) != 1)) || (!strcmp(field, "fido2_pin") && json_object_has_member(params, "password"))) {
         ov_clear_vault_secrets(params);
-        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Supply the single credential required for this vault operation.");
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Supply the credentials required for this vault operation.");
         return NULL;
     }
     int pair[2];
@@ -179,11 +193,20 @@ static GVariant *submit_prepared(GDBusConnection *bus, gchar *prepared, GCancell
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Cannot create a private credential channel.");
         return NULL;
     }
-    gchar *private_value = g_strdup(secret);
+    /* One sequenced packet. A NUL separates the two bounded UTF-8
+     * credentials only for enrollment. The D-Bus document has empty fields. */
+    gchar *private_value = g_malloc(length + 1 + pin_length);
+    memcpy(private_value, secret, length);
+    if (enrollment) {
+        private_value[length++] = 0;
+        memcpy(private_value + length, pin, pin_length);
+        length += pin_length;
+    }
     volatile gchar *original = (volatile gchar *)prepared;
     for (gsize left = strlen(prepared); left; left--) *original++ = 0;
     ov_clear_vault_secrets(params);
     json_object_set_string_member(params, field, "");
+    if (enrollment) json_object_set_string_member(enrollment, "pin", "");
     g_autoptr(GUnixFDList) descriptors = g_unix_fd_list_new();
     int index = g_unix_fd_list_append(descriptors, pair[1], error);
     close(pair[1]);
@@ -193,6 +216,8 @@ static GVariant *submit_prepared(GDBusConnection *bus, gchar *prepared, GCancell
         reply = g_dbus_connection_call_with_unix_fd_list_sync(bus, OV_BUS_NAME, OV_OBJECT_PATH, OV_INTERFACE,
             "SubmitPrivate", g_variant_new("(sh)", public_request, index), G_VARIANT_TYPE("(s)"),
             G_DBUS_CALL_FLAGS_ALLOW_INTERACTIVE_AUTHORIZATION, 180000, descriptors, NULL, cancellable, error);
+        volatile gchar *p = public_request;
+        for (gsize left = strlen(public_request); left; left--) *p++ = 0;
     }
     /* A cancelled authorization never releases the secret. A structured denial
      * may already have closed its socket; its job result carries that error. */
@@ -201,6 +226,7 @@ static GVariant *submit_prepared(GDBusConnection *bus, gchar *prepared, GCancell
         do { n = send(pair[0], private_value, length, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
     }
     close(pair[0]);
+    clear_action_pin(object);
     volatile gchar *bytes = (volatile gchar *)private_value;
     for (gsize left = length; left; left--) *bytes++ = 0;
     g_free(private_value);

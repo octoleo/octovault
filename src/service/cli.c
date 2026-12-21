@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include "client.h"
+#include "security-policy.h"
 #include <errno.h>
 #include <math.h>
 #include <signal.h>
@@ -40,17 +41,22 @@ static void usage(void)
          "Use --use-existing-key --key-file FILE to reuse a key or protected carrier.\n"
          "For --auth image, --image-source FILE selects a cover image; its original is preserved.\n"
          "For a YubiKey use --auth gpg --recipient FINGERPRINT --require-token.\n"
+         "For FIDO2 use vault update --id ID --password --fido2-pin to enroll or replace a key.\n"
+         "Use vault update --id ID --password --remove-fido2 to remove the enrollment.\n"
          "Use vault auth-check with --recipient and --require-token to test authentication before creation.\n"
          "Use system secure-swap-status to inspect swap. With --system, secure-swap-enable or secure-swap-undo requires --confirmed.\n"
          "Use diagnostic list or diagnostic get --id ID to inspect saved failure details.\n"
          "Use access status to inspect permissions; access grant|revoke --user LOGIN changes personal access.\n"
+         "Use access configure --mode MODE [--actions JSON] [--replace-factors] [--use-recovery-code].\n"
+         "Modes: admin, pin (admin + PIN), key (admin + key), pin-only, key-only, pin-key, none.\n"
+         "Action rules use a mode or inherit. See the octovault manual for the action names.\n"
          "Approved personal access is used automatically. Use --system for administrator-managed resources.\n"
          "Authorization belongs to this command's connection and ends when it exits.\n"
          "Repeat --source, --exclude, --include, --literal-path, --close-on or --close-apps for array values.\n"
          "Boolean options accept true/false, a bare --flag, or --no-flag.\n"
          "Secrets (for example --password or --secret-key) take NO value: they prompt\n"
          "securely on the terminal. Structured requests may supply secrets on stdin.\n"
-         "Object options (--retention, --hooks) accept JSON objects.\n"
+         "Object options (--retention, --hooks, --actions) accept JSON objects.\n"
          "Run as your regular user; privileged actions use Polkit authorization.\n"
          "Examples:\n"
          "  octovault vault list\n"
@@ -58,6 +64,7 @@ static void usage(void)
          "  octovault vault open --id ID --password\n"
          "  octovault backup save --name Documents --repository-id ID --source /home/me/Documents\n"
          "  octovault repository recovery --id ID\n"
+         "  octovault access configure --mode pin-only --actions '{\"recovery\":\"pin-key\"}'\n"
          "  octovault --json request - < request.json\n");
 }
 
@@ -72,6 +79,19 @@ static gboolean is_secret(const gchar *key)
     const gchar *keys[] = { "password", "old_password", "new_password", "access_key", "secret_key", "ssh_private_key",
         "ssh_passphrase", "rest_username", "rest_password", "session_token", "pin", "fido2_pin", "old_pin", "new_pin", "recovery_code", "new_recovery_code", NULL };
     return in_list(key, keys);
+}
+
+static JsonObject *object_field(JsonObject *object, const gchar *name)
+{
+    JsonNode *node = object ? json_object_get_member(object, name) : NULL;
+    return node && JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : NULL;
+}
+
+static const gchar *string_field(JsonObject *object, const gchar *key)
+{
+    JsonNode *value = object ? json_object_get_member(object, key) : NULL;
+    return value && JSON_NODE_HOLDS_VALUE(value) && json_node_get_value_type(value) == G_TYPE_STRING
+        ? json_node_get_string(value) : "";
 }
 
 static void clear_command_secrets(JsonObject *params)
@@ -91,8 +111,11 @@ static void clear_command_parser(CommandParser *parser)
 {
     JsonNode *root = json_parser_get_root(parser);
     if (root && JSON_NODE_HOLDS_OBJECT(root)) {
-        JsonNode *params = json_object_get_member(json_node_get_object(root), "params");
-        if (params && JSON_NODE_HOLDS_OBJECT(params)) clear_command_secrets(json_node_get_object(params));
+        JsonObject *body = json_node_get_object(root);
+        JsonObject *params = object_field(body, "params");
+        clear_command_secrets(object_field(params, "fido2"));
+        clear_command_secrets(params);
+        clear_command_secrets(object_field(body, "action_proof"));
     }
     g_object_unref(parser);
 }
@@ -165,6 +188,51 @@ static gchar *read_request(const gchar *path, GError **error)
     return text;
 }
 
+static gboolean configure_options(JsonObject *params, gboolean replace, GError **error)
+{
+    if (!ov_mode_valid(string_field(params, "mode"))) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Choose an application mode with --mode. See --help.");
+        return FALSE;
+    }
+    JsonObject *actions = object_field(params, "actions");
+    if (actions) {
+        JsonObjectIter iter;
+        const gchar *name;
+        json_object_iter_init(&iter, actions);
+        while (json_object_iter_next(&iter, &name, NULL)) {
+            const gchar *mode = string_field(actions, name);
+            if (!ov_action_valid(name) || (strcmp(mode, "inherit") && !ov_mode_valid(mode))) {
+                g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Each action must name a supported action and authentication mode or inherit.");
+                return FALSE;
+            }
+        }
+    }
+    json_object_set_boolean_member(params, "preserve_factors", !replace);
+    return TRUE;
+}
+
+/* The device PIN belongs to the private enrollment input. The ordinary
+ * vault.open request still uses its top-level fido2_pin parameter. */
+static void vault_update_options(JsonObject *params, gboolean remove, GError **error)
+{
+    gboolean enroll = json_object_has_member(params, "fido2_pin");
+    if (!enroll && !remove) return;
+    if ((enroll && remove) || !*string_field(params, "id") || !*string_field(params, "password") ||
+        (enroll && !*string_field(params, "fido2_pin"))) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+            "Supply --id ID, --password and either --fido2-pin or --remove-fido2.");
+        return;
+    }
+    if (remove) json_object_set_null_member(params, "fido2");
+    else {
+        JsonObject *input = json_object_new();
+        json_object_set_string_member(input, "pin", string_field(params, "fido2_pin"));
+        wipe((gchar *)string_field(params, "fido2_pin"));
+        json_object_remove_member(params, "fido2_pin");
+        json_object_set_object_member(params, "fido2", input);
+    }
+}
+
 static gchar *make_request(int argc, char **argv, GError **error)
 {
     if (argc > 0 && g_str_equal(argv[0], "request")) {
@@ -175,6 +243,9 @@ static gchar *make_request(int argc, char **argv, GError **error)
     const gchar *groups[] = { "vault", "migration", "destination", "repository", "backup", "schedule", "event", "system", "diagnostic", "activity", "access", NULL };
     if (!in_list(argv[0], groups)) { g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Unknown operation group."); return NULL; }
     JsonObject *params = json_object_new();
+    gboolean configure = !strcmp(argv[0], "access") && !strcmp(argv[1], "configure");
+    gboolean vault_update = !strcmp(argv[0], "vault") && !strcmp(argv[1], "update");
+    gboolean replace = FALSE, remove = FALSE;
     const gchar *boolean_keys[] = { "confirmed", "force", "force_close", "read_data", "dry_run", "one_file_system", "on_battery", "metered", "use_existing_key", "require_token", NULL };
     const gchar *number_keys[] = { "size_gb", "port", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "boot_delay_sec", "idle_sec", "idle_seconds", "upload_limit", "download_limit", "duration_seconds", "page_size", "offset", "limit", NULL };
     const gchar *array_keys[] = { "sources", "excludes", "include", "literal_paths", "close_on", "close_apps", NULL };
@@ -188,7 +259,15 @@ static gchar *make_request(int argc, char **argv, GError **error)
         if (g_str_equal(key, "literal_path")) { g_free(key); key = g_strdup("literal_paths"); }
         if (g_str_equal(key, "source")) { g_free(key); key = g_strdup("sources"); }
         if (g_str_equal(key, "exclude")) { g_free(key); key = g_strdup("excludes"); }
-        if (is_secret(key)) {
+        if (configure && (!strcmp(key, "replace_factors") || !strcmp(key, "use_recovery_code"))) {
+            replace = TRUE;
+        } else if (configure && strcmp(key, "actions") && strcmp(key, "mode")) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "See --help for supported application security options.");
+        } else if (vault_update && g_str_equal(key, "remove_fido2")) {
+            remove = TRUE;
+        } else if (g_str_equal(key, "fido2")) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Use --fido2-pin without a value or --remove-fido2.");
+        } else if (is_secret(key)) {
             if (i + 1 < argc && !g_str_has_prefix(argv[i + 1], "--"))
                 g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Never supply %s on the command line. Use --%s without a value or a stdin request.", key, key);
             else {
@@ -225,9 +304,10 @@ static gchar *make_request(int argc, char **argv, GError **error)
                     if (errno || !end || end == value || *end || number < 0) g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid integer for %s.", key);
                     else json_object_set_int_member(params, key, number);
                 }
-            } else if (g_str_equal(key, "hooks") || g_str_equal(key, "retention")) {
+            } else if (g_str_equal(key, "hooks") || g_str_equal(key, "retention") || g_str_equal(key, "actions")) {
                 JsonParser *parser = json_parser_new();
-                if (!json_parser_load_from_data(parser, value, -1, error) || !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
+                if (!json_parser_load_from_data(parser, value, -1, NULL) || !json_parser_get_root(parser) ||
+                    !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
                     if (!*error) g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "%s must be a JSON object.", key);
                 } else json_object_set_member(params, key, json_node_copy(json_parser_get_root(parser)));
                 g_object_unref(parser);
@@ -236,12 +316,15 @@ static gchar *make_request(int argc, char **argv, GError **error)
         g_free(key);
         if (*error) break;
     }
+    if (!*error && configure) configure_options(params, replace, error);
+    if (!*error && vault_update) vault_update_options(params, remove, error);
     if (*error) { clear_command_secrets(params); json_object_unref(params); return NULL; }
     gchar *op = g_strdup_printf("%s.%s", argv[0], argv[1]);
     JsonObject *request = json_object_new();
     json_object_set_string_member(request, "op", op); json_object_set_object_member(request, "params", params);
     JsonNode *root = json_node_new(JSON_NODE_OBJECT); json_node_take_object(root, request);
     gchar *encoded = ov_json_encode(root, FALSE);
+    clear_command_secrets(object_field(params, "fido2"));
     clear_command_secrets(params); json_node_unref(root); g_free(op); return encoded;
 }
 
@@ -416,13 +499,6 @@ static gboolean authorization_required(const GError *error)
     return required;
 }
 
-static const gchar *string_field(JsonObject *object, const gchar *key)
-{
-    JsonNode *value = json_object_get_member(object, key);
-    return value && JSON_NODE_HOLDS_VALUE(value) && json_node_get_value_type(value) == G_TYPE_STRING
-        ? json_node_get_string(value) : "";
-}
-
 /* Only the saved operation and its unlock credential cross this boundary.
  * Requests that change how the vault is configured still use management. */
 static gboolean route_saved_task(gchar **request, gboolean system)
@@ -451,66 +527,150 @@ static gboolean route_saved_task(gchar **request, gboolean system)
     return TRUE;
 }
 
-static JsonNode *verify_command_factor(GDBusConnection *bus, JsonObject *challenge, GError **error)
+/* Only the application key helper receives the device PIN. Its response
+ * contains a public credential and a proof, never a reusable device secret. */
+static gboolean command_key(JsonObject *challenge, JsonObject *params, const gchar *member, GError **error)
 {
-    const gchar *kind = string_field(challenge, "factor_required");
-    const gchar *nonce = string_field(challenge, "challenge");
-    gboolean key = g_str_equal(kind, "key");
-    if (!*nonce || (!key && !g_str_equal(kind, "pin"))) {
-        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Unrecognized application authentication challenge.");
-        return NULL;
+    gboolean enroll = !strcmp(member, "enrollment");
+    const gchar *nonce = string_field(challenge, enroll ? "new_key_challenge" : "challenge");
+    const gchar *credential = string_field(challenge, "credential");
+    if (!*nonce || (!enroll && !*credential)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid security key challenge.");
+        return FALSE;
     }
+    g_autofree gchar *pin = prompt_secret(enroll ? "New security key PIN" : "Security key PIN", error);
+    if (!pin) return FALSE;
+    g_autoptr(JsonNode) device = json_node_new(JSON_NODE_OBJECT);
+    JsonObject *input = json_object_new();
+    json_node_take_object(device, input);
+    json_object_set_string_member(input, "challenge", nonce);
+    if (!enroll) json_object_set_string_member(input, "credential", credential);
+    json_object_set_string_member(input, "pin", pin);
+    wipe(pin);
+    g_autofree gchar *encoded = ov_json_encode(device, FALSE);
+    clear_command_secrets(input);
+    g_autoptr(GSubprocess) proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE,
+        error, "/usr/libexec/octovault/app-key", enroll ? "enroll" : "assert", NULL);
+    g_autofree gchar *output = NULL;
+    gboolean replied = FALSE;
+    if (proc) {
+        g_printerr("Touch your OctoVault security key when prompted.\n");
+        replied = g_subprocess_communicate_utf8(proc, encoded, request_cancellation, &output, NULL, error);
+        if (!replied) g_subprocess_force_exit(proc);
+    }
+    wipe(encoded);
+    if (!replied) return FALSE;
+    g_autoptr(JsonParser) parser = json_parser_new();
+    JsonObject *data = NULL;
+    if (output && json_parser_load_from_data(parser, output, -1, NULL) && json_parser_get_root(parser) &&
+        JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
+        data = json_node_get_object(json_parser_get_root(parser));
+    JsonObject *proof = object_field(data, enroll ? "enrollment" : "assertion");
+    if (!g_subprocess_get_successful(proc) || !proof) {
+        const gchar *message = string_field(data, "message");
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+            *message ? message : "The security key could not authenticate this request.");
+        return FALSE;
+    }
+    json_object_set_object_member(params, member, json_object_ref(proof));
+    return TRUE;
+}
+
+static gboolean command_pin(JsonObject *params, const gchar *member, GError **error)
+{
+    gboolean enroll = !strcmp(member, "new_pin");
+    g_autofree gchar *pin = prompt_secret(enroll ? "New OctoVault PIN (6 to 12 digits)" : "OctoVault PIN", error);
+    if (!pin) return FALSE;
+    if (enroll) {
+        g_autofree gchar *confirm = prompt_secret("Confirm new OctoVault PIN", error);
+        gboolean valid = confirm && !strcmp(pin, confirm) && strlen(pin) >= 6 &&
+            strlen(pin) <= 12 && strspn(pin, "0123456789") == strlen(pin);
+        wipe(confirm);
+        if (!valid) {
+            wipe(pin);
+            if (!*error) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                "The new PIN entries must match and contain 6 to 12 digits.");
+            return FALSE;
+        }
+    }
+    json_object_set_string_member(params, member, pin);
+    wipe(pin);
+    return TRUE;
+}
+
+/* Keep recovery material out of stdout, stderr and machine-readable results. */
+static gboolean command_recovery_code(JsonObject *params, GError **error)
+{
+    unsigned char random[16] = {0};
+    char code[33];
+    FILE *tty = fopen("/dev/tty", "w");
+    if (!tty || getentropy(random, sizeof(random)) != 0) {
+        if (tty) fclose(tty);
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Cannot create and display a private recovery code.");
+        return FALSE;
+    }
+    for (guint i = 0; i < sizeof(random); i++) g_snprintf(code + i * 2, 3, "%02X", random[i]);
+    explicit_bzero(random, sizeof(random));
+    gboolean shown = fprintf(tty, "Save this application recovery code outside OctoVault before continuing.\n%s\n", code) > 0;
+    if (fclose(tty) != 0 || !shown) {
+        wipe(code);
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Cannot display the application recovery code.");
+        return FALSE;
+    }
+    g_autofree gchar *answer = prompt_secret("Type yes to confirm you saved the code", error);
+    gboolean confirmed = answer && !strcmp(answer, "yes");
+    wipe(answer);
+    if (confirmed) json_object_set_string_member(params, "new_recovery_code", code);
+    else if (!*error) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Settings were not changed.");
+    wipe(code);
+    return confirmed;
+}
+
+/* The daemon determines which factors apply. A combined mode sends both
+ * proofs for one challenge. Changing policy can require a different set of
+ * current and new credentials from the selected login method. */
+static gboolean command_proof(JsonObject *challenge, JsonObject *params, gboolean configure,
+                              gboolean recover, GError **error)
+{
+    const gchar *mode = string_field(challenge, configure ? "current_mode" : "factor_required");
+    const gchar *target = string_field(challenge, "mode");
+    const gchar *nonce = string_field(challenge, "challenge");
+    if (!*nonce || !ov_mode_valid(mode) || (configure ? !ov_mode_valid(target) : !(ov_mode_pin(mode) || ov_mode_key(mode)))) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Unrecognized application authentication challenge.");
+        return FALSE;
+    }
+    json_object_set_string_member(params, "challenge", nonce);
+    if (configure && recover) {
+        if (!(ov_mode_pin(mode) || ov_mode_key(mode)) ||
+            !json_object_get_boolean_member_with_default(challenge, "can_recover", FALSE)) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Recovery is unavailable for this settings change.");
+            return FALSE;
+        }
+        g_autofree gchar *code = prompt_secret("Application recovery code", error);
+        if (!code) return FALSE;
+        json_object_set_string_member(params, "recovery_code", code);
+        wipe(code);
+    } else {
+        if (ov_mode_pin(mode) && !command_pin(params, configure ? "old_pin" : "pin", error)) return FALSE;
+        if (ov_mode_key(mode) && !command_key(challenge, params, configure ? "old_assertion" : "assertion", error)) return FALSE;
+    }
+    if (!configure) return TRUE;
+    if (ov_mode_pin(target) && !command_pin(params, "new_pin", error)) return FALSE;
+    if (ov_mode_key(target) && !command_key(challenge, params, "enrollment", error)) return FALSE;
+    return !(ov_mode_pin(target) || ov_mode_key(target)) || command_recovery_code(params, error);
+}
+
+static gchar *command_proof_request(JsonObject *challenge, gboolean configure, gboolean recover, GError **error)
+{
     g_autoptr(JsonNode) root = json_node_new(JSON_NODE_OBJECT);
     JsonObject *body = json_object_new();
     json_node_take_object(root, body);
-    json_object_set_string_member(body, "op", "access.verify");
+    json_object_set_string_member(body, "op", configure ? "access.configure-finish" : "access.verify");
     JsonObject *params = json_object_new();
     json_object_set_object_member(body, "params", params);
-    json_object_set_string_member(params, "challenge", nonce);
-    g_autofree gchar *pin = prompt_secret(key ? "Security key PIN" : "OctoVault PIN", error);
-    if (!pin) return NULL;
-    if (key) {
-        g_autoptr(JsonNode) device = json_node_new(JSON_NODE_OBJECT);
-        JsonObject *input = json_object_new();
-        json_node_take_object(device, input);
-        json_object_set_string_member(input, "challenge", nonce);
-        json_object_set_string_member(input, "credential", string_field(challenge, "credential"));
-        json_object_set_string_member(input, "pin", pin);
-        g_autofree gchar *encoded = ov_json_encode(device, FALSE);
-        wipe((gchar *)string_field(input, "pin"));
-        wipe(pin);
-        g_autoptr(GSubprocess) proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE,
-            error, "/usr/libexec/octovault/app-key", "assert", NULL);
-        g_autofree gchar *output = NULL;
-        gboolean replied = FALSE;
-        if (proc) {
-            g_printerr("Touch your enrolled OctoVault security key.\n");
-            replied = g_subprocess_communicate_utf8(proc, encoded, request_cancellation, &output, NULL, error);
-            if (!replied) g_subprocess_force_exit(proc);
-        }
-        wipe(encoded);
-        if (!replied) return NULL;
-        g_autoptr(JsonParser) parser = json_parser_new();
-        if (!output || !json_parser_load_from_data(parser, output, -1, error)) return NULL;
-        JsonNode *reply = json_parser_get_root(parser);
-        JsonObject *data = JSON_NODE_HOLDS_OBJECT(reply) ? json_node_get_object(reply) : NULL;
-        JsonNode *assertion = data ? json_object_get_member(data, "assertion") : NULL;
-        if (!g_subprocess_get_successful(proc) || !assertion || !JSON_NODE_HOLDS_OBJECT(assertion)) {
-            const gchar *message = data ? string_field(data, "message") : "";
-            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
-                *message ? message : "The security key could not authenticate this request.");
-            return NULL;
-        }
-        json_object_set_member(params, "assertion", json_node_copy(assertion));
-    } else {
-        json_object_set_string_member(params, "pin", pin);
-        wipe(pin);
-    }
-    g_autofree gchar *encoded = ov_json_encode(root, FALSE);
-    if (!key) wipe((gchar *)string_field(params, "pin"));
-    JsonNode *result = access_result(bus, encoded, error);
-    wipe(encoded);
-    return result;
+    gchar *encoded = command_proof(challenge, params, configure, recover, error) ? ov_json_encode(root, FALSE) : NULL;
+    clear_command_secrets(params);
+    return encoded;
 }
 
 static gboolean authorize_command(GDBusConnection *bus, gboolean system, gboolean dashboard, GError **error)
@@ -527,7 +687,10 @@ static gboolean authorize_command(GDBusConnection *bus, gboolean system, gboolea
     object = json_node_get_object(auth);
     g_autoptr(JsonNode) verified = NULL;
     if (*string_field(object, "factor_required")) {
-        verified = verify_command_factor(bus, object, error);
+        g_autofree gchar *proof = command_proof_request(object, FALSE, FALSE, error);
+        if (!proof) return FALSE;
+        verified = access_result(bus, proof, error);
+        wipe(proof);
         if (!verified) return FALSE;
         object = json_node_get_object(verified);
     }
@@ -545,6 +708,51 @@ static gboolean dashboard_read(const gchar *request)
     g_autoptr(CommandParser) parser = json_parser_new();
     return json_parser_load_from_data(parser, request, -1, NULL) &&
         in_list(string_field(json_node_get_object(json_parser_get_root(parser)), "op"), reads);
+}
+
+static gboolean action_challenge(JsonObject *result, const gchar *action)
+{
+    return result && action && !json_object_get_boolean_member_with_default(result, "ok", TRUE) &&
+        !strcmp(string_field(object_field(result, "error"), "code"), "AUTH_ACTION_REQUIRED") &&
+        !strcmp(string_field(object_field(result, "data"), "action"), action);
+}
+
+/* The daemon returns application challenges synchronously as completed jobs.
+ * Inspect only that first reply, before discarding the request. Never submit
+ * a running job or a failed worker operation a second time. */
+static void answer_challenge(GDBusConnection *bus, gchar **id, const gchar *request,
+                             JsonNode **first_job, gboolean recover, GError **error)
+{
+    g_autoptr(CommandParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, request, -1, NULL)) return;
+    JsonNode *root = json_parser_get_root(parser);
+    JsonObject *body = json_node_get_object(root);
+    const gchar *op = string_field(body, "op");
+    gboolean configure = !strcmp(op, "access.configure");
+    gboolean login = !strcmp(op, "access.unlock");
+    const gchar *action = ov_action_for(op, object_field(body, "params"));
+    if ((!configure && !login && !action) || json_object_has_member(body, "action_proof")) return;
+    *first_job = ov_client_get_job(bus, *id, error);
+    if (!*first_job) { g_clear_pointer(id, g_free); return; }
+    if (!JSON_NODE_HOLDS_OBJECT(*first_job)) return;
+    JsonObject *job = json_node_get_object(*first_job);
+    JsonObject *result = object_field(job, "result");
+    JsonObject *challenge = object_field(result, "data");
+    if (!challenge) return;
+    g_autofree gchar *reply = NULL;
+    if ((login || configure) && json_object_get_boolean_member_with_default(result, "ok", FALSE) &&
+        (configure || *string_field(challenge, "factor_required"))) {
+        reply = command_proof_request(challenge, configure, recover, error);
+    } else if (action_challenge(result, action)) {
+        g_printerr("Confirm OctoVault access for %s.\n", action);
+        JsonObject *proof = json_object_new();
+        json_object_set_object_member(body, "action_proof", proof);
+        if (command_proof(challenge, proof, FALSE, FALSE, error)) reply = ov_json_encode(root, FALSE);
+    } else return;
+    g_clear_pointer(first_job, json_node_unref);
+    g_clear_pointer(id, g_free);
+    if (reply) *id = submit_command(bus, reply, error);
+    wipe(reply);
 }
 
 int main(int argc, char **argv)
@@ -591,6 +799,7 @@ int main(int argc, char **argv)
         g_ptr_array_unref(args); return 0;
     }
     gchar *id = NULL;
+    JsonNode *first_job = NULL;
     request_cancellation = g_cancellable_new();
     g_atomic_int_set(&cancellation_monitor_stop, 0);
     GThread *cancellation_thread = g_thread_new("authorization-cancel", monitor_cancellation, request_cancellation);
@@ -602,6 +811,11 @@ int main(int argc, char **argv)
         g_clear_error(&error);
         if (authorize_command(bus, FALSE, dashboard_read(request), &error)) id = submit_command(bus, request, &error);
     }
+    if (id && !task && !interrupted) {
+        gboolean recover = g_ptr_array_find_with_equal_func(args, "--use-recovery-code", g_str_equal, NULL) ||
+                           g_ptr_array_find_with_equal_func(args, "--use_recovery_code", g_str_equal, NULL);
+        answer_challenge(bus, &id, request, &first_job, recover, &error);
+    }
     if (!id && interrupted) (void)g_dbus_connection_close_sync(bus, NULL, NULL);
     g_atomic_int_set(&cancellation_monitor_stop, 1);
     g_thread_join(cancellation_thread); g_clear_object(&request_cancellation);
@@ -612,7 +826,7 @@ int main(int argc, char **argv)
     gchar *last_message = NULL;
     for (;;) {
         if (interrupted && !cancellation_sent) { ov_client_cancel(bus, id, NULL); cancellation_sent = TRUE; }
-        JsonNode *job = ov_client_get_job(bus, id, &error);
+        JsonNode *job = first_job ? g_steal_pointer(&first_job) : ov_client_get_job(bus, id, &error);
         if (!job) break;
         if (!JSON_NODE_HOLDS_OBJECT(job)) { json_node_unref(job); g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid job response."); break; }
         JsonObject *obj = json_node_get_object(job);

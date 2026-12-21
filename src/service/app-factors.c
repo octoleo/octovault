@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Included by access.c. All calls run on the daemon's main context. */
 #include "app-key.h"
+#include "security-policy.h"
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -21,14 +22,22 @@ static void app_factor_wipe_params(JsonObject *params)
     }
 }
 
-static gboolean app_factor_protected(const gchar *mode)
+enum { APP_NEED_PIN = 1, APP_NEED_KEY = 2 };
+
+static guint app_factor_bits(const gchar *mode)
 {
-    return !g_strcmp0(mode, "pin") || !g_strcmp0(mode, "key");
+    return (ov_mode_pin(mode) ? APP_NEED_PIN : 0) | (ov_mode_key(mode) ? APP_NEED_KEY : 0);
 }
 
-static gboolean app_factor_known(const gchar *mode)
+/* A configuration request may require different factors from the login.
+ * Preserve the historical wire names when the sets coincide. */
+static const gchar *app_factor_prompt_mode(guint bits, const gchar *preferred)
 {
-    return !g_strcmp0(mode, "admin") || !g_strcmp0(mode, "none") || app_factor_protected(mode);
+    if (bits == app_factor_bits(preferred)) return preferred;
+    if (bits == (APP_NEED_PIN | APP_NEED_KEY)) return "pin-key";
+    if (bits == APP_NEED_PIN) return "pin-only";
+    if (bits == APP_NEED_KEY) return "key-only";
+    return "none";
 }
 
 static gboolean app_factor_pin_valid(const gchar *pin)
@@ -54,6 +63,39 @@ static JsonObject *app_factor_profile(JsonObject *store, guint32 uid)
 {
     g_autofree gchar *account = g_strdup_printf("%u", uid);
     return app_key_object(app_key_object(store, "app_profiles"), account);
+}
+
+static JsonObject *app_factor_actions(JsonObject *store, guint32 uid)
+{
+    return app_key_object(app_factor_profile(store, uid), "actions");
+}
+
+static gboolean app_factor_valid_actions(JsonObject *actions)
+{
+    if (!actions) return FALSE;
+    JsonObjectIter iter;
+    const gchar *action;
+    JsonNode *value;
+    json_object_iter_init(&iter, actions);
+    while (json_object_iter_next(&iter, &action, &value)) {
+        const gchar *mode = app_key_string(actions, action);
+        if (!ov_action_valid(action) || !mode || (strcmp(mode, "inherit") && !ov_mode_valid(mode))) return FALSE;
+    }
+    return TRUE;
+}
+
+static const gchar *app_factor_resolve(const gchar *login, JsonObject *actions, const gchar *action)
+{
+    const gchar *mode = app_key_string(actions, action);
+    return mode && strcmp(mode, "inherit") ? mode : login;
+}
+
+static guint app_factor_required(const gchar *login, JsonObject *actions)
+{
+    guint bits = app_factor_bits(login);
+    for (guint i = 0; ov_action_ids[i]; i++)
+        bits |= app_factor_bits(app_factor_resolve(login, actions, ov_action_ids[i]));
+    return bits;
 }
 
 /* Match the UID to the actual local account, including the root account. */
@@ -85,16 +127,38 @@ static const gchar *app_factor_mode(JsonObject *store, guint32 uid)
     JsonObject *profile = app_key_object(profiles, account);
     const gchar *mode = app_key_string(profile, "mode");
     g_autofree gchar *name = app_factor_account(uid);
-    if (!name || g_strcmp0(name, app_key_string(profile, "user")) || !app_factor_known(mode)) return NULL;
-    if (!app_factor_protected(mode)) return mode;
+    if (!name || g_strcmp0(name, app_key_string(profile, "user")) || !mode || !ov_mode_valid(mode)) return NULL;
+    JsonObject *actions = app_key_object(profile, "actions");
+    if (json_object_has_member(profile, "actions") && !app_factor_valid_actions(actions)) return NULL;
+    guint needed = app_factor_required(mode, actions);
+    if (!needed) return mode;
     if (!app_factor_decode_valid(profile, "recovery_hash", 32, 32)) return NULL;
-    if (!strcmp(mode, "pin")) {
+    if (needed & APP_NEED_PIN) {
         if (g_strcmp0(app_key_string(profile, "kdf"), APP_PIN_KDF) ||
             !app_factor_decode_valid(profile, "salt", 16, 16) ||
             !app_factor_decode_valid(profile, "verifier", APP_PIN_BYTES, APP_PIN_BYTES)) return NULL;
-    } else if (!app_factor_decode_valid(profile, "credential", 1, 1024) ||
-               !app_factor_decode_valid(profile, "public_key", 64, 64)) return NULL;
+    }
+    if ((needed & APP_NEED_KEY) && (!app_factor_decode_valid(profile, "credential", 1, 1024) ||
+                                    !app_factor_decode_valid(profile, "public_key", 64, 64))) return NULL;
     return mode;
+}
+
+static const gchar *app_factor_action_mode(JsonObject *store, guint32 uid, const gchar *action)
+{
+    const gchar *login = app_factor_mode(store, uid);
+    if (!login || !action || !ov_action_valid(action)) return NULL;
+    return app_factor_resolve(login, app_factor_actions(store, uid), action);
+}
+
+/* Only the public rule choices leave the service. */
+static void app_factor_status(JsonObject *data, JsonObject *store, guint32 uid)
+{
+    const gchar *login = app_factor_mode(store, uid);
+    JsonObject *actions = login ? app_factor_actions(store, uid) : NULL;
+    guint needed = login ? app_factor_required(login, actions) : 0;
+    json_object_set_boolean_member(data, "has_pin", (needed & APP_NEED_PIN) != 0);
+    json_object_set_boolean_member(data, "has_key", (needed & APP_NEED_KEY) != 0);
+    json_object_set_object_member(data, "actions", actions ? json_object_ref(actions) : json_object_new());
 }
 
 /* Fixed-size rate state lives in a separate private file: ordinary attempts must
@@ -161,6 +225,9 @@ typedef struct {
     gint64 expires;
     gchar *scope, *mode, *target, *session_path, *display_path;
     gchar *nonce, *new_nonce, *profile_fingerprint;
+    gchar *action, *binding;
+    JsonObject *actions;
+    guint reuse, enroll;
 } AppChallenge;
 
 static GHashTable *app_challenges;
@@ -170,6 +237,8 @@ static void app_factor_challenge_free(gpointer data)
     AppChallenge *c = data;
     if (!c) return;
     g_free(c->scope); g_free(c->mode); g_free(c->target); g_free(c->session_path); g_free(c->display_path);
+    g_free(c->action); g_free(c->binding);
+    g_clear_pointer(&c->actions, json_object_unref);
     g_free(c->nonce); g_free(c->new_nonce); g_free(c->profile_fingerprint); g_free(c);
 }
 
@@ -228,11 +297,12 @@ static gchar *app_factor_nonce(void)
     return RAND_bytes(nonce, sizeof(nonce)) == 1 ? g_base64_encode(nonce, sizeof(nonce)) : NULL;
 }
 
-static JsonNode *app_factor_issue(Pending *p, JsonObject *store, const gchar *scope, const gchar *target)
+static JsonNode *app_factor_issue(Pending *p, JsonObject *store, AppChallenge *c)
 {
-    const gchar *mode = app_factor_mode(store, p->uid);
-    if (!mode || !p->sender || !p->session_path)
+    if (!p->sender || !p->session_path) {
+        app_factor_challenge_free(c);
         return failure("AUTH_DENIED", "The application access settings or login session are unavailable.");
+    }
     if (!app_challenges) app_challenges = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, app_factor_challenge_free);
     gint64 now = g_get_monotonic_time();
     GHashTableIter iter;
@@ -244,19 +314,19 @@ static JsonNode *app_factor_issue(Pending *p, JsonObject *store, const gchar *sc
     /* Replacing an earlier prompt is intentional; a revocation signal here
      * would dismiss the new prompt delivered to this same peer. */
     g_hash_table_remove(app_challenges, p->sender);
-    if (g_hash_table_size(app_challenges) >= APP_FACTOR_PENDING_MAX)
+    if (g_hash_table_size(app_challenges) >= APP_FACTOR_PENDING_MAX) {
+        app_factor_challenge_free(c);
         return failure("BUSY", "Too many pending authentication requests. Try again shortly.");
-    AppChallenge *c = g_new0(AppChallenge, 1);
+    }
     c->nonce = app_factor_nonce();
-    if (!g_strcmp0(target, "key")) c->new_nonce = app_factor_nonce();
-    if (!c->nonce || (!g_strcmp0(target, "key") && !c->new_nonce)) {
+    if (c->enroll & APP_NEED_KEY) c->new_nonce = app_factor_nonce();
+    if (!c->nonce || ((c->enroll & APP_NEED_KEY) && !c->new_nonce)) {
         app_factor_challenge_free(c); return failure("AUTH_DENIED", "Could not create a fresh authentication challenge.");
     }
     c->uid = p->uid; c->duration = p->duration; c->expires = now + APP_FACTOR_LIFETIME;
     c->policy_revision = p->policy_revision; c->sender_revision = p->sender_revision;
     c->session_revision = p->session_revision; c->display_revision = p->display_revision;
     c->session_path = g_strdup(p->session_path); c->display_path = g_strdup(p->display_user_path);
-    c->mode = g_strdup(mode); c->scope = g_strdup(scope); c->target = g_strdup(target);
     c->profile_fingerprint = app_factor_fingerprint(store, p->uid);
     g_hash_table_insert(app_challenges, g_strdup(p->sender), c);
     JsonObject *data = json_object_new();
@@ -264,11 +334,14 @@ static JsonNode *app_factor_issue(Pending *p, JsonObject *store, const gchar *sc
     json_object_set_string_member(data, "challenge", c->nonce);
     json_object_set_int_member(data, "expires_in_seconds", APP_FACTOR_LIFETIME / G_USEC_PER_SEC);
     json_object_set_int_member(data, "expires_monotonic_usec", c->expires);
-    if (target) {
-        json_object_set_string_member(data, "current_mode", mode);
-        json_object_set_string_member(data, "mode", target);
-    } else json_object_set_string_member(data, "factor_required", mode);
-    if (!strcmp(mode, "key"))
+    if (c->target) {
+        json_object_set_string_member(data, "current_mode", c->mode);
+        json_object_set_string_member(data, "mode", app_factor_prompt_mode(c->enroll, c->target));
+        json_object_set_string_member(data, "app_mode", c->target);
+        json_object_set_boolean_member(data, "can_recover", !c->reuse);
+    } else json_object_set_string_member(data, "factor_required", c->mode);
+    if (c->action) json_object_set_string_member(data, "action", c->action);
+    if (ov_mode_key(c->mode))
         json_object_set_string_member(data, "credential", app_key_string(app_factor_profile(store, p->uid), "credential"));
     if (c->new_nonce) json_object_set_string_member(data, "new_key_challenge", c->new_nonce);
     return access_success(data);
@@ -276,14 +349,74 @@ static JsonNode *app_factor_issue(Pending *p, JsonObject *store, const gchar *sc
 
 static JsonNode *app_factor_begin(Pending *p, JsonObject *store, const gchar *scope)
 {
-    return app_factor_issue(p, store, scope, NULL);
+    const gchar *mode = app_factor_mode(store, p->uid);
+    if (!mode || !app_factor_bits(mode) || !scope)
+        return failure("AUTH_DENIED", "No valid application challenge is available.");
+    AppChallenge *c = g_new0(AppChallenge, 1);
+    c->mode = g_strdup(mode);
+    c->scope = g_strdup(scope);
+    return app_factor_issue(p, store, c);
+}
+
+static JsonNode *app_factor_action_begin(Pending *p, JsonObject *store, const gchar *action, const gchar *binding)
+{
+    const gchar *mode = app_factor_action_mode(store, p->uid, action);
+    if (!mode || !app_factor_bits(mode) || !binding || !*binding || !p->scope)
+        return failure("AUTH_DENIED", "No valid action challenge is available.");
+    AppChallenge *c = g_new0(AppChallenge, 1);
+    c->mode = g_strdup(mode);
+    c->scope = g_strdup(p->scope);
+    c->action = g_strdup(action);
+    c->binding = g_strdup(binding);
+    return app_factor_issue(p, store, c);
 }
 
 static JsonNode *app_factor_configure_begin(Pending *p, JsonObject *store, JsonObject *params)
 {
     const gchar *target = app_key_string(params, "mode");
-    if (!app_factor_known(target)) return failure("INVALID_REQUEST", "Select a supported application access mode.");
-    return app_factor_issue(p, store, NULL, target);
+    if (!target || !ov_mode_valid(target)) return failure("INVALID_REQUEST", "Select a supported application access mode.");
+    const gchar *login = app_factor_mode(store, p->uid);
+    if (!login) return failure("AUTH_DENIED", "The current application security settings are unavailable.");
+    JsonNode *preserve = json_object_get_member(params, "preserve_factors");
+    if (preserve && (!JSON_NODE_HOLDS_VALUE(preserve) || json_node_get_value_type(preserve) != G_TYPE_BOOLEAN))
+        return failure("INVALID_REQUEST", "Choose whether to keep existing application credentials.");
+    gboolean keep = preserve && json_node_get_boolean(preserve);
+    JsonObject *previous = app_factor_actions(store, p->uid);
+    JsonObject *actions = keep ? previous : NULL;
+    if (json_object_has_member(params, "actions")) {
+        actions = app_key_object(params, "actions");
+        if (!app_factor_valid_actions(actions))
+            return failure("INVALID_REQUEST", "Check the selected security actions and authentication methods.");
+    }
+    guint old = app_factor_required(login, previous);
+    guint needed = app_factor_required(target, actions);
+    guint reuse = keep ? (old & needed) : 0;
+    /* Always prove the current settings rule. Also prove any existing factor
+     * being replaced or dropped from a particular action or from login.
+     * This prevents downgrading only one rule while keeping its factor active
+     * elsewhere. Administrator authorization is enforced in access.c. */
+    guint proof = app_factor_bits(app_factor_resolve(login, previous, "security")) |
+        (old & ~reuse) | (app_factor_bits(login) & ~app_factor_bits(target));
+    if (needed & ~reuse) proof |= old; /* New enrollment also replaces the recovery code. */
+    for (guint i = 0; ov_action_ids[i]; i++) {
+        const gchar *id = ov_action_ids[i];
+        proof |= app_factor_bits(app_factor_resolve(login, previous, id)) &
+            ~app_factor_bits(app_factor_resolve(target, actions, id));
+    }
+    AppChallenge *c = g_new0(AppChallenge, 1);
+    c->target = g_strdup(target);
+    c->mode = g_strdup(app_factor_prompt_mode(proof, login));
+    c->reuse = reuse;
+    c->enroll = needed & ~reuse;
+    if (actions) {
+        c->actions = json_object_new();
+        for (guint i = 0; ov_action_ids[i]; i++) {
+            const gchar *rule = app_key_string(actions, ov_action_ids[i]);
+            if (rule && strcmp(rule, "inherit"))
+                json_object_set_string_member(c->actions, ov_action_ids[i], rule);
+        }
+    }
+    return app_factor_issue(p, store, c);
 }
 
 /* A matching challenge is consumed before attempting any proof. Another
@@ -300,7 +433,7 @@ static AppChallenge *app_factor_take(Pending *p, JsonObject *store, JsonObject *
         c->sender_revision != p->sender_revision || c->policy_revision != p->policy_revision ||
         c->session_revision != p->session_revision || c->display_revision != p->display_revision ||
         g_strcmp0(c->session_path, p->session_path) || g_strcmp0(c->display_path, p->display_user_path) ||
-        g_strcmp0(c->mode, app_factor_mode(store, p->uid)) || g_strcmp0(c->profile_fingerprint, fingerprint)) {
+        !app_factor_mode(store, p->uid) || g_strcmp0(c->profile_fingerprint, fingerprint)) {
         app_factor_challenge_free(c); return NULL;
     }
     return c;
@@ -312,9 +445,35 @@ static gboolean app_factor_equal(JsonObject *profile, const char *name, const gu
     return stored && CRYPTO_memcmp(g_bytes_get_data(stored, NULL), candidate, size) == 0;
 }
 
+static gboolean app_factor_match(AppChallenge *c, JsonObject *profile, JsonObject *params)
+{
+    guchar digest[32] = {0};
+    gboolean valid = FALSE;
+    const gchar *recovery = c->target ? app_key_string(params, "recovery_code") : NULL;
+    if (recovery && *recovery) {
+        /* Recovery must replace or remove the old credentials and code. */
+        valid = !c->reuse && app_factor_recovery_hash(recovery, digest) &&
+            app_factor_equal(profile, "recovery_hash", digest, sizeof(digest));
+    } else {
+        gboolean pin_ok = TRUE, key_ok = TRUE;
+        if (ov_mode_pin(c->mode)) {
+            g_autoptr(GBytes) salt = app_key_decode(app_key_string(profile, "salt"), 16, 16);
+            pin_ok = salt && app_factor_pin_hash(app_key_string(params, c->target ? "old_pin" : "pin"),
+                g_bytes_get_data(salt, NULL), digest) && app_factor_equal(profile, "verifier", digest, sizeof(digest));
+        }
+        if (ov_mode_key(c->mode)) {
+            key_ok = app_key_verify(app_key_string(profile, "public_key"), c->nonce,
+                                    app_key_object(params, c->target ? "old_assertion" : "assertion"));
+        }
+        valid = pin_ok && key_ok;
+    }
+    OPENSSL_cleanse(digest, sizeof(digest));
+    return valid;
+}
+
 static gboolean app_factor_check(AppChallenge *c, JsonObject *store, JsonObject *params, GError **error)
 {
-    if (!app_factor_protected(c->mode)) return c->target != NULL;
+    if (!app_factor_bits(c->mode)) return c->target != NULL;
     JsonObject *profile = app_factor_profile(store, c->uid);
     AppFactorRate rate = {0};
     int fd = app_factor_open_rate(c->uid, &rate, error);
@@ -326,20 +485,7 @@ static gboolean app_factor_check(AppChallenge *c, JsonObject *store, JsonObject 
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "Try again in %" G_GUINT64_FORMAT " second%s.", seconds, seconds == 1 ? "" : "s");
         return FALSE;
     }
-    guchar digest[32] = {0};
-    gboolean valid = FALSE;
-    const gchar *recovery = c->target ? app_key_string(params, "recovery_code") : NULL;
-    if (recovery && *recovery)
-        valid = app_factor_recovery_hash(recovery, digest) && app_factor_equal(profile, "recovery_hash", digest, sizeof(digest));
-    else if (!strcmp(c->mode, "pin")) {
-        g_autoptr(GBytes) salt = app_key_decode(app_key_string(profile, "salt"), 16, 16);
-        valid = salt && app_factor_pin_hash(app_key_string(params, c->target ? "old_pin" : "pin"), g_bytes_get_data(salt, NULL), digest) &&
-            app_factor_equal(profile, "verifier", digest, sizeof(digest));
-    } else {
-        valid = app_key_verify(app_key_string(profile, "public_key"), c->nonce,
-                               app_key_object(params, c->target ? "old_assertion" : "assertion"));
-    }
-    OPENSSL_cleanse(digest, sizeof(digest));
+    gboolean valid = app_factor_match(c, profile, params);
     if (!valid) {
         rate.failures = MIN(rate.failures + 1, 32);
         guint64 seconds = MIN((guint64)1 << MIN(rate.failures - 1, 12), (guint64)3600);
@@ -356,7 +502,11 @@ static gboolean app_factor_check(AppChallenge *c, JsonObject *store, JsonObject 
 static gchar *app_factor_verify(Pending *p, JsonObject *store, JsonObject *params, GError **error)
 {
     AppChallenge *c = app_factor_take(p, store, params, FALSE);
-    if (!c) { access_store_error(error, "Authentication expired. Start unlocking OctoVault again."); return NULL; }
+    if (!c || c->action) {
+        app_factor_challenge_free(c);
+        access_store_error(error, "Authentication expired. Start unlocking OctoVault again.");
+        return NULL;
+    }
     gchar *scope = NULL;
     if (app_factor_check(c, store, params, error)) {
         scope = g_strdup(c->scope); p->duration = c->duration;
@@ -365,26 +515,61 @@ static gchar *app_factor_verify(Pending *p, JsonObject *store, JsonObject *param
     return scope;
 }
 
-static gboolean app_factor_new_profile(AppChallenge *c, JsonObject *params, JsonObject *profile)
+/* Action challenges never grant or extend a login lease. Bind each proof to
+ * the request and authority that caused the service to issue that challenge. */
+static gboolean app_factor_action_verify(Pending *p, JsonObject *store, JsonObject *params,
+                                         const gchar *action, const gchar *binding, GError **error)
+{
+    AppChallenge *c = app_factor_take(p, store, params, FALSE);
+    gboolean ok = FALSE;
+    if (!c || !c->action || g_strcmp0(c->action, action) || g_strcmp0(c->binding, binding) ||
+        g_strcmp0(c->scope, p->scope) || g_strcmp0(c->mode, app_factor_action_mode(store, p->uid, action))) {
+        access_store_error(error, "Authorization expired or the requested action changed. Start the action again.");
+    } else ok = app_factor_check(c, store, params, error);
+    app_factor_challenge_free(c);
+    return ok;
+}
+
+static gboolean app_factor_new_profile(AppChallenge *c, JsonObject *previous, JsonObject *params, JsonObject *profile)
 {
     g_autofree gchar *user = app_factor_account(c->uid);
     if (!user) return FALSE;
     json_object_set_string_member(profile, "user", user);
     json_object_set_string_member(profile, "mode", c->target);
-    if (!app_factor_protected(c->target)) return TRUE;
+    if (c->actions) json_object_set_object_member(profile, "actions", json_object_ref(c->actions));
+    /* Reuse only the fields verified in the current profile. Retired
+     * credentials and unrelated request parameters must never be saved. */
+    if (c->reuse & APP_NEED_PIN) {
+        json_object_set_string_member(profile, "kdf", APP_PIN_KDF);
+        json_object_set_string_member(profile, "salt", app_key_string(previous, "salt"));
+        json_object_set_string_member(profile, "verifier", app_key_string(previous, "verifier"));
+    }
+    if (c->reuse & APP_NEED_KEY) {
+        json_object_set_string_member(profile, "credential", app_key_string(previous, "credential"));
+        json_object_set_string_member(profile, "public_key", app_key_string(previous, "public_key"));
+    }
+    if (!c->enroll) {
+        if (c->reuse) json_object_set_string_member(profile, "recovery_hash", app_key_string(previous, "recovery_hash"));
+        return TRUE;
+    }
     guchar digest[32] = {0};
     const gchar *new_code = app_key_string(params, "new_recovery_code");
     if (!app_factor_recovery_hash(new_code, digest)) return FALSE;
     app_key_bytes(profile, "recovery_hash", digest, sizeof(digest));
     OPENSSL_cleanse(digest, sizeof(digest));
-    if (!strcmp(c->target, "pin")) {
+    if (!g_strcmp0(app_key_string(previous, "recovery_hash"), app_key_string(profile, "recovery_hash"))) return FALSE;
+    if (c->enroll & APP_NEED_PIN) {
         guchar salt[16], verifier[APP_PIN_BYTES];
-        if (RAND_bytes(salt, sizeof(salt)) != 1 || !app_factor_pin_hash(app_key_string(params, "new_pin"), salt, verifier)) return FALSE;
+        if (RAND_bytes(salt, sizeof(salt)) != 1 || !app_factor_pin_hash(app_key_string(params, "new_pin"), salt, verifier)) {
+            OPENSSL_cleanse(verifier, sizeof(verifier));
+            return FALSE;
+        }
         json_object_set_string_member(profile, "kdf", APP_PIN_KDF);
         app_key_bytes(profile, "salt", salt, sizeof(salt));
         app_key_bytes(profile, "verifier", verifier, sizeof(verifier));
         OPENSSL_cleanse(verifier, sizeof(verifier));
-    } else {
+    }
+    if (c->enroll & APP_NEED_KEY) {
         JsonObject *enroll = app_key_object(params, "enrollment");
         const gchar *public_key = app_key_string(enroll, "public_key");
         if (!app_factor_decode_valid(enroll, "credential", 1, 1024) ||
@@ -405,10 +590,7 @@ static JsonNode *app_factor_configure_finish(Pending *p, JsonObject *store, Json
     JsonNode *result;
     if (!app_factor_check(c, store, params, &error)) {
         result = failure("AUTH_DENIED", error ? error->message : "The existing credential was not accepted.");
-    } else if (!app_factor_new_profile(c, params, profile) ||
-               (app_factor_protected(c->mode) && app_factor_protected(c->target) &&
-                !g_strcmp0(app_key_string(profile, "recovery_hash"),
-                           app_key_string(app_factor_profile(store, c->uid), "recovery_hash")))) {
+    } else if (!app_factor_new_profile(c, app_factor_profile(store, c->uid), params, profile)) {
         result = failure("INVALID_REQUEST", "Check the new PIN or security key enrollment and recovery code.");
     } else {
         JsonObject *profiles = app_key_object(store, "app_profiles");

@@ -212,6 +212,104 @@ static void access_options(void)
     g_object_unref(parser); g_free(encoded);
 }
 
+static void application_security_options(void)
+{
+    const gchar *modes[] = { "admin", "pin", "key", "pin-only", "key-only", "pin-key", "none" };
+    for (guint i = 0; i < G_N_ELEMENTS(modes); i++) {
+        gchar *args[] = { "access", "configure", "--mode", (gchar *)modes[i], "--actions",
+            "{\"recovery\":\"pin-key\",\"restore\":\"inherit\",\"delete\":\"none\"}" };
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *encoded = make_request(G_N_ELEMENTS(args), args, &error);
+        g_assert_no_error(error);
+        g_autoptr(JsonParser) parser = json_parser_new();
+        g_assert_true(json_parser_load_from_data(parser, encoded, -1, &error));
+        JsonObject *body = json_node_get_object(json_parser_get_root(parser));
+        JsonObject *params = object_field(body, "params");
+        JsonObject *actions = object_field(params, "actions");
+        g_assert_cmpstr(string_field(body, "op"), ==, "access.configure");
+        g_assert_cmpstr(string_field(params, "mode"), ==, modes[i]);
+        g_assert_true(json_object_get_boolean_member(params, "preserve_factors"));
+        g_assert_cmpstr(string_field(actions, "recovery"), ==, "pin-key");
+        g_assert_cmpstr(string_field(actions, "restore"), ==, "inherit");
+        g_assert_cmpstr(string_field(actions, "delete"), ==, "none");
+    }
+    gchar *recover[] = { "access", "configure", "--mode", "admin", "--use-recovery-code" };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *encoded = make_request(G_N_ELEMENTS(recover), recover, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(encoded, "\"preserve_factors\":false"));
+    g_assert_null(strstr(encoded, "recovery_code"));
+    const gchar *invalid[] = { "{\"invalid\":\"none\"}", "{\"recovery\":true}", "{\"restore\":\"noprompt\"}",
+                              "[]", "", "{not-json}" };
+    for (guint i = 0; i < G_N_ELEMENTS(invalid); i++) {
+        gchar *args[] = { "access", "configure", "--mode", "none", "--actions", (gchar *)invalid[i] };
+        g_assert_null(make_request(G_N_ELEMENTS(args), args, &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+        g_clear_error(&error);
+    }
+}
+
+static void application_proof_challenges(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_assert_true(json_parser_load_from_data(parser,
+        "{\"ok\":false,\"error\":{\"code\":\"AUTH_ACTION_REQUIRED\"},"
+        "\"data\":{\"factor_required\":\"none\",\"challenge\":\"test\",\"action\":\"recovery\"}}", -1, &error));
+    JsonObject *result = json_node_get_object(json_parser_get_root(parser));
+    JsonObject *challenge = object_field(result, "data");
+    g_assert_true(action_challenge(result, "recovery"));
+    g_assert_false(action_challenge(result, "restore"));
+    json_object_set_boolean_member(result, "ok", TRUE);
+    g_assert_false(action_challenge(result, "recovery"));
+    json_object_set_boolean_member(result, "ok", FALSE);
+    json_object_set_string_member(object_field(result, "error"), "code", "AUTH_DENIED");
+    g_assert_false(action_challenge(result, "recovery"));
+    g_assert_null(command_proof_request(challenge, FALSE, FALSE, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_clear_error(&error);
+    json_object_set_string_member(challenge, "factor_required", "key-only");
+    g_assert_null(command_proof_request(challenge, FALSE, FALSE, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_clear_error(&error);
+    json_object_set_string_member(challenge, "current_mode", "admin");
+    json_object_set_string_member(challenge, "mode", "none");
+    g_autofree gchar *reply = command_proof_request(challenge, TRUE, FALSE, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(reply, "\"op\":\"access.configure-finish\""));
+    g_assert_nonnull(strstr(reply, "\"challenge\":\"test\""));
+    g_assert_null(command_proof_request(challenge, TRUE, TRUE, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+}
+
+static void vault_enrollment_options(void)
+{
+    g_autoptr(JsonObject) params = json_object_new();
+    g_autoptr(GError) error = NULL;
+    json_object_set_string_member(params, "id", "test");
+    json_object_set_string_member(params, "password", "test-secret");
+    json_object_set_string_member(params, "fido2_pin", "test-pin");
+    vault_update_options(params, TRUE, &error);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&error);
+    vault_update_options(params, FALSE, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(string_field(object_field(params, "fido2"), "pin"), ==, "test-pin");
+    g_assert_false(json_object_has_member(params, "fido2_pin"));
+    g_assert_cmpstr(ov_action_for("vault.update", params), ==, "fido");
+    clear_command_secrets(object_field(params, "fido2"));
+    g_assert_cmpstr(string_field(object_field(params, "fido2"), "pin"), ==, "");
+    json_object_remove_member(params, "fido2");
+    vault_update_options(params, TRUE, &error);
+    g_assert_no_error(error);
+    g_assert_true(JSON_NODE_HOLDS_NULL(json_object_get_member(params, "fido2")));
+    g_assert_cmpstr(ov_action_for("vault.update", params), ==, "fido");
+    gchar *unsafe[] = { "vault", "update", "--id", "test", "--fido2", "{\"pin\":\"never-print-this\"}" };
+    g_assert_null(make_request(G_N_ELEMENTS(unsafe), unsafe, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_assert_null(strstr(error->message, "never-print-this"));
+}
+
 static void authorization_retry_policy(void)
 {
     const gchar *retry[] = { OV_INTERFACE ".AuthorizationRequired", OV_INTERFACE ".AuthorizationExpired" };
@@ -361,6 +459,9 @@ int main(int argc, char **argv)
     g_test_add_func("/cli/yubikey-and-diagnostic-options", yubikey_and_diagnostic_options);
     g_test_add_func("/cli/decimal-capacity", decimal_capacity);
     g_test_add_func("/cli/access-options", access_options);
+    g_test_add_func("/cli/application-security-options", application_security_options);
+    g_test_add_func("/cli/application-proof-challenges", application_proof_challenges);
+    g_test_add_func("/cli/vault-enrollment-options", vault_enrollment_options);
     g_test_add_func("/cli/authorization-retry-policy", authorization_retry_policy);
     g_test_add_func("/client/session-context", client_session_context);
     g_test_add_func("/cli/terminal-result-visibility", terminal_result_visibility);

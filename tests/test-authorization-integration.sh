@@ -493,9 +493,54 @@ check '.response.ok and .response.data.authorized and .response.data.scope == "p
 query "$other" "$(jq -cn --arg id "$plan" '{op:"backup.history",params:{id:$id}}')"
 check '.response.ok and .response.data[-1].status == "success"'
 
+step 'requiring a new OctoVault PIN and administrator approval for each recovery disclosure'
+reveal=$(jq -cn --arg id "$personal_repository" '{op:"repository.recovery",params:{id:$id}}')
+for decision in cancel approve; do
+    query "$other" "$(jq -cn --arg mode "$decision" '{test:"mode",value:$mode}')"
+    prompts=$(jq -er .challenges <<< "$last")
+    previous_auth=$(jq -er .authentications <<< "$last")
+    query "$other" "$reveal"
+    check '(.response.ok|not) and .response.error.code == "AUTH_ACTION_REQUIRED" and
+        .response.data.action == "recovery" and .response.data.factor_required == "pin" and
+        (.response.data|has("RESTIC_PASSWORD")|not)'
+    check ".challenges == $prompts"
+    challenge=$(jq -er .response.data.challenge <<< "$last")
+    proof=$(printf '%s' "$pin" | jq -Rsc --arg challenge "$challenge" --argjson request "$reveal" \
+        '$request + {action_proof:{challenge:$challenge,pin:.}}')
+    query "$other" "$proof"
+    if [[ $decision == cancel ]]; then
+        check "(.response.ok|not) and .challenges > $prompts and .authentications == $previous_auth"
+    else
+        check ".response.ok and (.response.data.RESTIC_PASSWORD|length > 20) and .authentications == ($previous_auth + 1)"
+    fi
+    prompts=$(jq -er .challenges <<< "$last")
+    # Even a cancelled operation consumes its proof and cannot prompt PAM twice.
+    query "$other" "$proof"
+    check "(.response.ok|not) and .challenges == $prompts"
+    unset proof
+done
+
 query "$other" "$(jq -cn --arg id "$ticket_vault" '{op:"vault.close",params:{id:$id}}')"
 check '.response.ok'
 if findmnt -rn --mountpoint "$ticket_mount" >/dev/null; then exit 1; fi
+
+step 'preserving the enrolled PIN for personal sign-in and honoring an explicit recovery override'
+query "$other" '{"op":"access.configure","params":{"mode":"pin-only","preserve_factors":true,"actions":{"recovery":"none"}}}'
+check '.response.ok and .response.data.current_mode == "pin" and .response.data.mode == "none"'
+challenge=$(jq -er .response.data.challenge <<< "$last")
+query "$other" "$(printf '%s' "$pin" | jq -Rsc --arg challenge "$challenge" \
+    '{op:"access.configure-finish",params:{challenge:$challenge,old_pin:.}}')"
+check '.response.ok'
+prompts=$(jq -er .challenges <<< "$last")
+query "$other" '{"op":"access.unlock","params":{"scope":"app"}}'
+check ".response.ok and .response.data.factor_required == \"pin-only\" and .challenges == $prompts"
+challenge=$(jq -er .response.data.challenge <<< "$last")
+query "$other" "$(printf '%s' "$pin" | jq -Rsc --arg challenge "$challenge" \
+    '{op:"access.verify",params:{challenge:$challenge,pin:.}}')"
+check '.response.ok and .response.data.authorized and .response.data.scope == "personal" and
+    .response.data.has_pin and .response.data.actions.recovery == "none"'
+query "$other" "$reveal"
+check ".response.ok and (.response.data.RESTIC_PASSWORD|length > 20) and .challenges == $prompts"
 
 step 'recovering application access requires fresh administrator approval and the recovery code'
 query "$other" '{"op":"access.lock","params":{}}'
@@ -504,7 +549,7 @@ query "$other" '{"op":"access.configure","params":{"mode":"none"}}'
 check '(.response.ok|not)'
 query "$other" '{"test":"mode","value":"approve"}'
 query "$other" '{"op":"access.configure","params":{"mode":"none"}}'
-check '.response.ok and .response.data.current_mode == "pin"'
+check '.response.ok and .response.data.current_mode == "pin-only"'
 challenge=$(jq -er .response.data.challenge <<< "$last")
 query "$other" "$(jq -cn --arg challenge "$challenge" --arg code "$recovery" \
     '{op:"access.configure-finish",params:{challenge:$challenge,recovery_code:$code}}')"
@@ -513,6 +558,10 @@ unset pin recovery challenge
 prompts=$(jq -er .challenges <<< "$last")
 query "$other" '{"op":"access.unlock","params":{"scope":"app"}}'
 check ".response.data.authorized and .response.data.scope == \"personal\" and .challenges == $prompts"
+check '.response.data.app_mode == "none" and (.response.data.has_pin|not) and .response.data.actions == {}'
+query "$other" "$reveal"
+check ".response.ok and (.response.data.RESTIC_PASSWORD|length > 20) and .challenges == $prompts"
+unset reveal
 query "$other" '{"op":"access.grant","params":{"user":"root"}}'
 check '(.response.ok|not)'
 

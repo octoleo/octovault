@@ -1,4 +1,4 @@
-.TH OCTOVAULT 1 "December 2026" "OctoVault 1.5.3" "User Commands"
+.TH OCTOVAULT 1 "December 2026" "OctoVault 1.5.4" "User Commands"
 .SH NAME
 octovault \- manage encrypted local vaults and independent backups
 .SH SYNOPSIS
@@ -29,7 +29,7 @@ approving a request does not become the owner of the caller's data.
 .SH GROUPS
 .TP
 .B access
-status, unlock, lock, list, users, grant, and revoke. Use --user LOGIN to
+status, unlock, lock, configure, list, users, grant, and revoke. Use --user LOGIN to
 select the local account for grant or revoke. Changing another account's
 personal access requires fresh administrator approval.
 .TP
@@ -63,11 +63,46 @@ open one. The current log rotates automatically at 100 completed entries.
 Running operations stay in the current log.
 .SH AUTHORIZATION
 The application lock protects saved inventory, diagnostics, and management.
-New and upgraded accounts use the native administrator prompt by default.
-Settings, Application security offers an additional OctoVault PIN or FIDO2
-key, or explicitly permits opening without an application prompt.
-Changing this policy requires fresh administrator authorization.
-A configured second credential or its recovery code is required to replace it.
+New accounts use the administrator prompt. Upgrades retain existing settings.
+Run
+.B octovault access status
+to review the current policy. Use
+.B octovault access configure --mode MODE
+to change it. The modes are admin (administrator password), pin
+(administrator password and OctoVault PIN), key (administrator password and
+security key), pin-only, key-only, pin-key (OctoVault PIN and security key),
+and none (open without an application prompt).
+An application PIN or key alone grants no administrator privileges.
+Use the personal access granted by an administrator for personal resources.
+.PP
+Sensitive operations normally require fresh authorization with the selected
+application method. Set individual rules with
+.B --actions
+and a JSON object. Each value is a mode or inherit. For example,
+.PP
+.nf
+octovault access configure --mode pin-only --actions '{"recovery":"pin-key"}'
+.fi
+.PP
+This selects an OctoVault PIN for login and requires both a fresh PIN and
+the application security key to disclose backup credentials.
+The action names are recovery (show backup secrets), credentials (change
+backup credentials), restore (restore or copy), delete (remove snapshots
+or prune), export (export a vault key), replace (replace a vault key),
+passphrase (change a vault passphrase), fido (change a vault enrollment),
+and security (change security settings or personal grants).
+The object replaces all overrides. Omitted actions inherit the login method.
+The none setting skips the additional application prompt. Required system
+approval, access scope and the vault's own unlock requirements still apply.
+.PP
+Changing the policy always requires fresh administrator approval.
+By default the CLI retains applicable factors and keeps previous rules
+when --actions is absent. Use --replace-factors to enroll all required
+credentials again. Use --use-recovery-code to replace lost factors with
+the application recovery code and administrator approval. Both replacement
+options reset omitted rules to inherit. Review the rules before proceeding.
+The CLI prompts privately for credentials. Save any new recovery code
+shown on the controlling terminal outside OctoVault and confirm before saving.
 .PP
 A reusable authorization session belongs to the caller UID, its unique bus
 connection, and its actual active, local, unlocked login session. It lasts
@@ -116,9 +151,9 @@ OpenPGP keys and compatible tokens; a new key requires --recipient.
 Add --require-token to require the matching card-backed encryption key.
 The auth-check action verifies the recipient and PIN or passphrase before
 creating any vault. Creation performs this check automatically.
-The unlock folder is managed automatically. Key paths are remembered. Optional desktop FIDO2 enrollment protects an
-encrypted copy of the vault passphrase with a hardware-derived secret;
-the original passphrase remains usable for recovery.
+The unlock folder is managed automatically. Key paths are remembered.
+New FIDO2 enrollments protect a separate copy of the Tomb key with
+a hardware-derived secret. The original key and passphrase still work.
 .PP
 Creation makes an empty container and does not move existing folders.
 After opening it, use migration add to protect a selected original path;
@@ -210,20 +245,32 @@ on vault create, import or update. Use chrome for Google Chrome and
 chromium for Chromium. Supply an empty close_apps array in a
 JSON request to clear the selection.
 .PP
-Create a passphrase-protected vault first, then choose Add FIDO2 security key
-in its ready dialog or vault menu. The FIDO2 method requires the hmac-secret
-extension and registers
-a dedicated OctoVault credential. PIN and touch requests run as the desktop
-user. An SSH credential cannot be used as the Tomb key file. The OpenPGP
-security key option instead requires an OpenPGP encryption key.
+Create a passphrase-protected vault first. Use its FIDO2 security key menu
+or run
+.B octovault vault update --id ID --password --fido2-pin
+to enroll or replace a device. Enter the original Tomb passphrase and the
+device PIN at the prompts, then touch the key when requested. The device
+must support the hmac-secret extension. This enrollment is separate from
+the application login key. SSH credentials cannot serve as Tomb key files.
+OpenPGP security keys require an OpenPGP encryption key.
 .PP
-FIDO2 enrollment retains the existing Tomb key and its passphrase. Use that
-passphrase if the hardware is unavailable or reset. After changing the
-passphrase, enroll FIDO2 again. The desktop vault menu offers Add FIDO2
-security key or Replace FIDO2 security key for enrollment.
-Remove FIDO2 security key checks the original vault passphrase and deletes
-the enrolled credential and encrypted passphrase from the current record.
-The Tomb key and passphrase still work. Earlier backups may retain the enrollment.
+For a token-assisted CLI unlock, read fido2_credential and fido2_generation
+from vault get --id ID and supply those values to
+.B vault open --id ID --fido2-credential CREDENTIAL --fido2-generation GENERATION --fido2-pin
+on the same vault. Read the values again after replacing the enrollment.
+Use vault open --id ID --password when the device is unavailable.
+.PP
+Enrollments created before 1.5.4 retain an encrypted copy of the personal
+passphrase until replaced or removed. Re-enroll to use the independent key
+copy. To remove an enrollment from the current record, run
+.B octovault vault update --id ID --password --remove-fido2
+and verify the original passphrase. Previous backups may retain the enrollment.
+.PP
+Changing the passphrase re-encrypts the same Tomb key. It also affects other
+vaults using that key file, clears their legacy enrollments and leaves
+independent FIDO2 key copies usable. Older exported keys still work with
+their original passphrases. To revoke those copies for a vault, replace
+that vault's key with setkey and enroll FIDO2 again if needed.
 .PP
 Inside the authorized dashboard, Use the key from another vault selects an existing
 compatible encrypted key. Also unlock other vaults using this key applies
@@ -262,9 +309,10 @@ Zero indicates success. Failed, rejected, or cancelled operations return nonzero
 .SH RECOVERY
 Save repository addresses, remote credentials, and repository passwords outside
 the computer. Host-bound encrypted credentials alone are not portable recovery
-information. The explicit repository recovery action requires fresh owner
-authentication when using personal access to a personal repository, or fresh
-administrator authentication when using management access. Personal restore cannot preserve arbitrary
+information. The repository recovery action follows the recovery rule.
+It can print the repository password and remote credentials, including an SSH
+private key and passphrase. Keep this output out of logs and shell transcripts.
+Personal restore cannot preserve arbitrary
 system ownership or write paths the owner cannot access.
 .SH AUTHORS
 Vast Development Method, part of the OctoLeo Suite.
