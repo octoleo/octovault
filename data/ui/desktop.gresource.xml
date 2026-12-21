@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/io/vdm/OctoVault/desktop">
+    <file>lion.png</file>
+    <file>light.css</file>
+    <file>dark.css</file>
+    <file>common.css</file>
+  </gresource>
+</gresources>

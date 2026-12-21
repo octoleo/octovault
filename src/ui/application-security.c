@@ -115,6 +115,7 @@ static void security_unmap(GtkWidget *widget, gpointer data) {
 
 static void security_notice(SecurityForm *form, const char *message) {
   gtk_label_set_text(form->error, message);
+  gtk_widget_set_visible(GTK_WIDGET(form->error), *message != '\0');
 #if GTK_CHECK_VERSION(4, 14, 0)
   if (*message)
     gtk_accessible_announce(GTK_ACCESSIBLE(form->window), message,
@@ -156,6 +157,7 @@ static gboolean security_dispatch(App *app, const char *operation, JsonObject *p
 }
 
 static GtkBox *security_buttons(GtkWindow *window, GtkBox *root) {
+  gtk_box_append(root, gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
   GtkBox *buttons = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
   gtk_widget_set_halign(GTK_WIDGET(buttons), GTK_ALIGN_END);
   GtkWidget *cancel = gtk_button_new_with_mnemonic("_Cancel");
@@ -170,6 +172,7 @@ static GtkWidget *security_input(GtkBox *box, const char *caption) {
   gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(entry), TRUE);
   g_object_set(entry, "activates-default", TRUE, NULL);
   GtkWidget *name = gtk_label_new_with_mnemonic(caption);
+  gtk_widget_add_css_class(name, "heading");
   gtk_label_set_xalign(GTK_LABEL(name), 0);
   gtk_label_set_mnemonic_widget(GTK_LABEL(name), entry);
   gtk_box_append(box, name);
@@ -185,17 +188,26 @@ typedef struct {
   AdwComboRow *rules[G_N_ELEMENTS(ov_action_ids) - 1];
 } SecuritySettings;
 
-static const char *security_action_title(const char *id) {
-  if (!strcmp(id, "recovery")) return "Reveal backup recovery information";
-  if (!strcmp(id, "credentials")) return "Edit backup credentials or remove storage";
-  if (!strcmp(id, "restore")) return "Restore files or copy a snapshot";
-  if (!strcmp(id, "delete")) return "Manually delete snapshots or prune data";
-  if (!strcmp(id, "export")) return "Export a vault key";
-  if (!strcmp(id, "replace")) return "Replace a vault key";
-  if (!strcmp(id, "passphrase")) return "Change a vault passphrase";
-  if (!strcmp(id, "fido")) return "Manage vault security keys or unregister a vault";
-  if (!strcmp(id, "security")) return "Change security settings or personal access";
-  return id;
+/* Use the same symbol and wording in a rule and its one-time prompt. */
+typedef struct {
+  const char *id, *title, *icon, *tone;
+} SecurityAction;
+
+static SecurityAction security_action_display(const char *id) {
+  static const SecurityAction actions[] = {
+    {"recovery", "Reveal backup recovery information", "view-reveal-symbolic", "teal"},
+    {"credentials", "Edit backup credentials or remove storage", "network-server-symbolic", "blue"},
+    {"restore", "Restore files or copy a snapshot", "document-revert-symbolic", "blue"},
+    {"delete", "Manually delete snapshots or prune data", "edit-delete-symbolic", "amber"},
+    {"export", "Export a vault key", "document-send-symbolic", "violet"},
+    {"replace", "Replace a vault key", "view-refresh-symbolic", "violet"},
+    {"passphrase", "Change a vault passphrase", "dialog-password-symbolic", "violet"},
+    {"fido", "Manage vault security keys or unregister a vault", "drive-removable-media-symbolic", "violet"},
+    {"security", "Change security settings or personal access", "security-high-symbolic", "teal"}
+  };
+  for (guint i = 0; i < G_N_ELEMENTS(actions); i++)
+    if (!strcmp(actions[i].id, id)) return actions[i];
+  return (SecurityAction){id, id, "security-high-symbolic", "teal"};
 }
 
 static void security_settings_changed(GObject *source, GParamSpec *property, gpointer data) {
@@ -259,18 +271,23 @@ static void security_settings_open(App *app) {
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(body));
   gtk_box_append(root, scroll);
 
+  GtkBox *opening = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
+  gtk_widget_add_css_class(GTK_WIDGET(opening), "ov-panel");
+  gtk_box_append(opening, ui_icon("changes-prevent-symbolic", "teal"));
+  GtkBox *method = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 6));
+  gtk_widget_set_hexpand(GTK_WIDGET(method), TRUE);
+  gtk_box_append(opening, GTK_WIDGET(method));
+  gtk_box_append(body, GTK_WIDGET(opening));
   GtkWidget *name = gtk_label_new_with_mnemonic("_Open OctoVault with");
   gtk_widget_add_css_class(name, "heading");
   gtk_label_set_xalign(GTK_LABEL(name), 0);
-  gtk_box_append(body, name);
+  gtk_box_append(method, name);
   settings->login = GTK_DROP_DOWN(gtk_drop_down_new_from_strings(security_titles));
   gtk_label_set_mnemonic_widget(GTK_LABEL(name), GTK_WIDGET(settings->login));
   gint current = security_mode_index(str(app->access_state, "app_mode"));
   gtk_drop_down_set_selected(settings->login, current >= 0 ? (guint)current : 0);
-  gtk_box_append(body, GTK_WIDGET(settings->login));
+  gtk_box_append(method, GTK_WIDGET(settings->login));
 
-  append_text(body, "Authenticate again", "heading");
-  append_text(body, "Each action can repeat your opening method, use a different method or skip the extra prompt. Linux permissions and vault unlock requirements still apply. Scheduled backups run as usual.", NULL);
   g_autoptr(GtkStringList) options = gtk_string_list_new(NULL);
   gtk_string_list_append(options, "Same as opening OctoVault");
   for (guint i = 0; security_titles[i]; i++)
@@ -278,14 +295,21 @@ static void security_settings_open(App *app) {
   JsonNode *node = json_object_get_member(app->access_state, "actions");
   JsonObject *rules = node && JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : NULL;
   AdwPreferencesGroup *group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
+  adw_preferences_group_set_title(group, "Authenticate again");
+  adw_preferences_group_set_description(group,
+    "Each action can repeat your opening method, use a different method or skip the extra prompt. "
+    "Linux permissions and vault unlock requirements still apply. Scheduled backups run as usual.");
   gtk_box_append(body, GTK_WIDGET(group));
   for (guint i = 0; ov_action_ids[i]; i++) {
     const char *id = ov_action_ids[i];
+    SecurityAction action = security_action_display(id);
     AdwComboRow *row = ADW_COMBO_ROW(adw_combo_row_new());
     settings->rules[i] = row;
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), security_action_title(id));
-    adw_combo_row_set_model(row, G_LIST_MODEL(options));
+    adw_action_row_add_prefix(ADW_ACTION_ROW(row), ui_icon(action.icon, action.tone));
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), action.title);
+    /* Attaching the model selects the first (inherited) option immediately. */
     adw_combo_row_set_use_subtitle(row, TRUE);
+    adw_combo_row_set_model(row, G_LIST_MODEL(options));
     gint selected = security_mode_index(str(rules, id));
     adw_combo_row_set_selected(row, (guint)(selected + 1));
     adw_preferences_group_add(group, GTK_WIDGET(row));
@@ -294,15 +318,20 @@ static void security_settings_open(App *app) {
   gtk_widget_set_visible(GTK_WIDGET(settings->replace),
     boolean(app->access_state, "has_pin") || boolean(app->access_state, "has_key"));
   gtk_box_append(body, GTK_WIDGET(settings->replace));
-  append_text(body, "Saving requires administrator approval and locks OctoVault. You will be asked to set up any new PIN or key before saving.", "dim-label");
-  settings->warning = label("With no prompt, anyone using this unlocked desktop can perform the selected actions within your permissions.", "warning");
+  settings->warning = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+  gtk_box_append(GTK_BOX(settings->warning), ui_icon("dialog-warning-symbolic", "amber"));
+  GtkWidget *warning = label("With no prompt, anyone using this unlocked desktop can perform the selected actions within your permissions.", "warning");
+  gtk_widget_set_hexpand(warning, TRUE);
+  gtk_box_append(GTK_BOX(settings->warning), warning);
   gtk_box_append(root, settings->warning);
+  append_text(root, "Saving requires administrator approval and locks OctoVault. You will be asked to set up any new PIN or key before saving.", "dim-label");
   for (guint i = 0; ov_action_ids[i]; i++)
     g_signal_connect_object(settings->rules[i], "notify::selected", G_CALLBACK(security_settings_changed), window, 0);
   g_signal_connect_object(settings->login, "notify::selected", G_CALLBACK(security_settings_changed), window, 0);
   security_settings_changed(NULL, NULL, window);
   GtkBox *buttons = security_buttons(window, root);
   GtkWidget *next = gtk_button_new_with_mnemonic("_Continue");
+  ui_button_icon(next, "go-next-symbolic");
   gtk_widget_add_css_class(next, "suggested-action");
   gtk_box_append(buttons, next);
   g_signal_connect(next, "clicked", G_CALLBACK(security_settings_continue), window);
@@ -423,13 +452,16 @@ static void security_render(SecurityForm *form) {
   switch (form->step) {
     case SECURITY_LOGIN:
       if (form->action) {
-        append_text(form->fields, security_action_title(form->action->security_action), "heading");
-        append_text(form->fields, form->action->title, "dim-label");
+        SecurityAction display = security_action_display(form->action->security_action);
+        form_heading(form->fields, display.icon, display.tone, display.title, form->action->title);
+      } else {
+        form_heading(form->fields, "changes-prevent-symbolic", "teal", "Application access", NULL);
       }
       if (key) append_text(form->fields, "Connect your enrolled security key. Touch it when it flashes.", NULL);
       form->secret = security_input(form->fields, pin ? "OctoVault _PIN" : "Security _key PIN");
       if (!form->action) {
         GtkWidget *recover = gtk_button_new_with_label("Recover application access…");
+        ui_button_icon(recover, "document-revert-symbolic");
         gtk_widget_set_halign(recover, GTK_ALIGN_START);
         gtk_widget_add_css_class(recover, "flat");
         g_signal_connect(recover, "clicked", G_CALLBACK(security_begin_recovery), form);
@@ -438,6 +470,7 @@ static void security_render(SecurityForm *form) {
       action = form->action ? "_Authorize" : "_Unlock";
       break;
     case SECURITY_CURRENT:
+      form_heading(form->fields, "security-high-symbolic", "teal", "Verify your access", NULL);
       append_text(form->fields, "Verify your current application credentials to change these settings.", NULL);
       if (key) append_text(form->fields, "Connect your enrolled security key and touch it when prompted.", NULL);
       if (json_object_get_boolean_member_with_default(form->challenge, "can_recover", TRUE)) {
@@ -449,6 +482,7 @@ static void security_render(SecurityForm *form) {
         g_signal_connect(form->alternative, "toggled", G_CALLBACK(security_recovery_toggled), form);
       break;
     case SECURITY_REPLACEMENT:
+      form_heading(form->fields, "dialog-password-symbolic", "violet", "Set up application access", NULL);
       if (pin) append_text(form->fields, "Choose an application PIN with 6 to 12 digits.", NULL);
       if (key) append_text(form->fields, "Connect the security key to enroll. Touch it when prompted for registration and verification.", NULL);
       form->secret = security_input(form->fields, pin ? "New OctoVault _PIN" : "Security _key PIN");
@@ -459,15 +493,18 @@ static void security_render(SecurityForm *form) {
       }
       break;
     case SECURITY_SAVE_CODE: {
-      append_text(form->fields, "Save your application recovery code", "heading");
+      form_heading(form->fields, "security-high-symbolic", "teal", "Save your application recovery code", NULL);
       append_text(form->fields, "Keep this code in a safe place. With administrator approval it lets you replace a lost application PIN or security key.", NULL);
       const char *code = str(form->reply, "new_recovery_code");
       char display[40];
       g_snprintf(display, sizeof(display), "%.4s-%.4s-%.4s-%.4s-%.4s-%.4s-%.4s-%.4s",
                  code, code+4, code+8, code+12, code+16, code+20, code+24, code+28);
       GtkWidget *printed = label(display, "monospace");
+      gtk_widget_add_css_class(printed, "ov-panel");
+      gtk_label_set_xalign(GTK_LABEL(printed), 0.5f);
       gtk_box_append(form->fields, printed);
       GtkWidget *copy = gtk_button_new_with_label("Copy recovery code");
+      ui_button_icon(copy, "edit-copy-symbolic");
       gtk_widget_set_halign(copy, GTK_ALIGN_START);
       g_signal_connect(copy, "clicked", G_CALLBACK(security_copy_code), form);
       gtk_box_append(form->fields, copy);
@@ -480,8 +517,8 @@ static void security_render(SecurityForm *form) {
     case SECURITY_CONFIRM: {
       const char *login = str(form->challenge, "app_mode");
       gint index = security_mode_index(*login ? login : mode);
-      append_text(form->fields, "Opening method", "heading");
-      append_text(form->fields, index >= 0 ? security_titles[index] : "Unknown method", NULL);
+      form_heading(form->fields, "changes-prevent-symbolic", "teal", "Opening method",
+                   index >= 0 ? security_titles[index] : "Unknown method");
       append_text(form->fields, "Saving applies your security settings and locks OctoVault. Open vaults and scheduled backups stay active.", NULL);
       action = "_Save";
       break;
@@ -495,6 +532,9 @@ static void security_render(SecurityForm *form) {
   }
   gtk_button_set_label(GTK_BUTTON(form->submit), action);
   gtk_button_set_use_underline(GTK_BUTTON(form->submit), TRUE);
+  ui_button_icon(form->submit, form->step == SECURITY_LOGIN ? "changes-allow-symbolic" :
+      form->step == SECURITY_SAVE_CODE || form->step == SECURITY_CONFIRM ? "changes-prevent-symbolic" :
+      "go-next-symbolic");
   gtk_widget_grab_focus(form->secret ? form->secret : form->saved ? GTK_WIDGET(form->saved) : form->submit);
 }
 
@@ -709,6 +749,9 @@ static gboolean security_form_open(App *app, JsonObject *challenge, gboolean log
   GtkBox *root = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 14));
   margin(GTK_WIDGET(root), 20);
   form->fields = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
+  gtk_widget_add_css_class(GTK_WIDGET(form->fields), "ov-panel");
+  gtk_widget_set_vexpand(GTK_WIDGET(form->fields), TRUE);
+  gtk_widget_set_valign(GTK_WIDGET(form->fields), GTK_ALIGN_CENTER);
   gtk_box_append(root, GTK_WIDGET(form->fields));
   form->error = GTK_LABEL(label("", NULL));
   gtk_label_set_selectable(form->error, FALSE);
