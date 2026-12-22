@@ -152,8 +152,11 @@ Add --require-token to require the matching card-backed encryption key.
 The auth-check action verifies the recipient and PIN or passphrase before
 creating any vault. Creation performs this check automatically.
 The unlock folder is managed automatically. Key paths are remembered.
-New FIDO2 enrollments protect a separate copy of the Tomb key with
-a hardware-derived secret. The original key and passphrase still work.
+FIDO2 enrollment defaults to a separate copy of the Tomb key protected
+with a hardware-derived secret. The encrypted passphrase option keeps a
+hardware-protected copy of the passphrase. The original key and passphrase
+still work with either choice. Restart the computer after a package upgrade
+to load the updated desktop observer.
 .PP
 Creation makes an empty container and does not move existing folders.
 After opening it, use migration add to protect a selected original path;
@@ -248,7 +251,12 @@ JSON request to clear the selection.
 Create a passphrase-protected vault first. Use its FIDO2 security key menu
 or run
 .B octovault vault update --id ID --password --fido2-pin
-to enroll or replace a device. Enter the original Tomb passphrase and the
+to enroll or replace a device. Use
+.B --fido2-method tomb-key
+for a separate Tomb key or
+.B --fido2-method passphrase
+for an encrypted passphrase. You can switch in either direction.
+Enter the original Tomb passphrase and the
 device PIN at the prompts, then touch the key when requested. The device
 must support the hmac-secret extension. This enrollment is separate from
 the application login key. SSH credentials cannot serve as Tomb key files.

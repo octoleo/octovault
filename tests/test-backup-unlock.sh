@@ -205,5 +205,13 @@ for action in managed external; do
         request vault.close '{"id":"desktop"}' | jq -e '.ok and .data.status=="closed"' >/dev/null
     else rm "$work/state/open-desktop"; fi
     expect_interrupt open-files
+    test -f "$work/state/events/interrupted-open-files.json"
 done
 printf 'ok - managed and external closes interrupt a running open-triggered backup\n'
+rm "$work/state/events/interrupted-open-files.json"
+if request event.handle '{"event":"timer","id":"open-files"}' > "$work/late-run"; then exit 1; fi
+jq -e '.error.code=="vault_closed"' "$work/late-run" >/dev/null
+test -f "$work/state/events/interrupted-open-files.json"
+request backup.save '{"id":"open-files","trigger":"manual"}' | jq -e '.ok' >/dev/null
+test ! -e "$work/state/events/interrupted-open-files.json"
+printf 'ok - a queued job that missed its open vault is retried only while its schedule remains intact\n'

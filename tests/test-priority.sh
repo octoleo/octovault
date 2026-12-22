@@ -22,7 +22,6 @@ for id in active starting idle; do jq -nc --arg id "$id" '{id:$id}' > "$OV_PRIOR
 if ov_priority_blocked; then echo 'unexpected blocker' >&2; exit 1; fi
 ov_priority_enter
 [[ $(stat -c %a "$OV_PRIORITY_MARKER") == 600 ]]
-ov_priority_blocked
 ov_priority_cancel_plans
 grep -q -F 'stop octovault-backup-1001-active.service octovault-backup-1001-starting.service' "$log"
 [[ ! -e "$OV_PRIORITY_STATE/events/interrupted-idle.json" ]]
@@ -42,7 +41,7 @@ jq -e '.plan_id=="starting"' "$OV_PRIORITY_STATE/events/interrupted-starting.jso
 # wait for that close, then run immediately without a login or a retry.
 (
     sleep() { touch "$work/observed-close"; command sleep "$@"; }
-    if ov_priority_blocked vault-close; then exit 1; fi
+    if ov_priority_blocked; then exit 1; fi
 ) &
 close_worker=$!
 for ((attempt=0; attempt<100; attempt++)); do
@@ -55,7 +54,7 @@ ov_priority_leave
 wait "$close_worker"
 # The system pre-sleep/shutdown guard must still defer the same job.
 OV_INTERNAL=1 ov_priority_enter
-ov_priority_blocked vault-close
+ov_priority_blocked
 ov_priority_leave
 if ov_priority_blocked; then echo 'priority marker retained after completion' >&2; exit 1; fi
 # An abandoned marker cannot block this owner indefinitely or another owner.

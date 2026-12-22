@@ -68,13 +68,14 @@ sudo modprobe loop
 sudo swapoff -a
 sudo systemctl start octovault.service
 mkdir "$work/backups"
-vault=$(request vault.create "$(jq -cn --arg dir "$work" '{name:"Upgrade.tomb",directory:$dir,size_gb:"0.05",password:"Disposable-CI-passphrase"}')")
+vault=$(request vault.create "$(jq -cn --arg dir "$work" '{name:"Upgrade.tomb",directory:$dir,size_gb:"0.05",password:"Disposable-CI-passphrase",close_on:["sleep","screen-lock"],prompt_after_resume:true,prompt_after_unlock:true}')")
+container=$(jq -er .file <<<"$vault")
 open=$(jq -c '{id,password:"Disposable-CI-passphrase"}' <<<"$vault")
 close=$(jq -c '{id}' <<<"$vault")
 mountpoint=$(request vault.open "$open" | jq -er .mountpoint)
 printf 'OctoVault upgrade recovery test\n' > "$mountpoint/record"
 cp "$mountpoint/record" "$work/before-upgrade"
-request vault.close "$close" >/dev/null
+mountpoint -q "$mountpoint"
 destination=$(request destination.save "$(jq -cn --arg path "$work/backups" '{name:"Upgrade",type:"local",path:$path}')" | jq -er .id)
 repository=$(request repository.create "$(jq -cn --arg dest "$destination" '{name:"Upgrade",destination_id:$dest,path:"repository"}')" | jq -er .id)
 plan=$(request backup.save "$(jq -cn --arg repo "$repository" --arg path "$work/before-upgrade" '{name:"Upgrade",repository_id:$repo,sources:[$path],trigger:"manual"}')" | jq -ec '{id}')
@@ -89,6 +90,17 @@ fi
 test "$(octovault --version)" = "OctoVault $version"
 systemctl is-active --quiet octovault.service
 test -f /usr/share/applications/io.vdm.OctoVault.desktop
+# The upgrade must not masquerade as logout. Exercise the installed
+# pre-sleep service without putting the Actions runner to sleep.
+test -f /run/octovault-reboot-required
+mountpoint -q "$mountpoint"
+cmp "$work/before-upgrade" "$mountpoint/record"
+sudo systemctl start octovault-sleep.service
+if mountpoint -q "$mountpoint"; then echo 'The upgraded vault is still mounted.' >&2; exit 1; fi
+devices=$(sudo losetup -j "$container")
+test -z "$devices"
+request vault.get "$close" | jq -e '.status == "closed" and .prompt_after_resume and .prompt_after_unlock'
+sudo systemctl start octovault-sleep.service
 # Exercise the packaged workers invoked by operation-only requests, using the
 # unchanged records created by the old package. The real PAM integration
 # separately exercises how the daemon issues and verifies these requests.

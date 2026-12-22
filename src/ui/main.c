@@ -1734,7 +1734,7 @@ static gboolean advanced_field(const char*operation,const char*key){
   if(!strcmp(operation,"migration.add"))return !strcmp(key,"relative");
   if(!strcmp(key,"swap_policy"))return !strcmp(operation,"vault.create")||!strcmp(operation,"vault.import")||!strcmp(operation,"vault.update");
   if(g_str_has_prefix(operation,"vault.")){
-    if(!strcmp(key,"open_on")||!strcmp(key,"prompt_after_unlock")||!strcmp(key,"prompt_after_resume")||!strcmp(key,"close_on")||!strcmp(key,"close_apps")||!strcmp(key,"force_close")||!strcmp(key,"trust_native_hooks")||g_str_has_prefix(key,"hooks.")||g_str_has_prefix(key,"native_scripts."))return TRUE;
+    if(vault_automation_field(key)||!strcmp(key,"trust_native_hooks")||g_str_has_prefix(key,"hooks.")||g_str_has_prefix(key,"native_scripts."))return TRUE;
     if(!strcmp(key,"cipher_file"))return TRUE;
     if(!strcmp(operation,"vault.close")&&!strcmp(key,"force"))return TRUE;
   }

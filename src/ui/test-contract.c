@@ -834,6 +834,57 @@ static void test_native_vault_lock_settings(void)
     json_object_unref(app.access_state);
 }
 
+static void test_native_fido_method_selection(void)
+{
+    if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) { g_test_skip("Native GTK test requires a display."); return; }
+    if (!g_test_subprocess()) { g_test_trap_subprocess(NULL, 20*G_USEC_PER_SEC, 0); g_test_trap_assert_passed(); return; }
+    gtk_init(); adw_init();
+    App app = {.preview_instance=TRUE};
+    app.window = GTK_WINDOW(gtk_window_new());
+    g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"system\",\"capabilities\":[\"vault.update\"]}", NULL);
+    access_apply(&app, json_node_get_object(grant));
+    g_autoptr(JsonNode) saved = parse_json("{\"id\":\"v\",\"name\":\"Vault\",\"auth\":\"key\",\"status\":\"closed\","
+        "\"fido2_credential\":\"enrolled-credential\",\"fido2_generation\":\"current\"}", NULL);
+    JsonObject *vault = json_node_get_object(saved);
+    for (gint version = 1; version <= 2; version++) {
+        json_object_set_int_member(vault, "fido2_version", version);
+        Form *form = open_form(&app, "ui.fido-enroll", "Change FIDO2 security key…", vault);
+        g_assert_nonnull(form);
+        Field *method = find_field(form, "fido2_method");
+        g_assert_nonnull(method);
+        g_assert_true(gtk_widget_get_visible(method->row));
+        g_assert_cmpstr(selected_value(form, "fido2_method"), ==, "tomb-key");
+        g_autoptr(GString) labels = g_string_new(NULL);
+        smoke_label_text(form->content, labels);
+        g_assert_nonnull(strstr(labels->str, version == 1 ? "Current method · Encrypted passphrase" :
+                                                           "Current method · Independent Tomb key"));
+        gtk_editable_set_text(GTK_EDITABLE(find_field(form, "password")->widget), "fixture-passphrase");
+        gtk_editable_set_text(GTK_EDITABLE(find_field(form, "_fido_pin")->widget), "123456");
+        const char *choices[] = { "passphrase", "tomb-key" };
+        for (guint i = 0; i < G_N_ELEMENTS(choices); i++) {
+            gtk_drop_down_set_selected(GTK_DROP_DOWN(method->widget), i == 0 ? 1 : 0);
+            gboolean accepted = FALSE;
+            g_autoptr(JsonObject) params = form_parameters(form, &accepted);
+            g_assert_true(accepted);
+            g_autofree char *request = serialize_request(form_permission(form->operation), params);
+            g_autoptr(JsonNode) decoded = parse_json(request, NULL);
+            wipe(request);
+            JsonObject *root = json_node_get_object(decoded);
+            g_assert_cmpstr(str(root, "op"), ==, "vault.update");
+            JsonObject *input = json_object_get_object_member(root, "params");
+            g_assert_cmpstr(str(input, "fido2_method"), ==, choices[i]);
+            g_assert_false(json_object_has_member(input, "_fido_pin"));
+            ov_clear_vault_secrets(input);
+            ov_clear_vault_secrets(params);
+        }
+        close_window(NULL, form->window);
+        g_assert_cmpint(json_object_get_int_member(vault, "fido2_version"), ==, version);
+        g_assert_cmpstr(vault_fido_generation(vault), ==, "current");
+    }
+    gtk_window_destroy(app.window);
+    json_object_unref(app.access_state);
+}
+
 static void test_native_vault_credential_removal(void)
 {
     if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) { g_test_skip("Native GTK test requires a display."); return; }
@@ -1545,6 +1596,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/unknown-vault-keeps-registration",test_unknown_vault_status_keeps_registration);
     g_test_add_func("/ui/fido-shared-key-contract",test_fido_and_shared_key_contract);
     g_test_add_func("/ui/native-vault-lock-settings",test_native_vault_lock_settings);
+    g_test_add_func("/ui/native-fido-method-selection",test_native_fido_method_selection);
     g_test_add_func("/ui/native-vault-credential-removal",test_native_vault_credential_removal);
     g_test_add_func("/ui/native-personal-backup-recovery",test_native_personal_backup_recovery);
     g_test_add_func("/ui/native-connect-existing-backup",test_native_connect_existing_backup);

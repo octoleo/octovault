@@ -234,6 +234,26 @@ printf 'Second revision\n' >>"$TEST_ROOT/source dir/document.txt"
 assert_json "$(request backup.run "{\"id\":\"$plan_id\"}")" '.ok and .data.retention.successful'
 assert_json "$(request repository.snapshots "{\"id\":\"$repository_id\"}")" '.ok and (.data | length == 1)'
 
+# Compare the same warm, unchanged input and daily retention. Timings are
+# informational. Check the work performed, never runner speed.
+(
+    RESTIC_REPOSITORY=$(jq -er .data.RESTIC_REPOSITORY <<<"$recovery")
+    export RESTIC_REPOSITORY RESTIC_PASSWORD="$new_password" RESTIC_CACHE_DIR="$OV_ROOT/restic-cache"
+    start=$(date +%s%3N)
+    restic --json backup --tag "octovault-plan:$plan_id" --exclude '*.tmp' -- "$snapshot_source" >"$TEST_ROOT/direct.json"
+    restic --json forget --tag "octovault-plan:$plan_id" --group-by host,paths,tags --keep-daily 1 >/dev/null
+    echo "$(( $(date +%s%3N) - start ))" >"$TEST_ROOT/direct.ms"
+)
+start=$(date +%s%3N)
+backup=$(request backup.run "{\"id\":\"$plan_id\"}")
+elapsed=$(( $(date +%s%3N) - start ))
+assert_json "$backup" '.ok and .data.retention.successful and .data.summary.total_files_processed > 0'
+jq -es --argjson wrapped "$backup" '
+  def counts: [.total_files_processed, .total_bytes_processed];
+  (map(select(.message_type == "summary")) | last | counts) == ($wrapped.data.summary | counts)
+' "$TEST_ROOT/direct.json" >/dev/null
+printf 'Warm local backup + retention (ms): direct Restic %s, OctoVault %s\n' "$(<"$TEST_ROOT/direct.ms")" "$elapsed"
+
 printf 'Testing partial failures, missing sources and fail-closed vault interlocks...\n'
 vault_id=test-vault
 printf 'encrypted-container-placeholder\n' >"$TEST_ROOT/container.tomb"
