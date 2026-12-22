@@ -105,6 +105,23 @@ ov_vault_engine_mount() {
     printf '/run/octovault/mounts/%s/%s\n' "$OV_UID" "$id"
 }
 
+# Use one native list for a whole dashboard refresh or automatic close.
+# An empty or unavailable list doesn't prove that a device is detached.
+ov_vault_tomb_inventory() (
+    local tmp
+    tmp=$(mktemp -d "$OV_ROOT/.inventory.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    OV_TOMB_TMP="$tmp" HOME="$tmp" GNUPGHOME="$tmp" \
+        timeout --kill-after=1s 5s /usr/bin/zsh -f /usr/lib/octovault/tomb-runtime.zsh \
+        list --get-mountpoint </dev/null 2>/dev/null
+)
+
+ov_vault_listed_mount() {
+    local engine="/run/octovault/mounts/$OV_UID/$1"
+    [[ $'\n'$2$'\n' == *$'\n'"$engine"$'\n'* ]] || return 1
+    printf '%s\n' "$engine"
+}
+
 ov_vault_active_mount() {
     local engine
     if [[ -n $(ov_vault_field "$1" id) ]]; then
@@ -591,9 +608,12 @@ ov_vault_is_open() {
 # Tomb accepts a mapper-hash selector. Selecting only a basename could close
 # another vault with the same filename on a different device or account.
 ov_vault_is_exposed() {
-    local record=$1 user_mount engine
-    ov_vault_is_open "$record" || return 1
-    user_mount=$(ov_vault_field "$record" mountpoint); engine=$(ov_vault_active_mount "$record")
+    local record=$1 user_mount engine=${2:-}
+    if [[ -z $engine ]]; then
+        engine=$(ov_vault_active_mount "$record")
+        ov_vault_is_open "$record" "$engine" || return 1
+    fi
+    user_mount=$(ov_vault_field "$record" mountpoint)
     findmnt -rn --mountpoint "$user_mount" >/dev/null 2>&1 || return 1
     [[ $(stat -Lc '%d:%i' -- "$user_mount") == $(stat -Lc '%d:%i' -- "$engine") ]]
 }
@@ -656,7 +676,7 @@ ov_vault_status() {
     local active
     active=$(ov_vault_swap_active) || active=null
     # The hardware wrapper is private even after dashboard authorization.
-    # Return the version so older registrations can offer a verified upgrade.
+    # Show which method is active without revealing the protected copy.
     record=$(jq --argjson active "$active" '
         .swap_active=$active | if (.fido2|type)=="object" then
             .fido2_credential=.fido2.credential | .fido2_generation=(.fido2_generation // .fido2.credential) |
@@ -671,8 +691,8 @@ ov_vault_status() {
             '. + {status:"unknown",status_reason:"operation_in_progress",usage:null,pending_migrations:$pending,protected_locations:null,has_contents:null,exec_hook_state:null,native_scripts:null}' <<< "$record"
         return
     fi
-    mountpoint=$(ov_vault_active_mount "$record")
-    if ov_vault_is_open "$record"; then
+    mountpoint=$(ov_vault_listed_mount "$id" "${2:-}") || mountpoint=$(ov_vault_active_mount "$record")
+    if ov_vault_is_open "$record" "$mountpoint"; then
         status=open
         usage=$(df -B1 --output=size,used,avail,pcent -- "$mountpoint" 2>/dev/null | tail -n 1 |
             awk '{gsub(/%/,"",$4);printf "{\"total\":%s,\"used\":%s,\"available\":%s,\"percent\":%s}",$1,$2,$3,$4}')
@@ -690,7 +710,7 @@ ov_vault_status() {
             *) status=unknown ;;
         esac
     fi
-    if [[ $status == open ]] && ov_vault_is_exposed "$record"; then
+    if [[ $status == open ]] && ov_vault_is_exposed "$record" "$mountpoint"; then
         mountpoint=$(ov_vault_field "$record" mountpoint)
         has_contents=$(ov_vault_has_contents "$mountpoint")
         locations=$(ov_vault_protected_locations "$record")
@@ -2146,8 +2166,12 @@ ov_vault_dispatch() {
     esac
     case $OV_OP in
         vault.list)
+            local inventory=''
             items=$(ov_list vaults); result='[]'
-            while IFS= read -r record; do result=$(jq --argjson item "$(ov_vault_status "$record")" '.+[$item]' <<< "$result"); done < <(jq -c '.[]' <<< "$items")
+            if [[ $items != '[]' && ${OV_VAULT_INVENTORY_BUSY:-false} != true ]]; then
+                inventory=$(ov_vault_tomb_inventory) || inventory=''
+            fi
+            while IFS= read -r record; do result=$(jq --argjson item "$(ov_vault_status "$record" "$inventory")" '.+[$item]' <<< "$result"); done < <(jq -c '.[]' <<< "$items")
             ov_ok "$result" ;;
         vault.create) ov_vault_create ;;
         vault.auth-check) ov_vault_auth_check ;;

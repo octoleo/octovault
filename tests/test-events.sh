@@ -26,7 +26,7 @@ systemctl() { printf '%s\n' "$*" >> "$log"; }
 systemd-analyze() { [[ $1 == calendar && $2 == daily ]]; }
 busctl() { printf 'u 0\n'; }
 findmnt() { [[ $* == *UUID=SAFE-1234* ]]; }
-ov_event_tomb_inventory() { return 1; }
+ov_vault_tomb_inventory() { return 1; }
 ov_vault_is_open() {
     [[ $(jq -r '.test_open // false' <<<"$1") == true && ! -e $OV_ROOT/test-closed-$(jq -r '.id' <<<"$1") ]]
 }
@@ -80,7 +80,7 @@ ov_save vaults already_closed '{"close_on":["screen-lock","sleep"],"prompt_after
 ov_save vaults unpaired '{"close_on":[],"prompt_after_resume":true}'
 OV_PARAMS='{"event":"screen-lock"}'
 out=$(
-    ov_event_tomb_inventory() {
+    ov_vault_tomb_inventory() {
         echo inventory >>"$log"
         printf '%s\n' /run/octovault/mounts/1001/paired /run/octovault/mounts/1002/already_closed
     }
@@ -157,7 +157,7 @@ rm "$OV_ROOT/vaults/fail.json"
     done
     # Even a listed private mount must match this record's backing device.
     surviving_mount=/run/octovault/mounts/1001/private
-    ov_event_tomb_inventory() { printf '%s\n' "$surviving_mount"; }
+    ov_vault_tomb_inventory() { printf '%s\n' "$surviving_mount"; }
     losetup() { printf '/dev/loop9\n'; }
     if (ov_event_close_batch sleep "" > "$work/rejected" 2>/dev/null); then exit 1; fi
     [[ ! -e $work/wrong-close && ! -e $OV_LIFECYCLE_DIR/sleep/private.closed ]]

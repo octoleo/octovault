@@ -40,15 +40,6 @@ ov_event_begin_close() {
     esac
 }
 
-# Ask the installed Tomb for its mountpoints once per owner batch. Some
-# versions return nonzero for an empty list. Neither absence nor a failed
-# inventory establishes that a particular vault is safely detached.
-ov_event_tomb_inventory() {
-    OV_TOMB_TMP="$1" HOME="$1" GNUPGHOME="$1" \
-        timeout --kill-after=1s 5s /usr/bin/zsh -f /usr/lib/octovault/tomb-runtime.zsh \
-        list --get-mountpoint </dev/null 2>/dev/null
-}
-
 ov_event_close_state() {
     local record=$1 listed=${2:-} rc=0
     # A listed private mount saves rediscovery. Still verify its backing
@@ -168,9 +159,8 @@ ov_event_close_batch() (
         fi
         [[ $record != '{}' ]] || continue
         selected=$((selected + 1))
-        if ((selected == 1)); then inventory=$(ov_event_tomb_inventory "$work") || inventory=''; fi
-        listed="/run/octovault/mounts/$OV_UID/$id"
-        [[ $'\n'$inventory$'\n' == *$'\n'"$listed"$'\n'* ]] || listed=''
+        if ((selected == 1)); then inventory=$(ov_vault_tomb_inventory) || inventory=''; fi
+        listed=$(ov_vault_listed_mount "$id" "$inventory") || listed=''
         state=$(ov_event_close_state "$record" "$listed")
         if [[ $state == unknown ]]; then state=$(ov_event_close_state "$record"); fi
         case $state in

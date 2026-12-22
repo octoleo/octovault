@@ -16,8 +16,13 @@ ov_init() {
 }
 INIT
 cat >> "$work/lib/vault.sh" <<'STATUS'
+ov_vault_tomb_inventory() {
+    echo list >> "$OV_ROOT/tomb-list"
+    printf '/run/octovault/mounts/%s/existing\n' "$OV_UID"
+}
 ov_vault_active_mount() { printf '/test-only-mount\n'; }
 ov_vault_is_open() {
+    [[ $2 == "/run/octovault/mounts/$OV_UID/existing" ]] || return 1
     : > "$OV_ROOT/live-probe"
     if flock -n "$OV_ROOT/operation.lock" true; then : > "$OV_ROOT/unsafe-probe"; fi
     return 1
@@ -42,7 +47,7 @@ for operation in vault.list destination.list repository.list backup.list; do
         jq -e '.data[0] | .status == "unknown" and .status_reason == "operation_in_progress" and .usage == null and .protected_locations == null' <<< "$output" >/dev/null
     fi
 done
-[[ ! -e $work/state/live-probe ]]
+[[ ! -e $work/state/live-probe && ! -e $work/state/tomb-list ]]
 sha256sum --check --status "$work/before.sha256"
 printf 'ok - all four inventories read unchanged records while the operation lock is held\n'
 
@@ -62,6 +67,7 @@ printf 'ok - other operations still wait for the exclusive operation lock\n'
 output=$(timeout 3 env OV_TEST_ROOT="$work/state" bash "$work/backend" "$(id -u)" <<< '{"op":"vault.list","params":{}}')
 jq -e '.ok and .data[0].status == "missing" and (.data[0] | has("status_reason") | not)' <<< "$output" >/dev/null
 [[ -e $work/state/live-probe && ! -e $work/state/unsafe-probe ]]
+[[ $(cat "$work/state/tomb-list") == list ]]
 flock -n "$work/state/operation.lock" true
 printf 'ok - live vault probes exclude unmounting and release their shared lock\n'
 
