@@ -45,13 +45,19 @@ protect_fixture() {
 printf 'recovery-passphrase' | protect_fixture "$WORK/tomb.key"
 # Only the token and Tomb's passwd step are substituted here. The disposable
 # integration job runs real Tomb with a CTAP transport fixture and a real LUKS
-# container. Check that neither personal passphrase nor key reach the token.
+# container. Only explicit v1 enrollment sends a password to the helper.
 ov_vault_fido_helper() {
     local request
     request=$(cat)
     if [[ $1 == enroll ]]; then
         jq -e 'keys==["id","pin"] and .pin=="123456"' <<< "$request" >/dev/null || return 1
         jq -cn '{enrollment:{version:2,vault_id:"vaulttest",credential:"YWJj",salt:"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}' >&2
+    elif [[ $1 == enroll-passphrase ]]; then
+        jq -e 'keys==["id","password","pin"] and .pin=="123456" and .password=="recovery-passphrase"' \
+            <<< "$request" >/dev/null || return 1
+        jq -cn --argjson descriptor "$DESC" '{enrollment:$descriptor}' >&2
+        printf '%s' "${RESULT_PASSWORD:-recovery-passphrase}"
+        return
     else
         jq -e 'keys==["enrollment","id","pin"] and .pin=="123456" and
             (.enrollment|keys==["credential","salt","vault_id","version"])' <<< "$request" >/dev/null || return 1
@@ -107,6 +113,36 @@ cmp "$WORK/tomb.key" "$WORK/original.key"
     ov_vault_finish_fido
 )
 printf 'ok - verified upgrade stores an independent Tomb key, preserves recovery and refuses client-provided credentials\n'
+cp "$WORK/saved.json" "$WORK/before-switch.json"
+old_generation=$(jq -er .fido2_generation <<<"$SAVED")
+OV_PARAMS=$(jq --arg g "$old_generation" '.fido2_generation=$g | .fido2_method="auto"' <<<"$enroll")
+assert_error invalid_fido2_update ov_vault_update
+OV_PARAMS=$(jq '.fido2_method="passphrase"' <<<"$OV_PARAMS")
+RESULT_PASSWORD=incorrect assert_error invalid_password ov_vault_update
+cmp "$WORK/saved.json" "$WORK/before-switch.json"
+(
+    ov_vault_tomb() { exit 1; }
+    ov_vault_update >/dev/null
+    jq -e --arg g "$old_generation" '.fido2.version==1 and (.fido2 | has("key")|not) and
+        .fido2_generation!=$g and .prompt_after_unlock and .prompt_after_resume' <<<"$SAVED" >/dev/null
+    cmp "$WORK/tomb.key" "$WORK/original.key"
+)
+SAVED=$(<"$WORK/saved.json")
+OV_PARAMS=$(jq --arg g "$old_generation" '.fido2_generation=$g | .fido2_method="tomb-key"' <<<"$enroll")
+assert_error fido2_changed ov_vault_update
+OV_PARAMS=$(jq --arg g "$(jq -er .fido2_generation <<<"$SAVED")" '.fido2_generation=$g' <<<"$OV_PARAMS")
+ov_vault_update >/dev/null
+jq -e '.fido2.version==2 and (.fido2 | has("ciphertext")|not)' <<<"$SAVED" >/dev/null
+cmp "$WORK/tomb.key" "$WORK/original.key"
+printf 'ok - both methods switch atomically, reject stale generations and keep recovery intact\n'
+for failure in device_missing device_scan_failed device_open_failed device_info_failed unsupported_device; do
+    (
+        ov_vault_fido_helper() { cat >/dev/null; jq -cn --arg code "$failure" '{error:$code,message:"private"}' >&2; return 1; }
+        OV_PARAMS=$enroll
+        assert_error "$failure" ov_vault_fido_exchange "$SAVED" enroll
+    )
+done
+printf 'ok - device discovery errors remain distinct through the backend\n'
 # A failed GPG process or timeout must not be reported as a wrong passphrase,
 # and must not overwrite a previously saved enrollment.
 cp "$WORK/saved.json" "$WORK/verified-record.json"

@@ -360,10 +360,8 @@ static void task_event_result(Job *j)
             if (g_str_equal(code, "unlock_failed")) message = "The vault could not be unlocked. Check its credential and try again.";
             else if (g_str_equal(code, "swap_policy_required")) message = "Open OctoVault and choose this vault's swap policy before unlocking it.";
             else if (g_str_equal(code, "secure_swap_required")) message = "This vault requires verified secure swap. Check the system swap settings in OctoVault.";
-            static const gchar *const key_errors[] = { "pin_invalid", "pin_blocked", "pin_not_set", "wrong_key",
-                "unsupported_device", "device_missing", "multiple_devices", "cancelled", "fido2_denied", NULL };
-            gboolean key_error = g_strv_contains(key_errors, code);
-            if (key_error) message = "The security key did not approve this unlock. Check the key and its PIN, or use the original Tomb passphrase.";
+            const gchar *key_error = ov_fido_error_message(code);
+            if (key_error) message = key_error;
             if (g_str_equal(code, "AUTH_REVOKED") || g_str_equal(code, "task_changed") || g_str_equal(code, "busy"))
                 replacement = failure("TASK_RETRY", "Request a fresh unlock from the active desktop.");
             else

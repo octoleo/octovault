@@ -50,18 +50,6 @@ static void run_form_operation(Form *form,JsonObject *params,const char *operati
     job->setup_window=g_object_ref(form->window);clear_form_secrets(form);gtk_widget_set_visible(GTK_WIDGET(form->window),FALSE);
   }else{clear_form_secrets(form);gtk_window_destroy(form->window);}
 }
-static const char *fido_error_message(const char *code){
-  if(!strcmp(code,"pin_invalid"))return "The security key PIN is incorrect. Check it before trying again; repeated failures can block the key.";
-  if(!strcmp(code,"pin_blocked"))return "The security key PIN is blocked. Use your vault recovery passphrase. Do not reset the key to try to recover its vault credential.";
-  if(!strcmp(code,"pin_not_set"))return "Set a FIDO2 PIN using your security key manager, then register the key here.";
-  if(!strcmp(code,"wrong_key"))return "This is not the registered security key. Connect the original key or use your recovery passphrase.";
-  if(!strcmp(code,"multiple_devices"))return "More than one FIDO2 key is connected. Leave only the key you want to use connected, then retry.";
-  if(!strcmp(code,"unsupported_device"))return "This security key does not support FIDO2 hmac-secret. Use a compatible key or your recovery passphrase.";
-  if(!strcmp(code,"device_missing"))return "Connect your FIDO2 security key, then try again.";
-  if(!strcmp(code,"cancelled"))return "The security key operation was cancelled or timed out. Your vault is unchanged.";
-  if(!strcmp(code,"invalid_enrollment"))return "The saved security key registration could not be read or verified. Use your recovery passphrase.";
-  return "The FIDO2 operation did not finish. Check the key, PIN and touch prompt, then try again. Your vault and recovery passphrase are unchanged.";
-}
 static const char *vault_fido_generation(JsonObject *vault){
   const char *generation=str(vault,"fido2_generation");
   return *generation?generation:vault_fido_credential(vault);
@@ -93,6 +81,11 @@ static gboolean legacy_fido(JsonObject *record){
   return has_fido(record) && json_object_get_int_member_with_default(record,"fido2_version",1)==1;
 }
 static void fido_enroll_submit(Form *form, JsonObject *params){
+  const char *method=str(params,"fido2_method");
+  if(strcmp(method,"tomb-key")&&strcmp(method,"passphrase")){
+    gtk_label_set_text(form->error,"Choose a security key protection method.");
+    return;
+  }
   Field *pin=find_field(form,"_fido_pin");
   const char *value=gtk_editable_get_text(GTK_EDITABLE(pin->widget));
   if(!*value){

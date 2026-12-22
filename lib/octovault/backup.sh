@@ -418,7 +418,11 @@ ov_backup_restic_process() {
     # Already in the one child being watched. Avoid an intermediate shell
     # which would take the signal while leaving Restic reading the sources.
     if [[ $OV_BACKUP_DIRECT == true ]]; then runner=ov_backup_child; fi
-    local -a cmd=(restic --json --no-cache --repo "$OV_RESTIC_REPOSITORY" "${OV_RESTIC_OPTIONS[@]}" "$@")
+    # Root jobs cache encrypted repository metadata inside this owner's
+    # private state. Personal Restic runs create their cache as the owner.
+    local cache="$OV_ROOT/restic-cache"
+    if [[ ${OV_BACKUP_SCOPE:-system} == personal ]]; then cache="$OV_HOME/.cache/octovault/restic"; fi
+    local -a cmd=(restic --json --cache-dir "$cache" --repo "$OV_RESTIC_REPOSITORY" "${OV_RESTIC_OPTIONS[@]}" "$@")
     if [[ -n ${OV_RESTORE_TARGET:-} ]]; then
         "$runner" "$OV_RESTORE_TARGET_HELPER" "$OV_RESTORE_LOCATION" "$OV_RESTORE_TARGET" \
             "$OV_RESTORE_GUARD" "${cmd[@]}"
@@ -431,14 +435,14 @@ ov_backup_restic_process() {
 # managed opposite transition announces its intent and waits on that lock.
 # External Tomb changes have no such handshake, so verify live state too.
 ov_backup_guarded_restic() {
-    local parser=$1 result=0 stopping=false saved_term
+    local parser=$1 result=0 stopping=false saved_term next_probe=$((SECONDS + 5))
     shift
     saved_term=$(trap -p TERM)
-    # systemd stops the entire scheduled worker group for a priority close.
+    # systemd stops the entire scheduled worker group on shutdown.
     # Remain alive long enough to reap the reader and record this attempt.
     trap 'stopping=true' TERM
     if ov_resource_transition_pending "$OV_BACKUP_REQUIRED_STATE" ||
-        ! ov_backup_vault_state_matches "$OV_BACKUP_VAULT_RECORD" "$OV_BACKUP_REQUIRED_STATE"; then
+       ! ov_backup_vault_state_matches "$OV_BACKUP_VAULT_RECORD" "$OV_BACKUP_REQUIRED_STATE"; then
         OV_BACKUP_INTERRUPTED=true
     fi
     if [[ $stopping == true || $OV_BACKUP_INTERRUPTED == true ]]; then
@@ -449,13 +453,16 @@ ov_backup_guarded_restic() {
         OV_BACKUP_GUARDED_PID=$!
         while kill -0 "$OV_BACKUP_GUARDED_PID" 2>/dev/null; do
             if [[ $stopping == true ]]; then ov_backup_stop_engine; break; fi
-            if ov_resource_transition_pending "$OV_BACKUP_REQUIRED_STATE" ||
-                ! ov_backup_vault_state_matches "$OV_BACKUP_VAULT_RECORD" "$OV_BACKUP_REQUIRED_STATE"; then
-                if [[ $stopping != true ]]; then OV_BACKUP_INTERRUPTED=true; fi
-                ov_backup_stop_engine
-                break
+            # Managed changes announce themselves on the container lock.
+            # Only external Tomb operations require a periodic state check.
+            if ov_resource_transition_pending "$OV_BACKUP_REQUIRED_STATE"; then
+                OV_BACKUP_INTERRUPTED=true
+            elif (( SECONDS >= next_probe )); then
+                ov_backup_vault_state_matches "$OV_BACKUP_VAULT_RECORD" "$OV_BACKUP_REQUIRED_STATE" || OV_BACKUP_INTERRUPTED=true
+                next_probe=$((SECONDS + 5))
             fi
-            sleep 0.25 || :
+            if [[ $OV_BACKUP_INTERRUPTED == true ]]; then ov_backup_stop_engine; break; fi
+            sleep 0.5 || :
         done
         if [[ -n $OV_BACKUP_GUARDED_PID ]]; then
             wait "$OV_BACKUP_GUARDED_PID" || result=$?
@@ -474,21 +481,26 @@ ov_backup_guarded_restic() {
 }
 
 ov_backup_execute() {
-    local stage=$1 line percent parser result=0
+    local stage=$1 parser result=0
     shift
     : >"$OV_BACKUP_TMP/output"
     : >"$OV_BACKUP_TMP/errors"
     rm -f "$OV_BACKUP_TMP/progress"
     mkfifo -m 0600 "$OV_BACKUP_TMP/progress"
-    (
-        while IFS= read -r line; do
-            printf '%s\n' "$line" >>"$OV_BACKUP_TMP/output"
-            if jq -e '.message_type == "status" and (.percent_done | type == "number")' >/dev/null 2>&1 <<<"$line"; then
-                percent=$(jq -r '(.percent_done * 100 | floor) | if . < 0 then 0 elif . > 100 then 100 else . end' <<<"$line")
-                ov_progress "$stage" 'The backup engine is processing the operation.' "$percent"
-            fi
-        done <"$OV_BACKUP_TMP/progress"
-    ) &
+    # A single streaming reader forwards only aggregate progress. For a
+    # backup the summary is the only output we need to retain.
+    if [[ $stage == backup || $stage == check ]]; then
+        jq --unbuffered -Rc --arg stage "$stage" '
+            fromjson? | objects |
+            if .message_type == "status" and (.percent_done | type == "number") then
+                {stage:$stage,message:"Restic is processing the operation.",
+                 percent:([0, (.percent_done * 100 | floor), 99] | sort | .[1])}
+                | tojson + "\n" | stderr | empty
+            else select(.message_type == "summary") end
+        ' <"$OV_BACKUP_TMP/progress" >"$OV_BACKUP_TMP/output" &
+    else
+        cat <"$OV_BACKUP_TMP/progress" >"$OV_BACKUP_TMP/output" &
+    fi
     parser=$!
     if [[ $stage == check ]]; then
         if [[ $(ov_param read_data false) == true ]]; then
@@ -504,7 +516,7 @@ ov_backup_execute() {
     else
         ov_backup_restic_process "$@" >"$OV_BACKUP_TMP/progress" 2>"$OV_BACKUP_TMP/errors" || result=$?
     fi
-    wait "$parser" || :
+    if ! wait "$parser" && (( result == 0 )); then result=1; fi
     rm -f "$OV_BACKUP_TMP/progress"
     OV_RESTIC_STATUS=$result
     OV_RESTIC_OUTPUT=$(cat "$OV_BACKUP_TMP/output")
@@ -882,6 +894,12 @@ ov_repository_action() {
     else ov_backup_json_result; fi
 }
 
+ov_backup_clear_retry() {
+    # A pending run belongs to the previous plan, never its replacement.
+    [[ -d $OV_ROOT/events ]] || return 0
+    flock "$OV_ROOT/events" rm -f -- "$OV_ROOT/events/interrupted-$1.json"
+}
+
 ov_backup_plan_save() {
     local id record value key source vault mode trigger repository_id existing=false
     id=$(ov_param id)
@@ -940,6 +958,7 @@ ov_backup_plan_save() {
     jq -e '(.retention // {}) | type == "object" and all(to_entries[]; (.key == "keep_daily" or .key == "keep_weekly" or .key == "keep_monthly") and (.value | type == "number" and . >= 0 and . <= 100000 and floor == .))' >/dev/null <<<"$record" || ov_fail invalid_retention 'Retention must contain nonnegative integer keep_daily, keep_weekly or keep_monthly values.'
     if declare -F ov_schedule_validate_record >/dev/null; then ov_schedule_validate_record "$record"; fi
     ov_backup_save_record plans "$id" "$record"
+    if [[ $existing == true ]]; then ov_backup_clear_retry "$id"; fi
     if declare -F ov_schedule_sync >/dev/null; then ov_schedule_sync >/dev/null; fi
     ov_load plans "$id"
     ov_ok "$OV_RECORD"
@@ -1009,6 +1028,11 @@ ov_backup_history_add() {
 ov_backup_reject_run() {
     local plan=$1 started=$2 code=$3 message=$4 id history
     id=$(jq -r .id <<<"$plan")
+    # A scheduled worker may have waited on the queue while the Tomb
+    # changed state. Keep the retry for the next eligible transition.
+    if [[ ${OV_INTERNAL:-0} == 1 && ( $code == vault_closed || $code == vault_open ) ]]; then
+        ov_event_defer_plan "$id" vault-transition
+    fi
     history=$(jq -cn --arg started "$started" --arg finished "$(ov_now)" --arg code "$code" --arg message "$message" \
         '{started_at:$started,finished_at:$finished,status:"failed",exit_code:1,summary:{},error:{code:$code,message:$message}}')
     ov_backup_history_add "$id" "$history"
@@ -1042,6 +1066,9 @@ ov_backup_run_plan() {
     while IFS= read -r -d '' value; do args+=(--exclude "$value"); done < <(jq -j '(.excludes // [])[] | ., "\u0000"' <<<"$plan")
     args+=(-- "${OV_BACKUP_SOURCES[@]}")
     ov_backup_execute backup "${args[@]}" || :
+    if [[ $OV_BACKUP_INTERRUPTED == true && ${OV_INTERNAL:-0} == 1 ]]; then
+        ov_event_defer_plan "$id" vault-transition
+    fi
     ov_resource_unlock
     finished=$(ov_now)
     case $OV_RESTIC_STATUS in 0) status=success ;; 3) status=partial ;; 130|143) status=cancelled ;; *) status=failed ;; esac
@@ -1049,7 +1076,7 @@ ov_backup_run_plan() {
         ( -n $OV_BACKUP_REQUIRED_STATE && $OV_RESTIC_STATUS == 143 && -f $OV_ROOT/events/interrupted-$id.json ) ]]; then
         status=interrupted
     fi
-    summary=$(jq -sc '[.[] | select(.message_type == "summary")][-1] // {}' <<<"$OV_RESTIC_OUTPUT" 2>/dev/null || printf '{}')
+    summary=${OV_RESTIC_OUTPUT:-'{}'}
     history=$(jq -n --arg started "$started" --arg finished "$finished" --arg status "$status" --argjson code "$OV_RESTIC_STATUS" --argjson summary "$summary" '{started_at:$started,finished_at:$finished,status:$status,exit_code:$code,summary:$summary}')
     record=$(jq --argjson history "$history" '.last_run=$history' <<<"$plan")
     if (( OV_RESTIC_STATUS != 0 )); then
@@ -1126,6 +1153,7 @@ ov_backup_remove() {
             ;;
     esac
     rm -f -- "$OV_ROOT/$collection/$id.json"
+    if [[ $collection == plans ]]; then ov_backup_clear_retry "$id"; fi
     if [[ $collection != plans ]]; then ov_backup_retire_credentials "$record"; fi
     if [[ $collection == plans ]] && declare -F ov_schedule_sync >/dev/null; then ov_schedule_sync >/dev/null; fi
     ov_ok '{"removed":true,"data_preserved":true}'

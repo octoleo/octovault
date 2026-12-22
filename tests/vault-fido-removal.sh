@@ -34,6 +34,32 @@ test_vault_fido_removal() {
     check '.response.ok'
     if findmnt -rn --mountpoint "$mount" >/dev/null; then return 1; fi
 
+    step 'switching to protected passphrase, mounting as the owner and switching back'
+    local previous=$generation
+    query "$user" "$(printf '%s' "$vault_secret" | jq -Rsc --arg id "$id" --arg g "$previous" \
+        '{op:"vault.update",params:{id:$id,password:.,fido2:{pin:"123456"},fido2_method:"passphrase",fido2_generation:$g}}')"
+    check '.response.ok and .response.data.fido2_version==1 and (.response.data|has("fido2")|not)'
+    generation=$(jq -er .fido2_generation "$record")
+    [[ $generation != "$previous" ]]
+    jq -e '.fido2.version==1 and (.fido2|has("key")|not) and (.fido2.ciphertext|length>0)' "$record" >/dev/null
+    query "$user" "$(jq -c --arg id "$id" '{op:"task.open",params:(.+{id:$id})}' <<<"$token_args")"
+    check '(.response.ok|not) and .response.error.code=="TASK_CREDENTIAL_DENIED"'
+    query "$user" "$(jq -c '{op:"task.open",params:{id,fido2_pin:"123456",fido2_credential:.fido2.credential,fido2_generation}}' "$record")"
+    check '.response.ok'
+    findmnt -rn --mountpoint "$mount" >/dev/null
+    runuser -u "$user" -- cmp "$work/expected-vault-file" "$mount/fixture"
+    query "$user" "$close_request"
+    check '.response.ok'
+    previous=$generation
+    query "$user" "$(printf '%s' "$vault_secret" | jq -Rsc --arg id "$id" --arg g "$previous" \
+        '{op:"vault.update",params:{id:$id,password:.,fido2:{pin:"123456"},fido2_method:"tomb-key",fido2_generation:$g}}')"
+    check '.response.ok and .response.data.fido2_version==2'
+    jq -e '.fido2 | has("ciphertext")|not' "$record" >/dev/null
+    generation=$(jq -er .fido2_generation "$record")
+    [[ $generation != "$previous" ]]
+    ciphertext=$(jq -er .fido2.key "$record")
+    token_args=$(jq -c '{fido2_pin:"123456",fido2_credential:.fido2.credential,fido2_generation}' "$record")
+
     step 'preserving the enrollment after failed verification or canceled administrator authentication'
     query "$user" "$(jq -cn --arg id "$id" '{op:"task.prompt",params:{id:$id}}')"
     stale=$(jq -er .response.data.ticket <<<"$last")

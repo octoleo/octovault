@@ -26,6 +26,7 @@ systemctl() { printf '%s\n' "$*" >> "$log"; }
 systemd-analyze() { [[ $1 == calendar && $2 == daily ]]; }
 busctl() { printf 'u 0\n'; }
 findmnt() { [[ $* == *UUID=SAFE-1234* ]]; }
+ov_vault_tomb_inventory() { return 1; }
 ov_vault_is_open() {
     [[ $(jq -r '.test_open // false' <<<"$1") == true && ! -e $OV_ROOT/test-closed-$(jq -r '.id' <<<"$1") ]]
 }
@@ -78,12 +79,20 @@ ov_save vaults paired '{"open_on":"manual","close_on":["screen-lock","sleep"],"p
 ov_save vaults already_closed '{"close_on":["screen-lock","sleep"],"prompt_after_unlock":true,"prompt_after_resume":true}'
 ov_save vaults unpaired '{"close_on":[],"prompt_after_resume":true}'
 OV_PARAMS='{"event":"screen-lock"}'
-out=$(ov_event_dispatch)
-assert_json "$out" '.ok and .data.completed == 1'
+out=$(
+    ov_vault_tomb_inventory() {
+        echo inventory >>"$log"
+        printf '%s\n' /run/octovault/mounts/1001/paired /run/octovault/mounts/1002/already_closed
+    }
+    ov_event_dispatch
+)
+[[ $(grep -Fxc inventory "$log") == 1 ]]
+assert_json "$out" '.ok and (.data | .scanned==6 and .selected==3 and .already_closed==2 and .completed==1 and .failed==0)'
 assert_contains "$log" 'vault.close paired'
 OV_PARAMS='{"event":"sleep"}'
 out=$(ov_event_dispatch); assert_json "$out" '.data.delegated_to_system_guard'
-out=$(ov_event_close_batch sleep ""); assert_json "$out" '.ok and .data.completed == 0'
+out=$(ov_event_close_batch sleep "")
+assert_json "$out" '.ok and (.data | .selected==3 and .already_closed==3 and .completed==0 and .failed==0)'
 OV_PARAMS='{"event":"screen-unlock"}'
 out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == ["paired"]'
 OV_PARAMS='{"event":"resume"}'
@@ -126,6 +135,33 @@ if (ov_event_close_batch sleep "" > "$work/rejected"); then exit 1; fi
 assert_json "$(cat "$work/rejected")" '.error.code == "event_incomplete"'
 [[ $(grep -Fxc 'vault.close fail' "$log") == 2 ]]
 rm "$OV_ROOT/vaults/fail.json"
+# A missing loop association is insufficient when either mount survives.
+# Use the real verification functions with simulated kernel observations.
+(
+    source lib/octovault/vault.sh
+    OV_ROOT="$work/conflict"; OV_LIFECYCLE_DIR="$OV_ROOT/lifecycle"
+    ov_save vaults private '{"name":"Private name","file":"/private/file","mountpoint":"/private/mount","close_on":["sleep"]}'
+    ov_save vaults excluded '{"close_on":["shutdown"]}'
+    ov_vault_dispatch() { touch "$work/wrong-close"; }
+    cryptsetup() { printf 'device: /dev/loop4\n'; }
+    findmnt() {
+        [[ $* == *"--mountpoint $surviving_mount"* ]] || return 1
+        printf '/dev/mapper/tomb.unverified\n'
+    }
+    losetup() { return 0; }
+    for surviving_mount in /run/octovault/mounts/1001/private /private/mount; do
+        if (ov_event_close_batch sleep "" > "$work/rejected" 2>"$work/diagnostic"); then exit 1; fi
+        assert_json "$(cat "$work/rejected")" '.error.code=="event_incomplete"'
+        jq -se 'any(.[]; .event=="sleep" and .scanned==2 and .selected==1 and .already_closed==0 and .completed==0 and .failed==1)' "$work/diagnostic" >/dev/null
+        if grep -E 'Private name|/private/|1001' "$work/diagnostic"; then exit 1; fi
+    done
+    # Even a listed private mount must match this record's backing device.
+    surviving_mount=/run/octovault/mounts/1001/private
+    ov_vault_tomb_inventory() { printf '%s\n' "$surviving_mount"; }
+    losetup() { printf '/dev/loop9\n'; }
+    if (ov_event_close_batch sleep "" > "$work/rejected" 2>/dev/null); then exit 1; fi
+    [[ ! -e $work/wrong-close && ! -e $OV_LIFECYCLE_DIR/sleep/private.closed ]]
+)
 # Offer recovery can rediscover a vault without replaying backup scheduling.
 mkdir -p "$OV_ROOT/events"
 printf '{"plan_id":"daily","reason":"sleep"}\n' > "$OV_ROOT/events/interrupted-daily.json"

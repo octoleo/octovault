@@ -1,3 +1,12 @@
+octovault (1.5.6) unstable; urgency=high
+
+  * Report desktop protection failures and prompt for a restart on upgrade.
+  * Verify automatic closure, retain automation edits and recover unlock offers.
+  * Support both FIDO2 vault methods and distinguish device discovery errors.
+  * Simplify Restic progress handling and avoid unrelated backup interruptions.
+
+ -- Vast Development Method <octoleo@users.noreply.github.com>  Tue, 22 Dec 2026 14:00:00 +0200
+
 octovault (1.5.5) unstable; urgency=medium
 
   * Show vault status and backup actions in a more compact dashboard.

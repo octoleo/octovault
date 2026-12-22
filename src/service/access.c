@@ -272,10 +272,6 @@ static void access_reply(Pending *p, JsonNode *result)
     p->immediate_result = result;
     submit_authorized(p);
 }
-static void access_error(Pending *p, const gchar *code, const gchar *message)
-{
-    access_reply(p, failure(code, message));
-}
 static JsonObject *access_params(Pending *p)
 {
     JsonParser *parser = json_parser_new(); JsonObject *params = NULL;
@@ -287,6 +283,19 @@ static const gchar *access_string(JsonObject *object, const gchar *key)
 {
     JsonNode *node = object ? json_object_get_member(object, key) : NULL;
     return node && JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_STRING ? json_node_get_string(node) : "";
+}
+static void access_error(Pending *p, const gchar *code, const gchar *message)
+{
+    if (!g_strcmp0(p->op, "event.session")) {
+        /* No worker starts on denial. Keep a timestamped journal entry even
+         * for an old observer. Never log caller-supplied strings or paths. */
+        static const gchar *const events[] = { "login", "logout", "screen-lock", "screen-unlock",
+            "sleep", "resume", "shutdown", "drive", "token", "idle", NULL };
+        g_autoptr(JsonObject) params = access_params(p);
+        const gchar *event = access_string(params, "event");
+        g_message("Desktop authorization failed event=%s code=%s", g_strv_contains(events, event) ? event : "unknown", code);
+    }
+    access_reply(p, failure(code, message));
 }
 static gboolean access_pending_current(Pending *p)
 {

@@ -31,6 +31,7 @@ static GSourceFunc scheduled_poll;
 static gpointer scheduled_data;
 static gboolean spawn_fails;
 static guint spawn_attempts, notifications, discovery_only;
+static gchar last_body[512];
 static GHashTable *last_skip;
 static OvPromptExit prompt_status;
 typedef struct {
@@ -60,6 +61,9 @@ static void test_bus_call(GDBusConnection *connection, const gchar *name, const 
     (void)flags; (void)timeout; (void)cancel;
     g_variant_ref_sink(parameters);
     if (g_str_equal(method, "Notify")) {
+        const gchar *body;
+        g_variant_get_child(parameters, 4, "&s", &body);
+        g_strlcpy(last_body, body, sizeof(last_body));
         notifications++; g_assert_null(callback); g_assert_null(data); g_variant_unref(parameters); return;
     }
     if (g_str_equal(method, "Submit")) {
@@ -162,6 +166,9 @@ static void reset(void) {
     gnome_ready = TRUE;
     if (retry_source) { g_source_remove(retry_source); retry_source = 0; }
     retry_delay = 1; prompt_status = OV_PROMPT_OPENED; notifications = discovery_only = 0;
+    retry_screen_lock = FALSE;
+    lock_notice = offer_notice = (DesktopNotice){0};
+    last_body[0] = 0;
     g_assert_cmpuint(pending_login_events, ==, 0);
     g_hash_table_remove_all(finished_unlock_keys); g_hash_table_remove_all(finished_login_keys); g_hash_table_remove_all(retry_events);
     logind_locked = TRUE; desktop_generation = pending_jobs = 0;
@@ -505,6 +512,74 @@ static void failed_login_job_retries(void) {
     g_assert_cmpuint(notifications, ==, 1); g_assert_cmpuint(retry_source, ==, 0);
 }
 
+static void interrupted_lock_reconciles_only_while_locked(void) {
+    reset(); properties(TRUE, FALSE); hold_requests = TRUE;
+    screen(TRUE);
+    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*screen-lock was not accepted*");
+    respond(NULL, "org.freedesktop.DBus.Error.ServiceUnknown"); g_test_assert_expected_messages();
+    g_assert_nonnull(strstr(last_body, "manually lock"));
+    properties(TRUE, TRUE);
+    g_assert_cmpuint(events->len, ==, 3);
+    g_assert_cmpstr(g_ptr_array_index(events, 2), ==, "screen-lock");
+    respond(g_variant_new("(s)", "restored"), NULL);
+    respond(g_variant_new("(s)", "{\"state\":\"succeeded\"}"), NULL);
+    properties(TRUE, TRUE);
+    g_assert_cmpuint(events->len, ==, 3);
+    hold_requests = FALSE; screen(FALSE); properties(TRUE, FALSE);
+    hold_requests = TRUE; screen(TRUE);
+    respond(g_variant_new("(s)", "lost"), NULL);
+    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*Could not obtain*screen-lock*");
+    respond(NULL, "io.vdm.OctoVault1.NotFound"); g_test_assert_expected_messages();
+    g_assert_cmpuint(notifications, ==, 2);
+    screen(FALSE);
+    g_assert_cmpstr(held_job->event, ==, "screen-unlock");
+    respond(g_variant_new("(s)", "offer"), NULL);
+    respond(g_variant_new("(s)", "{\"state\":\"succeeded\"}"), NULL);
+    g_assert_false(retry_screen_lock);
+}
+
+static void interrupted_wake_rediscovers_only_offers(void) {
+    reset(); properties(TRUE, FALSE); hold_requests = TRUE;
+    submit_event("resume", NULL, 0, FALSE, FALSE);
+    respond(g_variant_new("(s)", "before-restart"), NULL);
+    g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*Could not obtain*resume*");
+    respond(NULL, "io.vdm.OctoVault1.NotFound"); g_test_assert_expected_messages();
+    run_retry();
+    g_assert_cmpuint(discovery_only, ==, 1);
+    g_assert_cmpstr(held_job->event, ==, "resume");
+    respond(g_variant_new("(s)", "after-restart"), NULL);
+    respond(g_variant_new("(s)", "{\"state\":\"succeeded\",\"result\":{\"data\":{\"unlock_requests\":[\"11111111111111111111111111111111\"]}}}"), NULL);
+    finish_prompts();
+    g_assert_cmpuint(launches->len, ==, 1);
+    g_assert_cmpuint(notifications, ==, 0);
+}
+
+static void warnings_distinguish_closure_and_offers(void) {
+    reset(); properties(TRUE, FALSE);
+    EventJob job = {.event = "screen-unlock", .uuid = "private-token"};
+    g_test_expect_message(NULL, G_LOG_LEVEL_MESSAGE, "*event=screen-unlock code=AUTH_DENIED*");
+    failed_event(&job, "AUTH_DENIED");
+    g_test_assert_expected_messages();
+    g_assert_nonnull(strstr(last_body, "offer to reopen"));
+    g_assert_null(strstr(last_body, "private-token"));
+    g_assert_null(strstr(last_body, "backup"));
+    job.event = "resume";
+    failed_event(&job, "AUTH_DENIED");
+    g_assert_cmpuint(notifications, ==, 1);
+    failed_event(&job, "EVENT_ACTION_REQUIRED");
+    g_assert_cmpuint(notifications, ==, 2);
+    job.event = "screen-lock";
+    failed_event(&job, "AUTH_DENIED");
+    g_assert_nonnull(strstr(last_body, "not confirmed"));
+    g_assert_nonnull(strstr(last_body, "manually lock"));
+    g_assert_cmpuint(notifications, ==, 3);
+    failed_event(&job, "AUTH_DENIED");
+    g_assert_cmpuint(notifications, ==, 3);
+    job.desktop_generation++;
+    failed_event(&job, "AUTH_DENIED");
+    g_assert_cmpuint(notifications, ==, 4);
+}
+
 static void interrupted_login_preserves_remaining_offer(void) {
     reset(); properties(TRUE, FALSE);
     prompt_status = OV_PROMPT_DISMISSED;
@@ -600,6 +675,9 @@ int main(int argc, char **argv) {
     g_test_add_func("/session/gnome-ready-and-fallback", gnome_phase_controls_first_offer);
     g_test_add_func("/session/wake-without-screen-lock", wake_without_lock_uses_current_desktop_state);
     g_test_add_func("/session/accepted-login-transient-result", failed_login_job_retries);
+    g_test_add_func("/session/interrupted-lock", interrupted_lock_reconciles_only_while_locked);
+    g_test_add_func("/session/interrupted-wake", interrupted_wake_rediscovers_only_offers);
+    g_test_add_func("/session/actionable-warnings", warnings_distinguish_closure_and_offers);
     g_test_add_func("/session/interrupted-login-retains-undelivered", interrupted_login_preserves_remaining_offer);
     g_test_add_func("/session/wake-retry-cancel-and-coalesce", wake_tracking_and_renewed_offer);
     g_test_add_func("/session/multiple-offers-one-dialog", multiple_offers_use_separate_dialogs);

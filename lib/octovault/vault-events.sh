@@ -41,10 +41,18 @@ ov_event_begin_close() {
 }
 
 ov_event_close_state() {
-    local record=$1 rc=0
-    if ov_vault_is_open "$record"; then printf 'open\n'; return; fi
-    ov_vault_attached "$record" || rc=$?
-    if [[ $rc == 1 ]]; then printf 'closed\n'; else printf 'unknown\n'; fi
+    local record=$1 listed=${2:-} rc=0
+    # A listed private mount saves rediscovery. Still verify its backing
+    # identity before quitting any apps, even for identically named Tombs.
+    if [[ -z $listed ]]; then
+        ov_vault_attached "$record" || rc=$?
+        case $rc in
+            1) printf 'closed\n'; return ;;
+            0) ;;
+            *) printf 'unknown\n'; return ;;
+        esac
+    fi
+    if ov_vault_is_open "$record" "$listed"; then printf 'open\n'; else printf 'unknown\n'; fi
 }
 
 # Called only after kernel verification. When screen lock and sleep overlap,
@@ -62,15 +70,17 @@ ov_event_mark_closed() {
 ov_event_record_for_close() {
     local file=$1 id=$2
     [[ -f $file && ! -L $file && $id =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || return 1
-    jq -L "${BASH_SOURCE[0]%/*}" -cse --arg id "$id" '
+    jq -L "${BASH_SOURCE[0]%/*}" -cse --arg id "$id" --arg event "${3:-}" '
        include "vault-close-apps";
        select(length == 1) | .[0] | select(type == "object" and .schema_version == 1 and .id == $id and
-         ((.close_on // ["shutdown"]) | type == "array" and all(.[]; IN("screen-lock","sleep","shutdown","logout"))) and
-         ((.force_close // false) | type == "boolean")) | close_app_ids as $apps | .close_apps = $apps' "$file" 2>/dev/null
+         ((if has("close_on") then .close_on else ["shutdown"] end) |
+             type == "array" and all(.[]; IN("screen-lock","sleep","shutdown","logout"))) and
+         ((.force_close // false) | type == "boolean")) | close_app_ids as $apps |
+       if $event != "" and ((.close_on // ["shutdown"]) | index($event) == null)
+       then {} else .close_apps = $apps end' "$file" 2>/dev/null
 }
 
-# Report typed outcomes in private diagnostics. The public job only needs the
-# number of completed operations and whether a verified close had a warning.
+# Keep the vault name and application details in the private diagnostic.
 ov_event_close_report() {
     local event=$1 id=$2 status=$3 code=$4 app=${5:-}
     local message response name=''
@@ -79,6 +89,7 @@ ov_event_close_report() {
     fi
     message="Vault ${name:+$name }($id) during $event: $status${app:+ [$app]} ($code)."
     case $code in
+        state_unknown) message+=" Check the mount and backing device. Lock the vault manually before retrying." ;;
         browser_manual_quit_required) message+=" Use the browser's Quit command, then retry the vault close." ;;
         browser_shutdown_unverified) message+=" The browser did not confirm a clean shutdown. Check the browser before retrying the vault close." ;;
     esac
@@ -127,7 +138,8 @@ ov_event_close_batch() (
     local event=$1 batch=$2 dir work app id record file state output code pass apps issue failed_app blocked
     # shellcheck disable=SC2034 # Marks a policy close inside the vault adapter.
     local OV_CLOSE_EVENT=$event
-    local failures=0 completed=0 warnings=0 damaged=0
+    local scanned=0 selected=0 already_closed=0 failures=0 completed=0 warnings=0 damaged=0
+    local inventory='' listed summary
     local -a ids=()
     local -A records=() needed=() processes=() app_status=() remaining=()
     dir=$(ov_event_lifecycle_dir)
@@ -137,18 +149,23 @@ ov_event_close_batch() (
 
     for file in "$OV_ROOT/vaults/"*.json; do
         [[ -e $file || -L $file ]] || continue
+        scanned=$((scanned + 1))
         id=${file##*/}; id=${id%.json}
-        if ! record=$(ov_event_record_for_close "$file" "$id"); then
-            damaged=1
+        if ! record=$(ov_event_record_for_close "$file" "$id" "$event"); then
+            damaged=$((damaged + 1))
             [[ $id =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || id=unidentified
             ov_event_close_report "$event" "$id" 'state unknown' invalid_record || true
             continue
         fi
-        jq -e --arg event "$event" '(.close_on // ["shutdown"]) | index($event) != null' <<<"$record" >/dev/null || continue
-        state=$(ov_event_close_state "$record")
+        [[ $record != '{}' ]] || continue
+        selected=$((selected + 1))
+        if ((selected == 1)); then inventory=$(ov_vault_tomb_inventory) || inventory=''; fi
+        listed=$(ov_vault_listed_mount "$id" "$inventory") || listed=''
+        state=$(ov_event_close_state "$record" "$listed")
         if [[ $state == unknown ]]; then state=$(ov_event_close_state "$record"); fi
         case $state in
             closed)
+                already_closed=$((already_closed + 1))
                 ov_event_mark_closed "$dir" "$event" "$id" closed || ov_fail storage_error 'Could not record a verified close.'
                 continue ;;
             unknown)
@@ -253,8 +270,15 @@ ov_event_close_batch() (
             fi
         done
     done
+    summary=$(jq -nc --arg event "$event" --argjson scanned "$scanned" --argjson selected "$selected" \
+        --argjson closed "$already_closed" --argjson completed "$completed" --argjson warnings "$warnings" \
+        --argjson failed "$failures" --argjson invalid "$damaged" \
+        '{event:$event,scanned:$scanned,selected:$selected,already_closed:$closed,completed:$completed,
+          failed:$failed,invalid:$invalid,warnings:$warnings,unlock_requests:[]}')
+    # Keep counts observable even when the service must stop suspend. Never
+    # include per-vault details or private diagnostic paths in this summary.
+    if [[ -n $batch || $failures != 0 || $damaged != 0 ]]; then printf '%s\n' "$summary" >&2; fi
     ((damaged == 0)) || ov_fail invalid_state 'One or more saved vault records are damaged. Other eligible vaults were processed. See saved diagnostic reports.'
-    ((failures == 0)) || ov_fail event_incomplete 'Some vaults could not be verified closed. See the per-vault diagnostic reports.'
-    ov_ok "$(jq -nc --arg event "$event" --argjson count "$completed" --argjson warnings "$warnings" \
-        '{event:$event,completed:$count,warnings:$warnings,unlock_requests:[]}')"
+    ((failures == 0)) || ov_fail event_incomplete 'Some vaults could not be verified closed. Check the saved diagnostics and lock them manually before retrying.'
+    ov_ok "$summary"
 )

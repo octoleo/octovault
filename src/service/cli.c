@@ -41,7 +41,9 @@ static void usage(void)
          "Use --use-existing-key --key-file FILE to reuse a key or protected carrier.\n"
          "For --auth image, --image-source FILE selects a cover image; its original is preserved.\n"
          "For a YubiKey use --auth gpg --recipient FINGERPRINT --require-token.\n"
-         "For FIDO2 use vault update --id ID --password --fido2-pin to enroll or replace a key.\n"
+         "For FIDO2 use vault update --id ID --password --fido2-pin [--fido2-method tomb-key|passphrase].\n"
+         "The default tomb-key protects a separate Tomb key. The passphrase method stores an encrypted\n"
+         "copy of your vault passphrase. Both require a PIN, touch and hmac-secret.\n"
          "Use vault update --id ID --password --remove-fido2 to remove the enrollment.\n"
          "Use vault auth-check with --recipient and --require-token to test authentication before creation.\n"
          "Use system secure-swap-status to inspect swap. With --system, secure-swap-enable or secure-swap-undo requires --confirmed.\n"
@@ -216,6 +218,14 @@ static gboolean configure_options(JsonObject *params, gboolean replace, GError *
 static void vault_update_options(JsonObject *params, gboolean remove, GError **error)
 {
     gboolean enroll = json_object_has_member(params, "fido2_pin");
+    if (json_object_has_member(params, "fido2_method")) {
+        const gchar *method = string_field(params, "fido2_method");
+        if (!enroll || remove || (strcmp(method, "tomb-key") && strcmp(method, "passphrase"))) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                "Use --fido2-method tomb-key or passphrase with --password and --fido2-pin to register a key.");
+            return;
+        }
+    }
     if (!enroll && !remove) return;
     if ((enroll && remove) || !*string_field(params, "id") || !*string_field(params, "password") ||
         (enroll && !*string_field(params, "fido2_pin"))) {
@@ -265,6 +275,8 @@ static gchar *make_request(int argc, char **argv, GError **error)
             g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "See --help for supported application security options.");
         } else if (vault_update && g_str_equal(key, "remove_fido2")) {
             remove = TRUE;
+        } else if (g_str_equal(key, "fido2_method") && (!vault_update || json_object_has_member(params, key))) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Choose one FIDO2 method with vault update.");
         } else if (g_str_equal(key, "fido2")) {
             g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Use --fido2-pin without a value or --remove-fido2.");
         } else if (is_secret(key)) {

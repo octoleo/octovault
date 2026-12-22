@@ -1022,6 +1022,32 @@ test_tomb_event_backup() (
     printf 'ok - vault-open backup archives the mount, a bind hook and an independent file together\n'
 )
 
+# Run the installed Tomb against the same private and public mounts that the
+# sleep guard must release, without suspending the disposable Actions runner.
+test_tomb_sleep_close() (
+    local id=$1 record engine public loops
+    # shellcheck source=../lib/octovault/vault-events.sh
+    source "$PROJECT/lib/octovault/vault-events.sh"
+    OV_LIFECYCLE_DIR="$WORK/sleep-guard"
+    unset OV_VAULT_PIN_RECORD OV_VAULT_TEMP_DIR OV_VAULT_PASSWORD
+    OV_OP=vault.update
+    OV_PARAMS=$(jq -nc --arg id "$id" '{id:$id,close_on:["sleep","screen-lock"]}')
+    ov_vault_dispatch >/dev/null
+    ov_resource_unlock
+    ov_load vaults "$id"; record=$OV_RECORD
+    engine=$(ov_vault_engine_mount "$record")
+    public=$(ov_vault_field "$record" mountpoint)
+    ov_vault_is_open "$record"
+    OV_OP=event.handle OV_PARAMS='{"event":"sleep"}'
+    ov_event_close_batch sleep "" | jq -e '.ok and (.data | .selected==1 and .completed==1 and .failed==0)' >/dev/null
+    assert_fails findmnt -rn --mountpoint "$engine"
+    assert_fails findmnt -rn --mountpoint "$public"
+    loops=$(losetup --noheadings --output NAME --associated "$(ov_vault_field "$record" file)")
+    [[ -z $loops ]]
+    ov_event_close_batch sleep "" | jq -e '.ok and (.data | .selected==1 and .already_closed==1 and .completed==0)' >/dev/null
+    printf 'ok - sleep closes the selected Tomb, removes both mounts and detaches the backing device\n'
+)
+
 integration() {
     [[ $EUID == 0 ]] || { printf 'Integration requires root.\n' >&2; exit 1; }
     for program in tomb cryptsetup losetup pinentry-octovault rsync restic; do command -v "$program" >/dev/null; done
@@ -1080,7 +1106,8 @@ PROBE
     OV_OP=migration.add; ov_vault_dispatch >/dev/null
     [[ -f $source/data ]]
     ov_vault_mount_safe "$source"
-    OV_PARAMS=$(jq -n --arg id "$id" '{id:$id}'); OV_OP=vault.close; ov_vault_dispatch >/dev/null
+    ov_resource_unlock
+    test_tomb_sleep_close "$id"
     [[ ! -e $source/data ]]
     printf 'independent\n' | ov_as_user tee "$source/local" >/dev/null
     OV_PARAMS=$(jq -n --arg id "$id" '{id:$id,password:"OctoVault-CI-only-passphrase"}'); OV_OP=vault.open; ov_vault_dispatch >/dev/null

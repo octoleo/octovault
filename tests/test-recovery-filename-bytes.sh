@@ -16,7 +16,7 @@ cat /proc/sys/kernel/random/uuid >"$RESTIC_PASSWORD_FILE"
 # shellcheck disable=SC2034 # Sourced worker variables.
 OV_RESTIC_REPOSITORY=$RESTIC_REPOSITORY OV_RESTIC_PASSWORD_FILE=$RESTIC_PASSWORD_FILE
 # shellcheck disable=SC2034
-OV_UID=$(id -u) OV_USER=$(id -un) OV_HOME="$work" OV_BACKUP_TMP="$work/runtime" OV_RESTORE_TARGET_HELPER="$root/build/restore-target"
+OV_UID=$(id -u) OV_USER=$(id -un) OV_HOME="$work" OV_ROOT="$work/state" OV_BACKUP_TMP="$work/runtime" OV_RESTORE_TARGET_HELPER="$root/build/restore-target"
 # shellcheck disable=SC2034
 OV_RESTIC_OPTIONS=() OV_RESTIC_ENV=()
 make -s -C "$root" build/restore-target
@@ -30,7 +30,7 @@ ambiguous() {
 
 raw=$'item-\xff'; replacement=$'item-\xef\xbf\xbd'; unicode=$'caf\xc3\xa9'
 archive="$work/source/parent"
-mkdir -p "$archive/$raw-dir" "$archive/$replacement-dir" "$OV_BACKUP_TMP"
+mkdir -p "$archive/$raw-dir" "$archive/$replacement-dir" "$OV_BACKUP_TMP" "$OV_ROOT"
 printf 'legacy bytes\n' >"$archive/$raw"
 printf 'genuine replacement character\n' >"$archive/$replacement"
 printf 'a distinct Unicode name\n' >"$archive/$unicode"

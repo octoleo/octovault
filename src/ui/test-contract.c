@@ -788,12 +788,18 @@ static void test_native_vault_lock_settings(void)
         gtk_check_button_set_active(form->advanced, FALSE);
         g_autoptr(JsonObject) basic = form_parameters(form, &valid);
         g_assert_true(valid);
-        g_assert_cmpint(json_object_get_boolean_member(basic, "prompt_after_resume"), ==, editing);
-        g_assert_false(json_object_get_boolean_member(basic, "prompt_after_unlock"));
-        selected = json_object_get_member(basic, "close_apps");
-        g_assert_cmpuint(json_array_get_length(json_node_get_array(selected)), ==, editing ? 3 : 0);
-        for (guint j = 0; j < G_N_ELEMENTS(browsers); j++)
-            g_assert_cmpint(string_array_has(selected, browsers[j]), ==, editing);
+        g_assert_false(json_object_get_boolean_member(basic, "prompt_after_resume"));
+        g_assert_true(json_object_get_boolean_member(basic, "prompt_after_unlock"));
+        g_assert_true(json_node_equal(selected, json_object_get_member(basic, "close_apps")));
+        g_assert_true(string_array_has(json_object_get_member(basic, "close_on"), "screen-lock"));
+        g_assert_false(string_array_has(json_object_get_member(basic, "close_on"), "sleep"));
+        gtk_check_button_set_active(form->advanced, TRUE);
+        gtk_check_button_set_active(flag_button(events, "sleep"), TRUE);
+        gtk_check_button_set_active(form->advanced, FALSE);
+        g_autoptr(JsonObject) folded = form_parameters(form, &valid);
+        g_assert_true(valid);
+        g_assert_true(string_array_has(json_object_get_member(folded, "close_on"), "sleep"));
+        g_assert_true(json_object_get_boolean_member(folded, "prompt_after_resume"));
         gtk_window_destroy(form->window);
     }
     /* A saved terminal alias plus just Chrome must leave Firefox and Chromium alone. */
@@ -824,6 +830,57 @@ static void test_native_vault_lock_settings(void)
     g_string_truncate(labels, 0);
     smoke_label_text(GTK_WIDGET(app.body), labels);
     g_assert_nonnull(strstr(labels->str, "Applications to close before locking\nGoogle Chrome, Ptyxis terminal"));
+    gtk_window_destroy(app.window);
+    json_object_unref(app.access_state);
+}
+
+static void test_native_fido_method_selection(void)
+{
+    if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) { g_test_skip("Native GTK test requires a display."); return; }
+    if (!g_test_subprocess()) { g_test_trap_subprocess(NULL, 20*G_USEC_PER_SEC, 0); g_test_trap_assert_passed(); return; }
+    gtk_init(); adw_init();
+    App app = {.preview_instance=TRUE};
+    app.window = GTK_WINDOW(gtk_window_new());
+    g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"system\",\"capabilities\":[\"vault.update\"]}", NULL);
+    access_apply(&app, json_node_get_object(grant));
+    g_autoptr(JsonNode) saved = parse_json("{\"id\":\"v\",\"name\":\"Vault\",\"auth\":\"key\",\"status\":\"closed\","
+        "\"fido2_credential\":\"enrolled-credential\",\"fido2_generation\":\"current\"}", NULL);
+    JsonObject *vault = json_node_get_object(saved);
+    for (gint version = 1; version <= 2; version++) {
+        json_object_set_int_member(vault, "fido2_version", version);
+        Form *form = open_form(&app, "ui.fido-enroll", "Change FIDO2 security key…", vault);
+        g_assert_nonnull(form);
+        Field *method = find_field(form, "fido2_method");
+        g_assert_nonnull(method);
+        g_assert_true(gtk_widget_get_visible(method->row));
+        g_assert_cmpstr(selected_value(form, "fido2_method"), ==, "tomb-key");
+        g_autoptr(GString) labels = g_string_new(NULL);
+        smoke_label_text(form->content, labels);
+        g_assert_nonnull(strstr(labels->str, version == 1 ? "Current method · Encrypted passphrase" :
+                                                           "Current method · Independent Tomb key"));
+        gtk_editable_set_text(GTK_EDITABLE(find_field(form, "password")->widget), "fixture-passphrase");
+        gtk_editable_set_text(GTK_EDITABLE(find_field(form, "_fido_pin")->widget), "123456");
+        const char *choices[] = { "passphrase", "tomb-key" };
+        for (guint i = 0; i < G_N_ELEMENTS(choices); i++) {
+            gtk_drop_down_set_selected(GTK_DROP_DOWN(method->widget), i == 0 ? 1 : 0);
+            gboolean accepted = FALSE;
+            g_autoptr(JsonObject) params = form_parameters(form, &accepted);
+            g_assert_true(accepted);
+            g_autofree char *request = serialize_request(form_permission(form->operation), params);
+            g_autoptr(JsonNode) decoded = parse_json(request, NULL);
+            wipe(request);
+            JsonObject *root = json_node_get_object(decoded);
+            g_assert_cmpstr(str(root, "op"), ==, "vault.update");
+            JsonObject *input = json_object_get_object_member(root, "params");
+            g_assert_cmpstr(str(input, "fido2_method"), ==, choices[i]);
+            g_assert_false(json_object_has_member(input, "_fido_pin"));
+            ov_clear_vault_secrets(input);
+            ov_clear_vault_secrets(params);
+        }
+        close_window(NULL, form->window);
+        g_assert_cmpint(json_object_get_int_member(vault, "fido2_version"), ==, version);
+        g_assert_cmpstr(vault_fido_generation(vault), ==, "current");
+    }
     gtk_window_destroy(app.window);
     json_object_unref(app.access_state);
 }
@@ -1038,7 +1095,10 @@ static void test_fido_and_shared_key_contract(void)
     g_assert_cmpstr(vault_fido_credential(a),==,"projected-credential");
     g_assert_cmpstr(vault_fido_generation(a),==,"new-registration");
     const Spec *spec=specifications("ui.fido-enroll");g_assert_true(find_spec(spec,"password")->required);g_assert_true(find_spec(spec,"_fido_pin")->required);
-    g_assert_nonnull(strstr(fido_error_message("pin_invalid"),"incorrect"));g_assert_nonnull(strstr(fido_error_message("wrong_key"),"registered"));
+    g_assert_cmpstr(find_spec(spec,"fido2_method")->options,==,"tomb-key|passphrase");
+    g_assert_nonnull(strstr(ov_fido_error_message("pin_invalid"),"incorrect"));g_assert_nonnull(strstr(ov_fido_error_message("wrong_key"),"registered"));
+    g_assert_nonnull(strstr(ov_fido_error_message("unsupported_device"),"hmac-secret"));
+    g_assert_null(strstr(ov_fido_error_message("device_open_failed"),"hmac-secret"));
     App app={0};app.shared_password=g_strdup("test-only-secret");app.shared_key=g_strdup("/home/person/a.key");app.shared_vaults=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,NULL);g_hash_table_add(app.shared_vaults,g_strdup("test-only-id"));clear_shared_unlock(&app);g_assert_null(app.shared_password);g_assert_null(app.shared_key);g_assert_null(app.shared_vaults);
     json_object_unref(a);json_object_unref(b);
 }
@@ -1536,6 +1596,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/unknown-vault-keeps-registration",test_unknown_vault_status_keeps_registration);
     g_test_add_func("/ui/fido-shared-key-contract",test_fido_and_shared_key_contract);
     g_test_add_func("/ui/native-vault-lock-settings",test_native_vault_lock_settings);
+    g_test_add_func("/ui/native-fido-method-selection",test_native_fido_method_selection);
     g_test_add_func("/ui/native-vault-credential-removal",test_native_vault_credential_removal);
     g_test_add_func("/ui/native-personal-backup-recovery",test_native_personal_backup_recovery);
     g_test_add_func("/ui/native-connect-existing-backup",test_native_connect_existing_backup);

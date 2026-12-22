@@ -16,6 +16,7 @@ typedef enum {
 } OvPromptExit;
 const gchar *ov_vault_secret_field(const gchar *operation, JsonObject *params, gboolean private_submission);
 void ov_clear_vault_secrets(JsonObject *params);
+const gchar *ov_fido_error_message(const gchar *code);
 GDBusConnection *ov_client_connect(GError **error);
 gchar *ov_client_prepare_request(const gchar *request, GError **error);
 gboolean ov_session_valid(JsonNode *session);

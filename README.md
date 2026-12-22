@@ -29,19 +29,19 @@ Download the `.deb` and checksum manifest matching **your Ubuntu release and CPU
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu24.04
-sudo apt install ./octovault_1.5.5_ubuntu24.04_amd64.deb
+sudo apt install ./octovault_1.5.6_ubuntu24.04_amd64.deb
 ```
 
 **Ubuntu 26.04:**
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu26.04
-sudo apt install ./octovault_1.5.5_ubuntu26.04_amd64.deb
+sudo apt install ./octovault_1.5.6_ubuntu26.04_amd64.deb
 ```
 
 APT installs the required encryption, backup, desktop, and system-integration dependencies. The checksum detects damaged or changed downloads; it is not an independent publisher signature. A downloaded Debian package does not enroll the computer into an automatic update repository.
 
-After upgrading from 1.5.0, log out and back in once, or restart the computer. This loads the updated desktop observer and enables configured unlock prompts before you open the dashboard. The old observer treats termination as a logout, so the installer leaves it running until you end the session. The package restarts a previously running system service and preserves vault registrations, backup plans, credentials, and protected data.
+**After upgrading, restart your computer.** OctoVault displays a reminder until you reboot. The previous desktop observer can no longer report screen locks or request unlock prompts reliably once the package replaces it. Reopening the dashboard alone does not reload that observer.
 
 Launch **OctoVault** from GNOME, or run `octovault-gtk`. Run both interfaces as your regular user. Running `sudo octovault` selects the root account's configuration, not your normal account; an administrator approving your request does not become the owner of your vaults or backups.
 
@@ -104,9 +104,9 @@ Choose how the generated key is protected. **Passphrase (encrypted key file)** i
 
 The OpenPGP security key option requires a usable OpenPGP encryption key and its matching public key in your GnuPG keyring. FIDO-only devices, including the Security Key NFC, use the separate FIDO2 option described below. An SSH security-key credential is a signing credential and cannot be selected as a Tomb key file. OctoVault checks the selected key, token when required, and an actual decryption challenge before allocating a new vault. A detected USB device or a public key alone does not establish that you can unlock it. Resolve the specific authentication error before trying creation again.
 
-**FIDO2 security key** offers a second way to open a passphrase-protected vault. Choose **Add FIDO2 security key…** after creation or in the vault menu. Use a device supporting `hmac-secret`, enter the current vault passphrase and the device's FIDO2 PIN, then touch the key when it flashes. Tomb protects a separate copy of the vault key with a secret derived from the device. New enrollments save no copy of your personal passphrase. Your original key file and passphrase still work independently through **Use the recovery passphrase instead**.
+**FIDO2 security key** gives you a second way to open a passphrase-protected vault. Choose **Add FIDO2 security key…** or **Change FIDO2 security key…** in the vault menu. Under **Protection method**, choose **Independent Tomb key** (recommended) to protect a separate copy of the Tomb key without saving your passphrase, or **Encrypted passphrase** to keep the original method. Both require a key with `hmac-secret`, a FIDO2 PIN and touch.
 
-**Upgrading from an earlier release?** Existing FIDO2 registrations retain an encrypted copy of the passphrase until you upgrade or remove them. Choose **Upgrade FIDO2 security key…** for each affected vault. OctoVault verifies both ways to open the vault before replacing the old registration. See [FIDO2 recovery](docs/recovery.md#fido2-security-keys) for lost devices and key changes.
+You can switch either way by entering the current vault passphrase and device PIN, then touching the key when prompted. Each vault keeps its existing method until the replacement is verified. Package upgrades leave your registrations in place. **Use the recovery passphrase instead** remains available. See [FIDO2 recovery](docs/recovery.md#fido2-security-keys).
 
 **Reuse an existing vault key file** refers to an existing encrypted vault key file or carrier created by Tomb or OctoVault. It does not mean that you already own a YubiKey or an OpenPGP key. Leave it unchecked when creating a new vault using your existing token; OctoVault will create and manage the vault key file for you. When reusing a vault key, OctoVault first checks that it can be decrypted.
 
@@ -166,7 +166,9 @@ To back up files when a Tomb opens, add their usual paths under **Files and fold
 
 To back up selected paths after the Tomb closes, choose **After the linked vault locks**. OctoVault reads what is visible at those paths while the vault is locked and stops the run if it reopens. At a bind-hook location, that can mean the underlying folder. To copy the encrypted Tomb file itself, explicitly choose **Advanced options → Vault backup mode → Closed encrypted container**.
 
-OctoVault stops an affected backup before it changes the vault’s state. If another program opens or closes the Tomb, OctoVault checks periodically and can miss a close and reopen between checks. Applications such as databases may also need an application-consistent export for recovery.
+Restic checks which files changed and reuses its cache. After a successful backup, OctoVault runs `restic forget` with the plan's retention settings if you configured them. Pruning remains a separate operation.
+
+Closing a vault stops only backups that need that vault open. Interrupted scheduled runs can retry when the required state returns and the plan allows it. External Tomb changes are checked periodically, so a quick close and reopen can go undetected. Applications such as databases may also need an application-consistent export for recovery.
 
 Choose **Restore files…** on a backup plan. On another computer, use **Connect existing backup…** with the destination and the saved repository credentials. You can recover directly from the original computer’s dated snapshots without creating a plan.
 

@@ -8,6 +8,8 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [[ $EUID -eq 0 && $# -eq 1 ]] || exit 64
 case "$1" in sleep|shutdown) ;; *) exit 64 ;; esac
 export OV_INTERNAL=1
+unset OV_SYSTEM_SHUTDOWN
+if [[ $1 == shutdown ]]; then export OV_SYSTEM_SHUTDOWN=1; fi
 install -d -m 0700 /run/octovault
 directory=$(mktemp -d /run/octovault/batch-XXXXXXXXXX)
 trap 'rm -rf -- "$directory"' EXIT
@@ -30,7 +32,9 @@ for state in /var/lib/octovault/users/[0-9]*; do
     # two passes may each run a 60-second native hook and a 60-second external
     # hook. Give their worker a corresponding budget and supervise its group.
     budget=$((150 + 300 * selected))
-    timeout --signal=TERM --kill-after=5s "${budget}s" "$worker" "$owner" <<<"$request" &
+    # The worker sends its anonymous counters to stderr. Its response can
+    # contain a private diagnostic path and must stay out of the journal.
+    timeout --signal=TERM --kill-after=5s "${budget}s" "$worker" "$owner" <<<"$request" >/dev/null &
     workers[$owner]=$!
 done
 
@@ -47,7 +51,7 @@ done
 : > "$directory/commit"
 for owner in "${!workers[@]}"; do
     if ! wait "${workers[$owner]}"; then
-        printf 'OctoVault: %s closure was incomplete for account %s. Check the saved diagnostic reports.\n' "$1" "$owner" >&2
+        printf 'OctoVault: %s closure was incomplete. Check the saved diagnostic reports and manually lock any open vaults.\n' "$1" >&2
         failed=1
     fi
 done

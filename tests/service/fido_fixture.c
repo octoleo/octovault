@@ -6,8 +6,14 @@
 #include <fido.h>
 #include <openssl/evp.h>
 #include <string.h>
+#include <unistd.h>
 static int fixture_manifest(fido_dev_info_t *list,size_t max,size_t *n)
-{ (void)list; *n = max ? 1 : 0; return FIDO_OK; }
+{
+    (void)list;
+    if (!getuid() || getuid() != geteuid()) return FIDO_ERR_INTERNAL;
+    *n = max ? 1 : 0;
+    return FIDO_OK;
+}
 static int fixture_open(fido_dev_t *dev,const char *path)
 { (void)dev; (void)path; return FIDO_OK; }
 static int fixture_info(fido_dev_t *dev,fido_cbor_info_t *info)

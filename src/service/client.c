@@ -6,6 +6,30 @@
 #include <unistd.h>
 #include <gio/gunixfdlist.h>
 
+/* Both prompt types use the same fixed messages. Never forward device
+ * paths, hardware responses or arbitrary backend text to a session prompt. */
+const gchar *ov_fido_error_message(const gchar *code)
+{
+    static const struct { const char *code, *message; } errors[] = {
+        { "device_scan_failed", "Could not list FIDO2 devices. Reconnect your key and try again." },
+        { "device_missing", "No FIDO2 device was detected. Connect your security key and try again." },
+        { "device_open_failed", "OctoVault could not open the security key as the vault owner. Check device access and try again." },
+        { "device_info_failed", "OctoVault could not read the security key’s capabilities. Reconnect the key and try again." },
+        { "unsupported_device", "The detected devices do not advertise hmac-secret. Both vault methods need it. Connect a compatible key or use your recovery passphrase." },
+        { "multiple_devices", "More than one compatible key is connected. Leave only the intended key connected and try again." },
+        { "pin_invalid", "The security key PIN is incorrect. Check it before trying again. Repeated failures can block the key." },
+        { "pin_blocked", "The security key PIN is blocked. Use your recovery passphrase. Resetting the key will erase its credentials." },
+        { "pin_not_set", "Set a FIDO2 PIN using your security key manager, then register the key here." },
+        { "wrong_key", "This is not the registered security key. Connect the original key or use your recovery passphrase." },
+        { "invalid_enrollment", "The saved security key registration could not be verified. Use your recovery passphrase." },
+        { "fido2_denied", "The security key did not approve this unlock. Check the key and PIN or use your recovery passphrase." },
+        { "cancelled", "The security key operation was cancelled or timed out. Your vault is unchanged." }
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(errors); i++)
+        if (!g_strcmp0(code, errors[i].code)) return errors[i].message;
+    return NULL;
+}
+
 /* Only user-session hints needed by the user's GnuPG agent cross D-Bus.
  * These values are never installed in the privileged worker environment. */
 static const struct { const gchar *name; const gchar *environment; } session_fields[] = {

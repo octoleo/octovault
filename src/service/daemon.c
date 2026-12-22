@@ -488,7 +488,8 @@ static Job *next_job(guint32 uid)
         if (j->can_share_backup && (!alongside_backup || j->created < alongside_backup->created)) alongside_backup = j;
     }
     if (!next) return NULL;
-    if (next->priority) return running || inventory_running ? NULL : next;
+    if (next->priority)
+        return inventory_running || (running && !g_str_equal(running->op, "backup.run")) ? NULL : next;
     if (!running) return next;
     if (g_str_equal(running->op, "backup.run")) return alongside_backup;
     if (running->can_share_backup && g_str_equal(next->op, "backup.run")) return next;
@@ -704,7 +705,7 @@ static void submit_authorized(Pending *p)
         while (g_hash_table_iter_next(&iter, NULL, &value)) {
             Job *running = value;
             if (running->uid == j->uid && !terminal(running) && running->process &&
-                (running->inventory || g_str_equal(running->op, "backup.run"))) {
+                running->inventory) {
                 running->cancelled = TRUE;
                 stop_process(running);
             }
@@ -876,6 +877,11 @@ static gboolean parse_request(Pending *p)
                             (strcmp(p->secret_field, "fido2_pin") || !json_object_has_member(par, "password"));
                     } else if (p->secret_handle) valid = FALSE;
                     JsonObject *token = app_key_object(par, "fido2");
+                    if (json_object_has_member(par, "fido2_method")) {
+                        const gchar *method = access_string(par, "fido2_method");
+                        valid = valid && !strcmp(name, "vault.update") && token &&
+                            (!strcmp(method, "tomb-key") || !strcmp(method, "passphrase"));
+                    }
                     if (!strcmp(name, "vault.update") && token) {
                         valid = valid && json_object_get_size(token) == 1 &&
                             !g_strcmp0(app_key_string(token, "pin"), "");

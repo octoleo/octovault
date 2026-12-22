@@ -43,10 +43,10 @@ if [[ -n $prior ]]; then
     sudo apt-get install -y "octovault=$prior"
 else
     # Exercise upgrades from the previous stable release, including its existing vault records.
-    prior=1.5.4
+    prior=1.5.5
     case "$VERSION_ID" in
-        24.04) hash=a156130da85eefa80d4ec7c95d438a9313469f80494900ef0b393c01875732be ;;
-        26.04) hash=93d4c03d1d687905d20ebabc50e1a5f4099bb2d0a849d09b10d74dffca3fa0ba ;;
+        24.04) hash=4a4dfc495883d3b27e856d9811d846ce983b7bd77016f3b09cd9269a4d08bc89 ;;
+        26.04) hash=f4e12831b014033c102ad4edc036a97d9ea17018f7e8033bc1bc704abd8b2b60 ;;
     esac
     asset="octovault_${prior}_ubuntu${VERSION_ID}_amd64.deb"
     curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
@@ -68,13 +68,14 @@ sudo modprobe loop
 sudo swapoff -a
 sudo systemctl start octovault.service
 mkdir "$work/backups"
-vault=$(request vault.create "$(jq -cn --arg dir "$work" '{name:"Upgrade.tomb",directory:$dir,size_gb:"0.05",password:"Disposable-CI-passphrase"}')")
+vault=$(request vault.create "$(jq -cn --arg dir "$work" '{name:"Upgrade.tomb",directory:$dir,size_gb:"0.05",password:"Disposable-CI-passphrase",close_on:["sleep","screen-lock"],prompt_after_resume:true,prompt_after_unlock:true}')")
+container=$(jq -er .file <<<"$vault")
 open=$(jq -c '{id,password:"Disposable-CI-passphrase"}' <<<"$vault")
 close=$(jq -c '{id}' <<<"$vault")
 mountpoint=$(request vault.open "$open" | jq -er .mountpoint)
 printf 'OctoVault upgrade recovery test\n' > "$mountpoint/record"
 cp "$mountpoint/record" "$work/before-upgrade"
-request vault.close "$close" >/dev/null
+mountpoint -q "$mountpoint"
 destination=$(request destination.save "$(jq -cn --arg path "$work/backups" '{name:"Upgrade",type:"local",path:$path}')" | jq -er .id)
 repository=$(request repository.create "$(jq -cn --arg dest "$destination" '{name:"Upgrade",destination_id:$dest,path:"repository"}')" | jq -er .id)
 plan=$(request backup.save "$(jq -cn --arg repo "$repository" --arg path "$work/before-upgrade" '{name:"Upgrade",repository_id:$repo,sources:[$path],trigger:"manual"}')" | jq -ec '{id}')
@@ -89,6 +90,17 @@ fi
 test "$(octovault --version)" = "OctoVault $version"
 systemctl is-active --quiet octovault.service
 test -f /usr/share/applications/io.vdm.OctoVault.desktop
+# The upgrade must not masquerade as logout. Exercise the installed
+# pre-sleep service without putting the Actions runner to sleep.
+test -f /run/octovault-reboot-required
+mountpoint -q "$mountpoint"
+cmp "$work/before-upgrade" "$mountpoint/record"
+sudo systemctl start octovault-sleep.service
+if mountpoint -q "$mountpoint"; then echo 'The upgraded vault is still mounted.' >&2; exit 1; fi
+devices=$(sudo losetup -j "$container")
+test -z "$devices"
+request vault.get "$close" | jq -e '.status == "closed" and .prompt_after_resume and .prompt_after_unlock'
+sudo systemctl start octovault-sleep.service
 # Exercise the packaged workers invoked by operation-only requests, using the
 # unchanged records created by the old package. The real PAM integration
 # separately exercises how the daemon issues and verifies these requests.

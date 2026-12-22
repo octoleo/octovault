@@ -12,8 +12,9 @@ source /usr/lib/octovault/priority.sh
 ov_priority_setup "$1"
 ov_priority_enter
 trap 'ov_priority_leave' EXIT
-# Preserve the caller's stdin unchanged for the regular validated backend.
-if ! ov_priority_cancel_plans; then
+# Poweroff stops the whole machine. Other closes use per-Tomb transitions
+# so that an unrelated backup can continue.
+if [[ ${OV_SYSTEM_SHUTDOWN:-0} == 1 ]] && ! ov_priority_cancel_plans; then
     printf '%s\n' '{"ok":false,"error":{"code":"backup_busy","message":"Scheduled backup cancellation did not finish; the vault has not been assumed closed."}}'
     exit 1
 fi

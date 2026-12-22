@@ -36,10 +36,9 @@ ov_priority_blocked() {
             [[ -f "$marker" && ! -L "$marker" ]] || continue
             if read -r pid since origin < "$marker" && [[ $pid =~ ^[0-9]+$ && $since =~ ^[0-9]+$ && ${#since} -le 12 ]] &&
                ((now >= since && now - since < 600)) && kill -0 "$pid" 2>/dev/null; then
-                # The close worker queues this job after confirmed detachment,
-                # just before releasing its priority marker. Wait outside the
-                # backend locks. Machine sleep and shutdown still take priority.
-                if [[ ${1:-} != vault-close || $origin != desktop ]]; then return 0; fi
+                # Wait outside the locks during a desktop close so that a
+                # scheduled job can start as soon as the close completes.
+                if [[ $origin != desktop ]]; then return 0; fi
                 waiting=true
                 continue
             fi

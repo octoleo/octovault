@@ -198,6 +198,15 @@ ov_event_retry_plan() (
     if [[ $marker -ef /proc/self/fd/3 ]]; then rm -f -- "$marker"; fi
 )
 
+ov_event_defer_plan() {
+    # Reuse the scheduled worker's atomic retry record. Retry only when the
+    # required state and the plan's network and power rules allow it.
+    # shellcheck source=lib/octovault/priority.sh
+    source "${BASH_SOURCE[0]%/*}/priority.sh"
+    OV_PRIORITY_STATE=$OV_ROOT ov_priority_defer "$1" "$2" ||
+        ov_progress scheduling 'Could not record a pending backup for retry.'
+}
+
 ov_event_vault_transition() {
     local event=$1 vault=$2 record trigger id records marker state
     case $event in
@@ -214,7 +223,9 @@ ov_event_vault_transition() {
         if [[ -f $marker && ! -L $marker && $(ov_backup_required_vault_state "$record") == "$state" ]]; then
             ov_event_retry_plan "$id" "$record" "$marker" || true
         elif [[ $trigger == "$event" ]]; then
-            ov_event_queue_plan "$id" "$record" || true
+            if ! ov_event_queue_plan "$id" "$record"; then
+                ov_event_defer_plan "$id" "$event"
+            fi
         fi
     done <<<"$records"
 }

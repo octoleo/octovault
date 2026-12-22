@@ -7,6 +7,7 @@ _get_home() { print -r -- "$OV_TOMB_TMP"; }
 _track_stat() { return 0; }
 _restore_stat() { return 0; }
 _update_control_file() { return 0; }
+ov_tomb_action=$1
 touch() {
     [[ -n "$OV_TOMB_ENGINE" && "${@[-1]}" == "$OV_TOMB_ENGINE/.cleanexit" ]] && return 0
     command touch "$@"
@@ -14,6 +15,11 @@ touch() {
 cat() {
     local arg
     for arg in "$@"; do
+        # Native list inspects every visible Tomb, including other owners'.
+        # Reading their optional session metadata is unnecessary for mountpoints.
+        if [[ $ov_tomb_action == list ]]; then
+            case "$arg" in */.last|*/.uid|*/.host|*/.tty) return 1 ;; esac
+        fi
         case "$arg" in
             "$OV_TOMB_ENGINE/.last"|"$OV_TOMB_ENGINE/.uid"|"$OV_TOMB_ENGINE/.host"|"$OV_TOMB_ENGINE/.tty") return 1 ;;
         esac
