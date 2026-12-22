@@ -3,6 +3,42 @@
  */
 #include <fido.h>
 #include <glib.h>
+enum discovery { SCAN_FAILED, EMPTY, OPEN_FAILED, INFO_FAILED, UNSUPPORTED, COMPATIBLE, MULTIPLE };
+static enum discovery device_state;
+static int manifest(fido_dev_info_t *list, size_t max, size_t *n)
+{
+    (void)list;
+    g_assert_cmpuint(max, >=, 2);
+    *n = device_state == EMPTY ? 0 : device_state == MULTIPLE ? 2 : 1;
+    return device_state == SCAN_FAILED ? FIDO_ERR_INTERNAL : FIDO_OK;
+}
+static int device_open(fido_dev_t *d, const char *path)
+{
+    (void)d; (void)path;
+    return device_state == OPEN_FAILED ? FIDO_ERR_INTERNAL : FIDO_OK;
+}
+static int device_info(fido_dev_t *d, fido_cbor_info_t *info)
+{
+    (void)d; (void)info;
+    return device_state == INFO_FAILED ? FIDO_ERR_INTERNAL : FIDO_OK;
+}
+static char **device_extensions(const fido_cbor_info_t *info)
+{
+    (void)info;
+    static char *list[] = { "credProtect", "hmac-secret" };
+    return list;
+}
+static size_t extension_count(const fido_cbor_info_t *info)
+{
+    (void)info;
+    return device_state == UNSUPPORTED ? 1 : 2;
+}
+#define fido_dev_info_manifest manifest
+#define fido_dev_open device_open
+#define fido_dev_get_cbor_info device_info
+#define fido_cbor_info_extensions_ptr device_extensions
+#define fido_cbor_info_extensions_len extension_count
+#define fido_dev_has_pin(d) true
 static int token_create(fido_dev_t *, fido_cred_t *, const char *);
 static int token_assert(fido_dev_t *, fido_assert_t *, const char *);
 #define fido_dev_make_cred token_create
@@ -80,8 +116,29 @@ static void round_trip(void)
     wipe(text, sizeof(text));
 }
 
-/* Fixed 1.5.3 test enrollment, created independently of the reader with
- * the simulated hmac-secret above. No production legacy writer is needed. */
+static void discovery_errors(void)
+{
+    static const char *const expected[] = {
+        "device_scan_failed", "device_missing", "device_open_failed",
+        "device_info_failed", "unsupported_device", NULL, "multiple_devices"
+    };
+    exchanges = 0;
+    for (guint i = 0; i < G_N_ELEMENTS(expected); i++) {
+        device_state = i;
+        fido_dev_t *d = open_device();
+        if (expected[i]) {
+            g_assert_null(d);
+            g_assert_cmpstr(failure_code, ==, expected[i]);
+        } else {
+            g_assert_nonnull(d);
+            fido_dev_close(d);
+            fido_dev_free(&d);
+        }
+    }
+    g_assert_cmpuint(exchanges, ==, 0);
+}
+
+/* Fixed 1.5.3 test enrollment created independently of the reader. */
 static void legacy(void)
 {
     Enrollment e = {0};
@@ -99,10 +156,26 @@ static void legacy(void)
     json_object_unref(json);
     token_result = FIDO_OK;
     flags = 5;
-    g_assert_true(derive(NULL, "123456", &e, key));
+    device_state = COMPATIBLE;
+    fido_dev_t *device = open_device();
+    g_assert_nonnull(device);
+    g_assert_true(derive(device, "123456", &e, key));
+    fido_dev_close(device);
+    fido_dev_free(&device);
     g_assert_true(open_legacy(&e, key, text, &n));
     g_assert_cmpstr((char *)text, ==, "recovery password");
     g_assert_cmpuint(n, ==, strlen("recovery password"));
+    Enrollment copy = {0};
+    g_assert_true(protect_passphrase(&e, key, text, n));
+    json = serialize(&e);
+    g_assert_cmpuint(json_object_get_size(json), ==, 7);
+    g_assert_false(json_object_has_member(json, "password"));
+    g_assert_true(parse_enrollment(json, &copy));
+    json_object_unref(json);
+    wipe(text, sizeof(text));
+    g_assert_true(open_legacy(&copy, key, text, &n));
+    g_assert_cmpstr((char *)text, ==, "recovery password");
+    release(&copy);
     for (guint i = 0; i < 5; i++) {
         unsigned char *changed = i == 0 ? e.tag : i == 1 ? e.ciphertext :
             i == 2 ? e.nonce : i == 3 ? key : (unsigned char *)e.vault_id;
@@ -154,6 +227,7 @@ static void malformed(void)
 }
 
 int main(int argc,char **argv){
-    g_test_init(&argc,&argv,NULL);fido_init(0);(void)open_device;(void)output;(void)wipe_string;
+    g_test_init(&argc,&argv,NULL);fido_init(0);(void)output;(void)wipe_string;
+    g_test_add_func("/fido2/discovery",discovery_errors);
     g_test_add_func("/fido2/round-trip",round_trip);g_test_add_func("/fido2/legacy",legacy);g_test_add_func("/fido2/pin-presence-cancel",pin_presence);g_test_add_func("/fido2/malformed",malformed);return g_test_run();
 }

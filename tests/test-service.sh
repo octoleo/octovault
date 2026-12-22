@@ -108,6 +108,8 @@ jq -e --arg uid "$(id -u)" '.ok and .data.uid == $uid and .data.request.params.s
 stage='delivering isolated vault credentials over an anonymous descriptor'
 for request in '{"op":"vault.update","params":{"id":"sample","password":"fixture-original","fido2":null}}' \
     '{"op":"vault.update","params":{"id":"sample","password":"fixture-original","fido2":{"pin":"fixture-pin"}}}' \
+    '{"op":"vault.update","params":{"id":"sample","password":"fixture-original","fido2_method":"passphrase","fido2":{"pin":"fixture-pin"}}}' \
+    '{"op":"vault.update","params":{"id":"sample","password":"fixture-original","fido2_method":"tomb-key","fido2":{"pin":"fixture-pin"}}}' \
     '{"op":"task.open","params":{"id":"sample","fido2_pin":"fixture-pin","fido2_credential":"key","fido2_generation":"current"}}'; do
     printf '%s\n' "$request" | "$work/cli" --json request - | jq -e '.data.verified == true' >/dev/null
 done
@@ -167,12 +169,13 @@ for _ in {1..40}; do
 done
 jq -e '.state == "cancelled" and .result.error.code == "CANCELLED"' <<<"$result" >/dev/null
 [[ ! -e $work/priority-called ]]
-# A security close takes priority and stops a running upload before it waits for the owner lock.
+# A close takes priority without blindly cancelling a different backup.
 stage='prioritizing vault locking over a running backup'
 id=$(submit '{"op":"backup.run","params":{}}')
 timeout 10 "$work/cli" --json vault close --id x | jq -e '.ok and .data.request.op == "vault.close"' >/dev/null
 [[ $(cat "$work/priority-called") == "$(id -u)" ]]
-job get "$id" | jq -e '.state == "cancelled"' >/dev/null
+job get "$id" | jq -e '.state == "running"' >/dev/null
+job cancel "$id" | jq -e '.cancelled' >/dev/null
 # A long backup and a full operation queue must not hide saved inventory.
 # Hold all four inventory workers to exercise their independent capacity bound.
 stage='reading inventory while the ordinary operation queue is full'

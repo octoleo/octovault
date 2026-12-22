@@ -249,11 +249,14 @@ int main(void)
     Job *later_login = g_hash_table_lookup(jobs, ids[28]);
     CHECK(g_str_equal(closing->state, "queued") && g_str_equal(later_login->state, "queued"), "priority close waits for active unlock and blocks later login");
     release("release-unlock");
-    CHECK(wait_marker("close-started"), "priority close runs after unlock and cancelled backup");
-    CHECK(g_str_equal(((Job *)g_hash_table_lookup(jobs, ids[23]))->state, "cancelled"), "priority close cancelled the backup");
+    CHECK(wait_marker("close-started"), "priority close runs after unlock while the independent backup continues");
+    CHECK(g_str_equal(((Job *)g_hash_table_lookup(jobs, ids[23]))->state, "running"), "closing a vault must not cancel an unrelated backup");
     CHECK(!marker("vault.update") && g_str_equal(later_login->state, "queued"), "settings changes and later login wait for close");
     release("release-close");
-    CHECK(wait_finished(closing, 5) && wait_finished(later_login, 5) && marker("vault.update"), "queued operations resume after locking");
+    CHECK(wait_finished(closing, 5) && wait_finished(later_login, 5), "queued login resumes after locking");
+    CHECK(!marker("vault.update"), "settings still wait for the independent backup");
+    release("release-backup");
+    CHECK(wait_finished(g_hash_table_lookup(jobs, ids[23]), 5) && wait_marker("vault.update"), "settings resume after backup");
     g_print("Inventory queue regression passed: bounded readers, concurrent backup and unlock, and priority close ordering.\n");
 done:
     g_free(rejected);

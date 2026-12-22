@@ -4,6 +4,15 @@ set -e
 #DEBHELPER#
 
 if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+    # Replacing the executable invalidates the running desktop observer.
+    # Stopping it here would trigger logout policies. /run clears on reboot.
+    if [ "$1" = configure ] && [ -n "${2:-}" ]; then
+        touch /run/octovault-reboot-required
+        if [ -x /usr/share/update-notifier/notify-reboot-required ]; then
+            /usr/share/update-notifier/notify-reboot-required || true
+        fi
+        echo 'Restart your computer to finish updating OctoVault. Desktop automation may be unavailable until then.' >&2
+    fi
     case "$1" in
         configure|abort-upgrade|abort-remove|abort-deconfigure)
             systemctl daemon-reload || true

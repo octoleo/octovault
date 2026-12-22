@@ -535,13 +535,26 @@ ov_vault_managed_key_directory() {
     printf '%s\n' "$directory/$id"
 }
 
-# A loop association is intentionally conservative: even a partially mounted
-# container must not be backed up as a stable closed file.
+# Tomb sees mounted vaults. A partially detached container can retain its
+# loop device, and an empty association lookup alone cannot prove closure.
+# Return 0 for attached, 1 for detached and 2 for inconsistent or unknown.
 ov_vault_attached() {
-    local file loops
-    file=$(ov_vault_backing "$1")
+    local file loops engine='' public path
+    file=$(ov_vault_backing "$1") || return 2
+    [[ $file == /* ]] || return 2
     loops=$(losetup --noheadings --output NAME --associated "$file" 2>/dev/null) || return 2
-    [[ -n $loops ]]
+    [[ -z $loops ]] || return 0
+    public=$(ov_vault_field "$1" mountpoint) || return 2
+    [[ $public == /* ]] || return 2
+    if [[ -n $(ov_vault_field "$1" id) ]]; then
+        engine=$(ov_vault_engine_mount "$1") || return 2
+    fi
+    for path in "$engine" "$public"; do
+        [[ -n $path ]] || continue
+        if findmnt -rn --mountpoint "$path" >/dev/null 2>&1; then return 2
+        elif [[ $? != 1 ]]; then return 2; fi
+    done
+    return 1
 }
 
 # Unknown kernel state is never equivalent to a safely closed container.
@@ -556,9 +569,10 @@ ov_vault_require_closed() {
 }
 
 ov_vault_is_open() {
-    local record=$1 file mountpoint source device loops loop
+    local record=$1 file mountpoint=${2:-} source device loops loop
     file=$(ov_vault_backing "$record")
-    mountpoint=$(ov_vault_active_mount "$record")
+    # A native inventory may already have identified the private mount.
+    [[ -n $mountpoint ]] || mountpoint=$(ov_vault_active_mount "$record")
     [[ -n $mountpoint && -n $file ]] || return 1
     source=$(findmnt -rn --mountpoint "$mountpoint" --output SOURCE 2>/dev/null) || return 1
     source=${source%%\[*}
@@ -952,39 +966,45 @@ ov_vault_fido_exchange() {
     ov_vault_temporary
     ov_secret_empty_fd
     OV_FIDO_FD=$OV_SECRET_FD; unset OV_SECRET_FD
-    # The helper runs as the owner. Its only secret input is the token PIN.
-    # The result on stdout goes directly into an unlinked tmpfs descriptor.
+    # Only explicit passphrase enrollment supplies the verified passphrase
+    # to the owner helper. Its output goes to an unlinked tmpfs descriptor.
     if ! printf '%s\n%s\n' "$OV_PARAMS" "$record" |
          jq -cs --arg action "$action" 'if $action=="enroll" then {id:.[1].id,pin:.[0].fido2.pin}
+            elif $action=="enroll-passphrase" then {id:.[1].id,pin:.[0].fido2.pin,password:.[0].password}
             else {id:.[1].id,enrollment:(.[1].fido2 | del(.key)),pin:.[0].fido2_pin} end' |
          ov_vault_fido_helper "$action" 2>"$OV_VAULT_TEMP_DIR/fido-result" |
          head -c 4097 >"/proc/self/fd/$OV_FIDO_FD"; then
         ov_vault_finish_fido
         code=$(jq -er '.error' "$OV_VAULT_TEMP_DIR/fido-result" 2>/dev/null) || code=authentication_failed
         case $code in
-            pin_invalid|pin_blocked|pin_not_set|wrong_key|multiple_devices|device_missing|unsupported_device|cancelled) ;;
+            device_scan_failed) ov_fail "$code" 'Could not list FIDO2 devices. Reconnect the security key and try again.' ;;
+            device_missing) ov_fail "$code" 'No FIDO2 device was detected. Connect the security key and try again.' ;;
+            device_open_failed) ov_fail "$code" 'Could not open the device as the vault owner. Check device access and retry.' ;;
+            device_info_failed) ov_fail "$code" 'Could not read security key capabilities. Reconnect the key and retry.' ;;
+            unsupported_device) ov_fail "$code" 'The detected devices do not advertise hmac-secret. Both vault methods require it.' ;;
+            pin_invalid|pin_blocked|pin_not_set|wrong_key|multiple_devices|invalid_enrollment|cancelled) ;;
             *) code=authentication_failed ;;
         esac
         ov_fail "$code" 'Vault security key authorization did not complete. Check the device, PIN and touch request, or use the Tomb passphrase.'
     fi
     size=$(stat -Lc %s "/proc/self/fd/$OV_FIDO_FD")
-    if [[ $action == enroll ]] || jq -e '.fido2.version==2' >/dev/null <<< "$record"; then
+    if [[ $action == enroll ]] || { [[ $action == open ]] && jq -e '.fido2.version==2' >/dev/null <<< "$record"; }; then
         [[ $size == 64 ]] && LC_ALL=C grep -aEq '^[0-9a-f]{64}$' "/proc/self/fd/$OV_FIDO_FD" ||
             ov_fail authentication_failed 'The security key returned an invalid result.'
     elif ((size == 0 || size > 4096)); then
-        ov_fail authentication_failed 'The legacy security key returned an invalid result.'
+        ov_fail authentication_failed 'The security key returned an invalid passphrase result.'
     fi
     unset OV_PARAMS
     OV_PARAMS='{}'
 }
 
-# Tomb's passwd changes the protection on a key file without changing the
-# underlying key. Keep the human-protected file untouched. Only the service
-# can supply the second encrypted key record, never a client.
+# Only the service can create a registration. Verify both the recovery key
+# and the requested replacement before atomically switching the saved record.
 ov_vault_fido_enroll() {
-    local record=$1 policy metadata generation
+    local record=$1 policy metadata generation method action=enroll
     local -a swap_args=()
-    jq -e 'keys | all(.[]; IN("id","password","fido2","fido2_generation"))' <<< "$OV_PARAMS" >/dev/null &&
+    jq -e '(keys | all(.[]; IN("id","password","fido2","fido2_generation","fido2_method"))) and
+        ((has("fido2_method")|not) or (.fido2_method | IN("tomb-key","passphrase")))' <<< "$OV_PARAMS" >/dev/null &&
         jq -e '.fido2 | type=="object" and keys==["pin"] and (.pin|type=="string" and length>0 and utf8bytelength<=63)' \
             <<< "$OV_PARAMS" >/dev/null || ov_fail invalid_fido2_update 'Supply the current Tomb passphrase and security key PIN in a separate enrollment request.'
     if jq -e 'has("fido2_generation")' <<< "$OV_PARAMS" >/dev/null; then
@@ -992,28 +1012,40 @@ ov_vault_fido_enroll() {
         [[ $(ov_param fido2_generation) == "$generation" ]] ||
             ov_fail fido2_changed 'The security key enrollment has changed. Reopen the vault menu.'
     fi
+    method=$(ov_param fido2_method tomb-key)
+    if [[ $method == passphrase ]]; then action=enroll-passphrase; fi
     policy=$(ov_vault_field "$record" swap_policy)
     ov_vault_secure_swap "$policy" swap_args
     if [[ $policy == ignore ]]; then swap_args=(--ignore-swap); fi
     ov_vault_verify_recovery_passphrase "$record"
     ov_progress enrollment 'Touch the security key when it flashes to register and verify this vault.' 35
-    ov_vault_fido_exchange "$record" enroll
+    ov_vault_fido_exchange "$record" "$action"
     metadata="$OV_VAULT_TEMP_DIR/fido-result"
-    jq -e --arg id "$(ov_vault_field "$record" id)" '.enrollment |
-        type=="object" and keys==["credential","salt","vault_id","version"] and .version==2 and .vault_id==$id' \
+    jq -es --arg id "$(ov_vault_field "$record" id)" --arg method "$method" '
+        length==1 and (.[0].enrollment | type=="object" and .vault_id==$id and
+        (if $method=="passphrase" then .version==1 and
+            keys==["ciphertext","credential","nonce","salt","tag","vault_id","version"]
+         else .version==2 and keys==["credential","salt","vault_id","version"] end))' \
         "$metadata" >/dev/null || ov_fail invalid_fido2 'The security key registration could not be verified.'
-    OV_VAULT_OLD_PASSWORD=$OV_VAULT_PASSWORD
-    unset OV_VAULT_PASSWORD
-    OV_OLD_KEY_PATH=$OV_VAULT_MATERIALIZED_KEY; export OV_OLD_KEY_PATH
-    ov_vault_tomb passwd -k "$OV_VAULT_MATERIALIZED_KEY" "${swap_args[@]}" ||
-        ov_fail key_failed 'Tomb could not create a separate security key copy. The previous settings remain unchanged.'
-    unset OV_VAULT_OLD_PASSWORD
-    ov_progress verification 'Checking the security key copy against the vault.' 80
+    if [[ $method == tomb-key ]]; then
+        OV_VAULT_OLD_PASSWORD=$OV_VAULT_PASSWORD
+        unset OV_VAULT_PASSWORD
+        OV_OLD_KEY_PATH=$OV_VAULT_MATERIALIZED_KEY; export OV_OLD_KEY_PATH
+        ov_vault_tomb passwd -k "$OV_VAULT_MATERIALIZED_KEY" "${swap_args[@]}" ||
+            ov_fail key_failed 'Tomb could not create a separate security key copy. The previous settings remain unchanged.'
+        unset OV_VAULT_OLD_PASSWORD
+    else
+        unset OV_VAULT_PASSWORD
+    fi
+    ov_progress verification 'Checking the new security key registration against the vault.' 80
     ov_vault_verify_materialized_key "$record" "$OV_VAULT_MATERIALIZED_KEY"
     ov_vault_finish_fido
-    record=$(jq --arg generation "$(ov_new_id)" --slurpfile metadata "$metadata" \
-        --rawfile key <(base64 -w0 -- "$OV_VAULT_MATERIALIZED_KEY") \
-        '.fido2_generation=$generation | .fido2=($metadata[0].enrollment + {key:$key})' <<< "$record")
+    generation=$(ov_new_id)
+    record=$(jq --arg generation "$generation" --slurpfile metadata "$metadata" \
+        '.fido2_generation=$generation | .fido2=$metadata[0].enrollment' <<< "$record")
+    if [[ $method == tomb-key ]]; then
+        record=$(jq --rawfile key <(base64 -w0 -- "$OV_VAULT_MATERIALIZED_KEY") '.fido2.key=$key' <<< "$record")
+    fi
     ov_vault_validate_record "$record"
     ov_save vaults "$(ov_vault_field "$record" id)" "$record"
     ov_ok "$(ov_vault_status "$record")"

@@ -6,6 +6,7 @@
 #include <json-glib/json-glib.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define SERVICE "io.vdm.OctoVault1"
@@ -28,6 +29,7 @@ static gboolean idle_pending;
 static gchar *login_session_path, *bound_graphical_path, *display_user_path;
 static gboolean session_known, desktop_active, logind_locked = TRUE, screensaver_locked;
 static gboolean login_offered, was_locked, unlock_due, resume_pending, preparing_transition;
+static gboolean retry_screen_lock;
 static gboolean session_state_active, gnome_expected, gnome_ready = TRUE, screen_check_pending;
 static gchar *gnome_owner;
 static gchar offer_nonce[33];
@@ -54,20 +56,57 @@ typedef struct {
     guint64 desktop_generation;
 } EventJob;
 
-static void notify_failure(const gchar *event) {
+static gboolean observer_replaced(void) {
+    struct stat running, installed;
+    return stat("/proc/self/exe", &running) == 0 && stat("/usr/bin/octovault-session", &installed) == 0 &&
+        (running.st_dev != installed.st_dev || running.st_ino != installed.st_ino);
+}
+
+typedef struct {
+    gchar code[48];
+    gint64 when;
+    guint64 generation;
+} DesktopNotice;
+static DesktopNotice lock_notice, offer_notice;
+
+static void notify_failure(EventJob *job, const gchar *code) {
+    const gchar *event = job->event;
+    gboolean protection = g_str_equal(event, "screen-lock") || g_str_equal(event, "logout");
+    gboolean replaced = g_str_equal(code, "AUTH_DENIED") && observer_replaced();
+    if (g_str_equal(event, "idle")) return;
+    /* A fresh lock must always be reported, even if the preceding wake also
+     * failed. Overlapping unlock/resume offers can share one warning. */
+    DesktopNotice *notice = protection ? &lock_notice : &offer_notice;
+    gint64 now = g_get_monotonic_time();
+    if (g_str_equal(notice->code, code) && (protection ? notice->generation == job->desktop_generation :
+        (replaced || now - notice->when < 60 * G_TIME_SPAN_SECOND))) return;
+    g_strlcpy(notice->code, code, sizeof(notice->code));
+    notice->when = now;
+    notice->generation = job->desktop_generation;
+
+    const gchar *action;
+    if (protection) action = g_str_equal(event, "logout") ?
+        "Automatic locking at sign-out was not confirmed." : "Automatic locking when the screen locked was not confirmed.";
+    else if (g_str_equal(event, "login")) action = "Could not offer to unlock vaults at sign-in.";
+    else if (g_str_equal(event, "screen-unlock")) action = "Could not offer to reopen vaults after screen unlock.";
+    else if (g_str_equal(event, "resume")) action = "Could not offer to reopen vaults after waking.";
+    else if (g_str_equal(event, "sleep")) action = "Could not report sleep to OctoVault. The system checks vaults separately.";
+    else if (g_str_equal(event, "shutdown")) action = "Could not report shutdown to OctoVault.";
+    else if (g_str_equal(event, "drive")) action = "Could not process the drive connection.";
+    else action = "Could not process the security token connection.";
+    g_autofree gchar *body = g_strconcat(action,
+        protection ? " Check and manually lock any open vaults." : "",
+        replaced ? " Desktop automation is unavailable after the update. Restart your computer." :
+        protection ? "" : " Open OctoVault to review the event and retry manually.", NULL);
     GVariantBuilder hints;
     const gchar *actions[] = { NULL };
-    gchar *body;
-    if (g_str_equal(event, "idle")) return;
-    body = g_strdup_printf("The %s operation did not complete. Open OctoVault to inspect the current vault and backup status.", event);
     g_variant_builder_init(&hints, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(1));
+    g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(protection ? 2 : 1));
     g_dbus_connection_call(session_bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
         "org.freedesktop.Notifications", "Notify",
         g_variant_new("(susss^asa{sv}i)", "OctoVault", 0u, "io.vdm.OctoVault",
                       "OctoVault needs attention", body, actions, &hints, 10000),
         NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, NULL, NULL);
-    g_free(body);
 }
 
 static void release_inhibitor(void) {
@@ -217,20 +256,28 @@ static void receive_offers(EventJob *job, JsonObject *payload) {
         retry_event(job->event, job->uuid, job->desktop_generation);
 }
 
-static void failed_event(EventJob *job, JsonObject *result) {
+static void failed_event(EventJob *job, const gchar *code) {
+    static const gchar *const temporary[] = {
+        "AUTH_SESSION_UNAVAILABLE", "AUTH_REVOKED", "AUTH_SERVICE_UNAVAILABLE", "EVENT_RETRY",
+        "EVENT_FAILED", "CANCELLED", "SERVICE_UNAVAILABLE", NULL
+    };
+    gboolean retry = g_strv_contains(temporary, code);
+    if (!retry && !g_str_equal(code, "AUTH_DENIED") && !g_str_equal(code, "EVENT_ACTION_REQUIRED"))
+        code = "EVENT_ERROR";
+    g_message("Desktop operation failed event=%s code=%s", job->event, code);
     if (unlock_event(job->event)) {
         if (job->desktop_generation != desktop_generation || exiting) return;
-        JsonNode *problem = result ? json_object_get_member(result, "error") : NULL;
-        const gchar *code = problem && JSON_NODE_HOLDS_OBJECT(problem) ?
-            json_object_get_string_member_with_default(json_node_get_object(problem), "code", "") : "";
-        if (g_str_equal(code, "AUTH_SESSION_UNAVAILABLE") || g_str_equal(code, "AUTH_REVOKED") ||
-            g_str_equal(code, "AUTH_SERVICE_UNAVAILABLE") || g_str_equal(code, "EVENT_RETRY") ||
-            g_str_equal(code, "EVENT_FAILED") || g_str_equal(code, "CANCELLED")) {
+        if (retry) {
             retry_event(job->event, job->uuid, job->desktop_generation);
             return;
         }
+    } else if (g_str_equal(job->event, "screen-lock") && job->desktop_generation == desktop_generation &&
+               (logind_locked || screensaver_locked) && !exiting && retry) {
+        /* Reconcile on the next desktop state refresh, only while locked.
+         * Never replay a missed lock after the owner has returned. */
+        retry_screen_lock = TRUE;
     }
-    notify_failure(job->event);
+    notify_failure(job, code);
 }
 
 static void poll_finished(GObject *source, GAsyncResult *async, gpointer data) {
@@ -239,7 +286,8 @@ static void poll_finished(GObject *source, GAsyncResult *async, gpointer data) {
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), async, &error);
     gboolean finished = FALSE;
     gboolean idle = g_str_equal(job->event, "idle");
-    gboolean keep_tracking = idle || (unlock_event(job->event) && job->desktop_generation == desktop_generation);
+    gboolean keep_tracking = idle || g_str_equal(job->event, "screen-lock") ||
+        (unlock_event(job->event) && job->desktop_generation == desktop_generation);
     if (reply) {
         const gchar *document;
         JsonParser *parser = json_parser_new();
@@ -252,7 +300,11 @@ static void poll_finished(GObject *source, GAsyncResult *async, gpointer data) {
                 const gchar *state = json_object_get_string_member_with_default(object, "state", "");
                 JsonNode *result_node = json_object_get_member(object, "result");
                 JsonObject *result = result_node && JSON_NODE_HOLDS_OBJECT(result_node) ? json_node_get_object(result_node) : NULL;
-                if (g_str_equal(state, "failed") || g_str_equal(state, "cancelled")) failed_event(job, result);
+                if (g_str_equal(state, "failed") || g_str_equal(state, "cancelled")) {
+                    JsonNode *problem = result ? json_object_get_member(result, "error") : NULL;
+                    failed_event(job, problem && JSON_NODE_HOLDS_OBJECT(problem) ?
+                        json_object_get_string_member_with_default(json_node_get_object(problem), "code", "") : "");
+                }
                 if (g_str_equal(state, "succeeded") && result && unlock_event(job->event)) {
                     JsonNode *payload = json_object_get_member(result, "data");
                     if (payload && JSON_NODE_HOLDS_OBJECT(payload)) receive_offers(job, json_node_get_object(payload));
@@ -265,13 +317,13 @@ static void poll_finished(GObject *source, GAsyncResult *async, gpointer data) {
         }
         g_object_unref(parser); g_variant_unref(reply);
     } else {
-        g_warning("Could not obtain OctoVault event status: %s", error->message);
+        g_warning("Could not obtain OctoVault event status for %s.", job->event);
         /* A status timeout does not cancel the job whose ID we already have. */
         finished = !(keep_tracking && (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
             g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY) ||
             g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMEOUT) ||
             g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMED_OUT)));
-        if (finished) retry_event(job->event, job->uuid, job->desktop_generation);
+        if (finished) failed_event(job, "SERVICE_UNAVAILABLE");
         g_error_free(error);
     }
     /* Keep known discovery/idle jobs through slow backups: forgetting them can
@@ -296,9 +348,8 @@ static void event_submitted(GObject *source, GAsyncResult *async, gpointer data)
     GError *error = NULL;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), async, &error);
     if (!reply) {
-        g_warning("OctoVault event %s was not accepted: %s", job->event, error->message);
-        if (unlock_event(job->event)) retry_event(job->event, job->uuid, job->desktop_generation);
-        else notify_failure(job->event);
+        g_warning("OctoVault event %s was not accepted.", job->event);
+        failed_event(job, "SERVICE_UNAVAILABLE");
         g_error_free(error); event_job_free(job); return;
     }
     g_variant_get(reply, "(s)", &job->id);
@@ -443,6 +494,7 @@ static void invalidate_offers(void) {
     while (!carry_login && g_hash_table_iter_next(&iter, NULL, &value))
         carry_login = g_str_equal(((UnlockOffer *)value)->event, "login");
     pending_login_events = 0;
+    retry_screen_lock = FALSE;
     desktop_generation++;
     g_hash_table_remove_all(pending_unlock_ids);
     g_hash_table_remove_all(finished_unlock_keys);
@@ -455,8 +507,12 @@ static void invalidate_offers(void) {
 
 static void desktop_state_changed(void) {
     gboolean locked = logind_locked || screensaver_locked;
+    if (!locked) retry_screen_lock = FALSE;
     if (locked && !was_locked && login_offered) {
         invalidate_offers();
+        submit_event("screen-lock", NULL, 0, FALSE, FALSE);
+    } else if (retry_screen_lock && session_known && !preparing_transition && !exiting) {
+        retry_screen_lock = FALSE;
         submit_event("screen-lock", NULL, 0, FALSE, FALSE);
     }
     if (was_locked && !locked && login_offered) unlock_due = TRUE;

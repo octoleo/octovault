@@ -11,7 +11,7 @@ G_DEBUG=fatal-criticals "$work/test-fido2"
 cc -std=c11 -Wall -Wextra -Werror "${flags[@]}" src/service/fido2.c -o "$work/fido2" "${libs[@]}"
 # Both operations require root-created anonymous pipes. The former public
 # enrollment mode and any attempt to write a secret directly to disk fail.
-for action in enroll open; do
+for action in enroll enroll-passphrase open; do
     if printf '%s' '{}' | "$work/fido2" "$action" > "$work/result"; then exit 1; fi
     [[ ! -s "$work/result" ]]
     if printf '%s' '{}' | "$work/fido2" "$action" "$(id -u)" > "$work/result"; then exit 1; fi
@@ -32,6 +32,14 @@ if (( EUID == 0 )); then
         "$work/fixture" enroll "$owner" 2>"$work/status" | sha256sum)
     jq -e 'keys == ["enrollment"] and (.enrollment | .version==2 and .vault_id=="example" and
         keys==["credential","salt","vault_id","version"])' "$work/status" >/dev/null
+    recovered=$(jq -c '. + {id:"example",pin:"123456"}' "$work/status" |
+        "$work/fixture" open "$owner" | sha256sum)
+    [[ $recovered == "$digest" ]]
+    digest=$(printf '%s' '{"id":"example","pin":"123456","password":"fixture recovery"}' |
+        "$work/fixture" enroll-passphrase "$owner" 2>"$work/status" | sha256sum)
+    [[ $digest == "$(printf '%s' 'fixture recovery' | sha256sum)" ]]
+    jq -e 'keys == ["enrollment"] and (.enrollment | .version==1 and .vault_id=="example" and
+        keys==["ciphertext","credential","nonce","salt","tag","vault_id","version"])' "$work/status" >/dev/null
     recovered=$(jq -c '. + {id:"example",pin:"123456"}' "$work/status" |
         "$work/fixture" open "$owner" | sha256sum)
     [[ $recovered == "$digest" ]]

@@ -331,31 +331,9 @@ ov_init() {
     install -d -m 0700 /run/octovault
     export OV_UID OV_USER OV_HOME OV_ROOT
 }
-# An unrelated user's backup can continue throughout a power transition.
-# Establish this under operation.lock so a concurrent edit cannot add a rule
-# between checking it and finishing the guard. Release before falling back to
-# the standard backup-then-operation lock order for any affected owner.
-ov_event_lock_unaffected_owner() {
-    local event=$1 file unaffected=true
-    exec {OV_LOCK_FD}>"$OV_ROOT/operation.lock" || return 1
-    if flock -x -w 300 "$OV_LOCK_FD"; then
-        for file in "$OV_ROOT/vaults/"*.json; do
-            [[ -e $file || -L $file ]] || continue
-            if [[ ! -f $file || -L $file ]] || ! jq -e --arg event "$event" \
-                'type == "object" and .schema_version == 1 and ((.close_on // ["shutdown"]) |
-                 type == "array" and index($event) == null)' "$file" >/dev/null 2>&1; then
-                unaffected=false; break
-            fi
-        done
-        [[ $unaffected == false ]] || return 0
-    fi
-    exec {OV_LOCK_FD}>&-
-    unset OV_LOCK_FD
-    return 1
-}
 # shellcheck disable=SC2034 # Busy state is consumed by the sourced vault adapter.
 ov_operation_lock() {
-    local operation=$1 transition_fd path
+    local operation=$1
     OV_VAULT_INVENTORY_BUSY=false
     case "$operation" in
         destination.list|repository.list|repository.check|backup.list|system.secure-swap-status|system.secure-swap-enable|system.secure-swap-undo) return ;;
@@ -366,33 +344,20 @@ ov_operation_lock() {
     # guard holds the operation locks while applying the saved close policy.
     case "$operation" in
         event.session.sleep|event.session.shutdown) return ;;
-        event.handle.sleep|event.handle.shutdown)
-            if ov_event_lock_unaffected_owner "${operation##*.}"; then return; fi ;;
     esac
 
-    # Backups and vault opens can overlap. Configuration changes take both
-    # locks, backup first, so a waiting writer never blocks a vault unlock.
+    # Backups and vault operations can overlap. Configuration changes take both
+    # locks. The per-Tomb resource lock stops only a conflicting reader.
     case "$operation" in
-        vault.list|vault.get|vault.auth-check|vault.open|event.session.login|event.session.screen-unlock|event.session.resume|event.session.drive|event.session.token|event.session.idle) ;;
+        vault.list|vault.get|vault.auth-check|vault.open|vault.close|event.handle.sleep|event.handle.shutdown|event.session.screen-lock|event.session.logout|event.session.login|event.session.screen-unlock|event.session.resume|event.session.drive|event.session.token|event.session.idle) ;;
         *)
             exec {OV_BACKUP_LOCK_FD}>"$OV_ROOT/backup.lock"
-            if [[ $operation == vault.close ]] && ! flock -n "$OV_BACKUP_LOCK_FD"; then
-                # A standalone backup can already hold backup.lock and the
-                # linked vault lock. Notify its monitor before waiting on it.
-                ov_validate_close_request
-                ov_load vaults "$(ov_require id)"
-                ov_scope_require_record "$OV_RECORD"
-                path=$(ov_resource_lock_path "$(jq -er '.file' <<< "$OV_RECORD")") ||
-                    ov_fail unavailable 'Cannot identify the vault container.'
-                ov_resource_announce "$path" closed
-            fi
             if [[ $operation == event.handle.timer ]]; then
                 # systemd can cancel queued plans on shutdown or priority close.
                 flock "$OV_BACKUP_LOCK_FD" || ov_fail busy 'Backup queue unavailable.'
             else
                 flock -w 300 "$OV_BACKUP_LOCK_FD" || ov_fail busy 'Another backup or configuration change is running.'
             fi
-            if [[ -n ${transition_fd:-} ]]; then exec {transition_fd}>&-; fi
             if [[ $operation == backup.run || $operation == event.handle.timer ]]; then
                 return 0
             fi

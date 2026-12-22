@@ -297,9 +297,28 @@ static void vault_enrollment_options(void)
     g_assert_cmpstr(string_field(object_field(params, "fido2"), "pin"), ==, "test-pin");
     g_assert_false(json_object_has_member(params, "fido2_pin"));
     g_assert_cmpstr(ov_action_for("vault.update", params), ==, "fido");
+    g_assert_false(json_object_has_member(params, "fido2_method"));
     clear_command_secrets(object_field(params, "fido2"));
     g_assert_cmpstr(string_field(object_field(params, "fido2"), "pin"), ==, "");
     json_object_remove_member(params, "fido2");
+    json_object_set_string_member(params, "fido2_method", "passphrase");
+    vault_update_options(params, TRUE, &error);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&error);
+    const char *methods[] = { "passphrase", "tomb-key" };
+    for (guint i = 0; i < G_N_ELEMENTS(methods); i++) {
+        json_object_set_string_member(params, "fido2_method", methods[i]);
+        json_object_set_string_member(params, "fido2_pin", "test-pin");
+        vault_update_options(params, FALSE, &error);
+        g_assert_no_error(error);
+        g_assert_cmpstr(string_field(params, "fido2_method"), ==, methods[i]);
+        g_assert_cmpstr(string_field(params, "password"), ==, "test-secret");
+        g_assert_cmpstr(string_field(object_field(params, "fido2"), "pin"), ==, "test-pin");
+        g_assert_cmpstr(ov_action_for("vault.update", params), ==, "fido");
+        clear_command_secrets(object_field(params, "fido2"));
+        json_object_remove_member(params, "fido2");
+    }
+    json_object_remove_member(params, "fido2_method");
     vault_update_options(params, TRUE, &error);
     g_assert_no_error(error);
     g_assert_true(JSON_NODE_HOLDS_NULL(json_object_get_member(params, "fido2")));

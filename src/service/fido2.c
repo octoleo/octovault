@@ -1,4 +1,4 @@
-/* FIDO2 hmac-secret for the separate Tomb key. SPDX-License-Identifier: Apache-2.0 */
+/* FIDO2 hmac-secret for a Tomb key or passphrase. SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include <fido.h>
 #include <fido/err.h>
@@ -44,14 +44,14 @@ static gboolean decode(JsonObject *o,const char *name,unsigned char **bytes,size
     gboolean ok=n>=min&&n<=max&&!strcmp(canonical,s);g_free(canonical);if(!ok){g_free(p);return FALSE;}*bytes=p;*length=n;return TRUE;
 }
 static gboolean decode_fixed(JsonObject *o,const char *name,unsigned char *out,size_t length){unsigned char *p=NULL;size_t n=0;if(!decode(o,name,&p,&n,length,length))return FALSE;memcpy(out,p,n);g_free(p);return TRUE;}
-/* Version 1 is read-only until the owner replaces their enrollment. In
- * version 2 the worker retains the encrypted Tomb key and only supplies
+/* The saved format selects the unlock path. Both require the same hardware.
+ * For version 2 the worker retains the encrypted Tomb key and only supplies
  * public credential metadata to this unprivileged device helper. */
 static gboolean parse_enrollment(JsonObject *o, Enrollment *e)
 {
     JsonNode *v = json_object_get_member(o, "version");
     const char *id = string_member(o, "vault_id");
-    if (!v || json_node_get_value_type(v) != G_TYPE_INT64 || !valid_id(id)) return FALSE;
+    if (!v || !JSON_NODE_HOLDS_VALUE(v) || json_node_get_value_type(v) != G_TYPE_INT64 || !valid_id(id)) return FALSE;
     gint64 version = json_node_get_int(v);
     if ((version != 1 && version != 2) || json_object_get_size(o) != (version == 1 ? 7u : 4u))
         return FALSE;
@@ -75,10 +75,15 @@ static void add_bytes(JsonObject *o,const char *name,const void *bytes,size_t n)
 static JsonObject *serialize(const Enrollment *e)
 {
     JsonObject *o = json_object_new();
-    json_object_set_int_member(o, "version", 2);
+    json_object_set_int_member(o, "version", e->version);
     json_object_set_string_member(o, "vault_id", e->vault_id);
     add_bytes(o, "credential", e->credential, e->credential_len);
     add_bytes(o, "salt", e->salt, sizeof(e->salt));
+    if (e->version == 1) {
+        add_bytes(o, "nonce", e->nonce, sizeof(e->nonce));
+        add_bytes(o, "tag", e->tag, sizeof(e->tag));
+        add_bytes(o, "ciphertext", e->ciphertext, e->ciphertext_len);
+    }
     return o;
 }
 static gboolean fido_error(int rc){switch(rc){
@@ -88,19 +93,71 @@ case FIDO_ERR_PIN_NOT_SET:return fail("pin_not_set","Set a FIDO2 PIN on your sec
 case FIDO_ERR_ACTION_TIMEOUT:case FIDO_ERR_USER_ACTION_TIMEOUT:case FIDO_ERR_KEEPALIVE_CANCEL:return fail("cancelled","The security key operation was cancelled or timed out. Retry or use your recovery passphrase.");
 case FIDO_ERR_NO_CREDENTIALS:return fail("wrong_key","This security key does not contain this vault credential. Connect the registered key or use your recovery passphrase.");
 default:return fail("fido2_failed","The security key could not complete the operation. Check its connection or use your recovery passphrase.");}}
-static fido_dev_t *open_device(void){
-fido_dev_info_t *list=fido_dev_info_new(16);size_t count=0;fido_dev_t *selected=NULL;guint compatible=0;
-if(!list||fido_dev_info_manifest(list,16,&count)!=FIDO_OK){fail("device_missing","No FIDO2 security key could be found. Connect your key and try again.");goto done;}
-for(size_t i=0;i<count;i++){
-const fido_dev_info_t *info=fido_dev_info_ptr(list,i);fido_dev_t *d=fido_dev_new();fido_cbor_info_t *ci=fido_cbor_info_new();
-if(!d||!ci){fido_dev_free(&d);fido_cbor_info_free(&ci);continue;}fido_dev_set_timeout(d,5000);gboolean supported=FALSE;
-if(fido_dev_open(d,fido_dev_info_path(info))==FIDO_OK&&fido_dev_get_cbor_info(d,ci)==FIDO_OK){char **ext=fido_cbor_info_extensions_ptr(ci);for(size_t j=0;j<fido_cbor_info_extensions_len(ci);j++)if(!strcmp(ext[j],"hmac-secret"))supported=TRUE;}
-fido_cbor_info_free(&ci);if(supported){compatible++;if(!selected){selected=d;continue;}}fido_dev_close(d);fido_dev_free(&d);
-}
-if(compatible>1){fido_dev_close(selected);fido_dev_free(&selected);fail("multiple_devices","Connect only the security key you want to use, then try again.");}
-else if(!selected)fail("unsupported_device","No connected key supports FIDO2 hmac-secret. OpenPGP-only and U2F-only keys cannot use this option.");
-else if(!fido_dev_has_pin(selected)){fido_dev_close(selected);fido_dev_free(&selected);fail("pin_not_set","Set a FIDO2 PIN on your security key before adding it to OctoVault.");}
-done:if(list)fido_dev_info_free(&list,16);if(selected)fido_dev_set_timeout(selected,45000);return selected;
+static fido_dev_t *open_device(void)
+{
+    fido_dev_info_t *list = fido_dev_info_new(16);
+    fido_dev_t *selected = NULL;
+    size_t count = 0;
+    gboolean inaccessible = FALSE, unreadable = FALSE;
+    if (!list || fido_dev_info_manifest(list, 16, &count) != FIDO_OK) {
+        fail("device_scan_failed", "Unable to list FIDO2 devices.");
+        goto done;
+    }
+    if (!count) {
+        fail("device_missing", "No FIDO2 device was detected.");
+        goto done;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const fido_dev_info_t *info = fido_dev_info_ptr(list, i);
+        fido_dev_t *d = fido_dev_new();
+        fido_cbor_info_t *ci = fido_cbor_info_new();
+        if (!info || !d || !ci) {
+            fido_dev_free(&d);
+            fido_cbor_info_free(&ci);
+            fail("device_scan_failed", "Unable to inspect FIDO2 devices.");
+            goto reject;
+        }
+        fido_dev_set_timeout(d, 5000);
+        if (fido_dev_open(d, fido_dev_info_path(info)) != FIDO_OK) {
+            inaccessible = TRUE;
+            fido_dev_free(&d);
+            fido_cbor_info_free(&ci);
+            continue;
+        }
+        gboolean supported = FALSE;
+        if (fido_dev_get_cbor_info(d, ci) != FIDO_OK) unreadable = TRUE;
+        else {
+            char **extensions = fido_cbor_info_extensions_ptr(ci);
+            for (size_t j = 0; j < fido_cbor_info_extensions_len(ci); j++)
+                if (!strcmp(extensions[j], "hmac-secret")) supported = TRUE;
+        }
+        fido_cbor_info_free(&ci);
+        if (supported && !selected) {
+            selected = d;
+            continue;
+        }
+        fido_dev_close(d);
+        fido_dev_free(&d);
+        if (supported) {
+            fail("multiple_devices", "Connect only the security key you want to use, then try again.");
+            goto reject;
+        }
+    }
+    /* Only a successful capabilities query can establish missing support. */
+    if (!selected) {
+        if (unreadable) fail("device_info_failed", "Could not read the security key capabilities.");
+        else if (inaccessible) fail("device_open_failed", "Could not open the security key as the vault owner.");
+        else fail("unsupported_device", "No connected key advertises FIDO2 hmac-secret.");
+    } else if (!fido_dev_has_pin(selected)) {
+        fail("pin_not_set", "Set a FIDO2 PIN on your security key before adding it to OctoVault.");
+        goto reject;
+    } else fido_dev_set_timeout(selected, 45000);
+    goto done;
+reject:
+    if (selected) { fido_dev_close(selected); fido_dev_free(&selected); }
+done:
+    if (list) fido_dev_info_free(&list, 16);
+    return selected;
 }
 static gboolean create_credential(fido_dev_t *d,const char *pin,Enrollment *e){
 fido_cred_t *c=fido_cred_new();unsigned char challenge[32],user[32];int rc=FIDO_ERR_INTERNAL;gboolean ok=FALSE;
@@ -171,8 +228,7 @@ done:
     return ok;
 }
 
-/* Preserve access to existing registrations without creating new copies of
- * personal passphrases. Never release unauthenticated plaintext. */
+/* Preserve the original v1 format. Never release unauthenticated plaintext. */
 static gboolean open_legacy(Enrollment *e, const unsigned char key[32], unsigned char *password, size_t *length)
 {
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
@@ -195,6 +251,28 @@ static gboolean open_legacy(Enrollment *e, const unsigned char key[32], unsigned
 done:
     if (!ok) wipe(password, PASSWORD_LIMIT + 1);
     EVP_CIPHER_CTX_free(c);
+    return ok;
+}
+
+/* Only the explicit passphrase method creates a v1 envelope. Its original
+ * vault binding, key derivation and encoding must also work with 1.5.3. */
+static gboolean protect_passphrase(Enrollment *e, const unsigned char key[32],
+                                  const unsigned char *password, size_t length)
+{
+    if (e->version != 1 || !length || length > PASSWORD_LIMIT ||
+        RAND_bytes(e->nonce, sizeof(e->nonce)) != 1) return FALSE;
+    g_autofree char *aad = g_strconcat(LEGACY_DOMAIN, ":", e->vault_id, NULL);
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    int n = 0, total = 0;
+    gboolean ok = ctx &&
+        EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, key, e->nonce) == 1 &&
+        EVP_EncryptUpdate(ctx, NULL, &n, (const unsigned char *)aad, strlen(aad)) == 1 &&
+        EVP_EncryptUpdate(ctx, e->ciphertext, &total, password, length) == 1 &&
+        EVP_EncryptFinal_ex(ctx, e->ciphertext + total, &n) == 1 &&
+        (size_t)(total + n) == length &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, sizeof(e->tag), e->tag) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    if (ok) e->ciphertext_len = length;
     return ok;
 }
 
@@ -274,7 +352,8 @@ int main(int argc, char **argv)
     struct rlimit limit = {0,0};
     if (setrlimit(RLIMIT_CORE, &limit) != 0 || prctl(PR_SET_DUMPABLE, 0) != 0) return 1;
     if (argc != 3) return 2;
-    gboolean enrolling = !strcmp(argv[1], "enroll");
+    gboolean wrapping = !strcmp(argv[1], "enroll-passphrase");
+    gboolean enrolling = wrapping || !strcmp(argv[1], "enroll");
     if (!enrolling && strcmp(argv[1], "open")) return 2;
     struct sigaction sig = {.sa_handler = interrupt_io};
     sigemptyset(&sig.sa_mask);
@@ -302,7 +381,7 @@ int main(int argc, char **argv)
     }
     request = json_node_get_object(json_parser_get_root(parser));
     const char *supplied = string_member(request, "pin"), *id = string_member(request, "id");
-    if (!valid_id(id) || json_object_get_size(request) != (enrolling ? 2u : 3u)) {
+    if (!valid_id(id) || json_object_get_size(request) != (enrolling && !wrapping ? 2u : 3u)) {
         fail("invalid_request", "The FIDO2 request is invalid."); goto done;
     }
     if (!supplied || !*supplied || strlen(supplied) >= sizeof(pin)) {
@@ -310,8 +389,16 @@ int main(int argc, char **argv)
     }
     memcpy(pin, supplied, strlen(supplied));
     if (enrolling) {
-        e.version = 2;
+        e.version = wrapping ? 1 : 2;
         e.vault_id = g_strdup(id);
+        if (wrapping) {
+            const char *original = string_member(request, "password");
+            if (!original || !*original || strlen(original) > PASSWORD_LIMIT || strpbrk(original, "\r\n")) {
+                fail("invalid_request", "A valid vault passphrase is required."); goto done;
+            }
+            password_len = strlen(original);
+            memcpy(password, original, password_len);
+        }
         if (RAND_bytes(e.salt, sizeof(e.salt)) != 1) goto done;
     } else {
         JsonNode *n = json_object_get_member(request, "enrollment");
@@ -325,15 +412,31 @@ int main(int argc, char **argv)
     if (interrupted) goto done;
     fido_init(0);
     device = open_device();
+    /* A just-connected key can appear before owner permissions are ready.
+     * Retry discovery once, never a PIN, touch or credential operation. */
+    if (!device && !interrupted && (!strcmp(failure_code, "device_missing") ||
+        !strcmp(failure_code, "device_open_failed") || !strcmp(failure_code, "device_info_failed"))) {
+        g_usleep(250000);
+        if (!interrupted) device = open_device();
+    }
     if (!device || interrupted || (enrolling && !create_credential(device, pin, &e)) ||
         interrupted || !derive(device, pin, &e, key) || interrupted) goto done;
     if (e.version == 2) {
         password_len = tomb_secret(key, password);
-    } else if (!open_legacy(&e, key, password, &password_len)) {
-        fail("invalid_enrollment", "The security key could not decrypt this enrollment."); goto done;
+    } else {
+        if (wrapping) {
+            if (!protect_passphrase(&e, key, password, password_len)) goto done;
+            wipe(password, sizeof(password));
+        }
+        /* Always return the decrypted result, so enrollment verifies the
+         * actual protected copy against the vault before publishing it. */
+        if (!open_legacy(&e, key, password, &password_len)) {
+            fail("invalid_enrollment", "The security key could not decrypt this enrollment."); goto done;
+        }
     }
     /* stdout is exclusively the anonymous secret pipe, even during setup.
-     * Only public registration metadata and errors go to the status file. */
+     * Only registration metadata, encrypted data and safe errors go to the
+     * worker's private status file. */
     if (!interrupted && enrolling) {
         JsonObject *result = json_object_new();
         json_object_set_object_member(result, "enrollment", serialize(&e));

@@ -149,6 +149,8 @@ expect_contention() {
 
 hold_worker restic backup.run '{"id":"independent"}'
 login_and_unlock
+request vault.close '{"id":"desktop"}' | jq -e '.ok and .data.status=="closed"' >/dev/null
+kill -0 "$worker"
 expect_contention backup.save '{"id":"independent","name":"changed"}'
 jq -e '.name=="independent"' "$work/state/plans/independent.json" >/dev/null
 finish_worker '.ok and .data.status=="success"'

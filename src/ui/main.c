@@ -180,7 +180,6 @@ static void update_form_visibility(GObject *object,GParamSpec *pspec,gpointer da
 static void clear_shared_unlock(App *app);
 static gboolean prepare_token_open(Form *form,JsonObject *params);
 static const char *vault_fido_generation(JsonObject *record);
-static const char *fido_error_message(const char *code);
 static JsonObject *registered_vault(App *app,const char *id);
 static gboolean has_fido(JsonObject *record);
 static gboolean same_vault_key(JsonObject *a,JsonObject *b);
@@ -1215,12 +1214,10 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
     char *remote=g_dbus_error_get_remote_error(error);
     const char *code=*str(failure,"code")?str(failure,"code"):remote?remote:"";
     const char *message=access_error_message(code);
-    if(!message&&(!strcmp(o->op,"vault.update")||!strcmp(o->op,"vault.open"))&&
-       (!strcmp(code,"pin_invalid")||!strcmp(code,"pin_blocked")||!strcmp(code,"pin_not_set")||
-        !strcmp(code,"wrong_key")||!strcmp(code,"multiple_devices")||!strcmp(code,"unsupported_device")||
-        !strcmp(code,"device_missing")||!strcmp(code,"invalid_enrollment"))){
+    const char *key_error=ov_fido_error_message(code);
+    if(!message&&key_error&&(!strcmp(o->op,"vault.update")||!strcmp(o->op,"vault.open"))){
       g_clear_error(&error);
-      g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_FAILED,fido_error_message(code));
+      g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_FAILED,key_error);
     }
     if(message){
       g_clear_error(&error);g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_PERMISSION_DENIED,message);
@@ -1592,7 +1589,10 @@ static const Spec vault_settings[]={
 static const Spec vault_open[]={
  VAULT_SWAP_PROMPT,
  S("password","Key _passphrase","password",NULL,"Enter the passphrase for this vault, then press Enter to unlock.",FALSE),S("_fido_pin","Security key _PIN","password",NULL,"Connect your FIDO2 key. After Unlock, touch it when it flashes.",FALSE),S("_use_passphrase","Use the recovery _passphrase instead","boolean",NULL,NULL,FALSE),S("_unlock_shared","Also unlock other vaults using this _key","boolean",NULL,"Uses this entry for the named vaults during this unlock sequence only.",FALSE),S("_unlock_remaining","Use this passphrase for the _remaining vaults","boolean",NULL,"Select only when those vaults use the same passphrase. A failed unlock returns to its own prompt.",FALSE),END};
-static const Spec fido_enroll[]={S("password","Current vault _passphrase","password",NULL,"This passphrase remains your recovery method if the security key is unavailable.",TRUE),S("_fido_pin","FIDO2 security key _PIN","password",NULL,"Connect a key supporting hmac-secret, enter its existing FIDO2 PIN, then touch when prompted. This does not change your SSH credentials.",TRUE),END};
+static const Spec fido_enroll[]={
+ S("fido2_method","Protection _method","choice","tomb-key|passphrase","Independent Tomb key keeps a separate key without saving your passphrase. Encrypted passphrase stores a hardware-protected copy of your passphrase and requires registration again after a passphrase change.",TRUE),
+ S("password","Current vault _passphrase","password",NULL,"Your original key and passphrase remain available for recovery.",TRUE),
+ S("_fido_pin","FIDO2 security key _PIN","password",NULL,"Both methods require hmac-secret. Enter the device PIN and touch the key whenever it flashes.",TRUE),END};
 static const Spec fido_remove[]={S("password","Original Tomb key _passphrase","password",NULL,
   "OctoVault verifies this passphrase against the vault’s Tomb key before removing the registration.",TRUE),END};
 static const Spec vault_close[]={S("force","_Force close busy applications","boolean",NULL,"May discard unsaved work. Leave disabled for a graceful lock.",FALSE),END};
@@ -1685,11 +1685,17 @@ static void set_nested(JsonObject *record,const char *key,JsonNode *value){
   set_nested(json_object_get_object_member(record,parent),dot+1,value);g_free(parent);
 }
 static gboolean advanced_field(const char*operation,const char*key);
+static gboolean vault_automation_field(const char *key)
+{
+  return !strcmp(key,"open_on") || !strcmp(key,"drive_uuid") || !strcmp(key,"close_on") ||
+         !strcmp(key,"close_apps") || !strcmp(key,"force_close") ||
+         !strcmp(key,"prompt_after_unlock") || !strcmp(key,"prompt_after_resume");
+}
 static const char *selected_value(Form *form,const char *key){
   for(guint i=0;i<form->fields->len;i++){
     Field*f=g_ptr_array_index(form->fields,i);
     if(!strcmp(f->spec->key,key)&&GTK_IS_DROP_DOWN(f->widget)){
-      if(strcmp(form->operation,"backup.save")&&form->advanced&&!gtk_check_button_get_active(form->advanced)&&advanced_field(form->operation,key)){
+      if(strcmp(form->operation,"backup.save")&&!vault_automation_field(key)&&form->advanced&&!gtk_check_button_get_active(form->advanced)&&advanced_field(form->operation,key)){
         JsonNode*n=lookup(form->original,key);if(n&&JSON_NODE_HOLDS_VALUE(n)&&json_node_get_value_type(n)==G_TYPE_STRING)return json_node_get_string(n);
         return f->values->len?g_ptr_array_index(f->values,0):"";
       }
@@ -1720,8 +1726,6 @@ static GtkCheckButton *flag_button(Field *field, const char *name)
 }
 static gboolean form_closes_on(Form *form, const char *event)
 {
-  if (form->advanced && !gtk_check_button_get_active(form->advanced))
-    return string_array_has(lookup(form->original, "close_on"), event);
   Field *field = find_field(form, "close_on");
   GtkCheckButton *button = field ? flag_button(field, event) : NULL;
   return button && gtk_check_button_get_active(button);
@@ -2103,6 +2107,8 @@ static char *choice_label(const char *s){
   return humanize(s);
 }
 static char *field_choice_label(const Spec *spec, const char *option){
+  if(!strcmp(spec->key,"fido2_method"))
+    return g_strdup(!strcmp(option,"tomb-key")?"Independent Tomb key (recommended)":"Encrypted passphrase");
   if(!strcmp(spec->key,"vault_mode")&&!strcmp(option,"none"))return g_strdup("Selected files");
   if(!strcmp(spec->key,"auth")&&!strcmp(option,"token"))return g_strdup("OpenPGP security key");
   return choice_label(option);
@@ -2286,8 +2292,10 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
       }else json_node_free(n);
       g_free(value);continue;
     }
-    /* Collapsing Advanced options is only a display change for a backup plan. */
-    if(!gtk_widget_get_visible(field->row)&&!(backup_plan&&field->context_visible)){
+    /* Keep edited automation choices when the section is folded. An option
+     * made inapplicable by its parent control still follows the rules below. */
+    gboolean keep_choice = backup_plan || (g_str_has_prefix(f->operation,"vault.") && vault_automation_field(s->key));
+    if(!gtk_widget_get_visible(field->row)&&!(keep_choice&&field->context_visible)){
       json_node_free(n);
       if (backup_plan&&!strcmp(s->key,"vault_id"))
         json_object_set_string_member(params,"vault_id","");
@@ -2537,6 +2545,7 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
     f->advanced=GTK_CHECK_BUTTON(gtk_check_button_new_with_mnemonic("_Advanced options"));
     gtk_widget_set_tooltip_text(GTK_WIDGET(f->advanced),!strcmp(operation,"backup.save")?
       "Show or hide optional settings. Your choices are kept.":
+      g_str_has_prefix(operation,"vault.") ? "Show or hide advanced options. Your automation choices are kept." :
       "Show optional technical settings. Basic mode uses defaults for new items and keeps saved settings when editing.");
     gtk_box_append(header,GTK_WIDGET(f->advanced));g_signal_connect(f->advanced,"notify::active",G_CALLBACK(update_form_visibility),f);
   }
@@ -2612,8 +2621,10 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
     append_text(content,"Removal deletes the current security key enrollment and its protected copy. Your Tomb key file and passphrase will still open the vault. Earlier backups may retain the old enrollment.",NULL);
   }
   else if(!strcmp(operation,"ui.fido-enroll")){
-    if(legacy_fido(record))append_text(content,"This vault still has an encrypted copy of your passphrase. Upgrading replaces it only after verifying the new security key. Earlier backups may retain the old enrollment.",NULL);
-    append_text(content,"Protect a separate copy of your Tomb key with FIDO2. Your original key and passphrase continue to work. Touch the security key each time it flashes.",NULL);
+    if(has_fido(record)){
+      append_text(content,legacy_fido(record)?"Current method · Encrypted passphrase":"Current method · Independent Tomb key","heading");
+      append_text(content,"Choose a new method or register another device. OctoVault replaces the current registration only after checking the new one against this vault. Earlier backups may retain the previous registration.",NULL);
+    }
   }
   else if(!strcmp(operation,"vault.passwd"))append_text(content,"Changing the passphrase protects this key file again. Earlier copies still work with their old passphrase. Use Replace key if a copy may have been compromised. Vaults sharing this key file will need the new passphrase.",NULL);
   else if(!strcmp(operation,"vault.setkey"))append_text(content,"This replaces the key that opens this vault and removes its FIDO2 enrollment. Save the new key securely. Enroll your security key again after the change.",NULL);
@@ -3193,7 +3204,7 @@ static void show_record(App *app, JsonObject *record, gint collection, GtkBox *g
       if(opened)gtk_widget_set_tooltip_text(protect,"Protect a folder or file…");
     }
     add_menu_action(menu,app,"Details","vault.get",record);add_menu_action(menu,app,"Vault settings…","vault.update",record);
-    if(!openpgp_auth(str(record,"auth")))add_menu_action(menu,app,legacy_fido(record)?"Upgrade FIDO2 security key…":has_fido(record)?"Replace FIDO2 security key…":"Add FIDO2 security key…","ui.fido-enroll",record);
+    if(!openpgp_auth(str(record,"auth")))add_menu_action(menu,app,has_fido(record)?"Change FIDO2 security key…":"Add FIDO2 security key…","ui.fido-enroll",record);
     if(has_fido(record))add_menu_action(menu,app,"Remove FIDO2 security key…","ui.fido-remove",record);
     GtkWidget*rename=action_button(app,"Change Tomb Name…","vault.rename",record,"flat");
     gtk_widget_set_sensitive(rename,!strcmp(str(record,"status"),"closed")||!strcmp(str(record,"status"),"incomplete"));
@@ -3500,6 +3511,14 @@ static void update_jobs_visibility(GListModel *rows, guint position, guint remov
   gtk_widget_set_visible(scroll,g_list_model_get_n_items(rows)>0);
 }
 
+static void append_reboot_notice(GtkBox *parent)
+{
+  if(!g_file_test("/run/octovault-reboot-required",G_FILE_TEST_IS_REGULAR))return;
+  GtkWidget *banner=adw_banner_new("Restart your computer to finish updating OctoVault. Desktop automation may be unavailable until then.");
+  adw_banner_set_revealed(ADW_BANNER(banner),TRUE);
+  gtk_box_append(parent,banner);
+}
+
 static void activate(GApplication*application,gpointer data){
   App*app=data;
   if(app->window){gtk_window_present(app->window);return;}
@@ -3526,6 +3545,7 @@ static void activate(GApplication*application,gpointer data){
   gtk_stack_add_named(app->pages,GTK_WIDGET(locked),"locked");
   gtk_widget_add_css_class(GTK_WIDGET(locked),"ov-gate");
   gtk_box_append(locked,adw_header_bar_new());
+  append_reboot_notice(locked);
   GtkBox *gate=GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL,14));
   gtk_widget_set_vexpand(GTK_WIDGET(gate),TRUE);
   gtk_widget_set_valign(GTK_WIDGET(gate),GTK_ALIGN_CENTER);
@@ -3602,6 +3622,7 @@ static void activate(GApplication*application,gpointer data){
   adw_overlay_split_view_set_content(app->split,GTK_WIDGET(root));
   AdwHeaderBar *header=ADW_HEADER_BAR(adw_header_bar_new());
   gtk_box_append(root,GTK_WIDGET(header));
+  append_reboot_notice(root);
   GtkWidget *toggle=gtk_toggle_button_new();
   gtk_button_set_icon_name(GTK_BUTTON(toggle),"sidebar-show-symbolic");
   gtk_widget_set_tooltip_text(toggle,"Toggle sidebar");
@@ -3895,7 +3916,7 @@ static void smoke_vault_creation(Form*f){
   gtk_editable_set_text(GTK_EDITABLE(find_field(f,"_confirm_password")->widget),"does-not-match");gboolean accepted=TRUE;JsonObject*params=form_parameters(f,&accepted);g_assert_false(accepted);json_object_unref(params);
   gtk_editable_set_text(GTK_EDITABLE(find_field(f,"_confirm_password")->widget),"smoke-test-only");
   gtk_check_button_set_active(f->advanced,TRUE);gtk_drop_down_set_selected(GTK_DROP_DOWN(find_field(f,"open_on")->widget),1);gtk_check_button_set_active(GTK_CHECK_BUTTON(find_field(f,"force_close")->widget),TRUE);gtk_check_button_set_active(f->advanced,FALSE);
-  params=form_parameters(f,&accepted);g_assert_true(accepted);g_assert_cmpstr(str(params,"open_on"),==,"login");g_assert_false(boolean(params,"force_close"));g_assert_true(string_array_has(json_object_get_member(params,"close_on"),"shutdown"));json_object_unref(params);
+  params=form_parameters(f,&accepted);g_assert_true(accepted);g_assert_cmpstr(str(params,"open_on"),==,"manual");g_assert_true(boolean(params,"force_close"));g_assert_true(string_array_has(json_object_get_member(params,"close_on"),"shutdown"));json_object_unref(params);
   gtk_spin_button_set_value(GTK_SPIN_BUTTON(find_field(f,"size_gb")->widget),0.05);
   params=form_parameters(f,&accepted);g_assert_true(accepted);g_assert_cmpstr(str(params,"size_gb"),==,"0.050");json_object_unref(params);
   clear_form_secrets(f);f->submitted=TRUE;gtk_widget_set_visible(GTK_WIDGET(f->window),FALSE);
