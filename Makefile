@@ -28,13 +28,13 @@ build:
 build/octovaultd: src/service/daemon.c src/service/access.c src/service/access-store.c src/service/access-recovery.c src/service/app-factors.c src/service/app-key.h src/service/standalone.c src/service/client.c src/service/client.h src/service/security-policy.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(CORE_CFLAGS) $(AUTH_CFLAGS) src/service/daemon.c src/service/client.c -o $@ $(LDFLAGS) $(CORE_LIBS) $(AUTH_LIBS)
 
-build/octovault: VERSION src/service/cli.c src/service/client.c src/service/client.h src/service/security-policy.h | build
+build/octovault: VERSION src/service/cli.c src/service/desktop-shortcut.h src/service/client.c src/service/client.h src/service/security-policy.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(CORE_CFLAGS) src/service/cli.c src/service/client.c -o $@ $(LDFLAGS) $(CORE_LIBS)
 
 build/desktop-resources.c: data/ui/desktop.gresource.xml data/ui/lion.png data/ui/common.css data/ui/dark.css data/ui/light.css | build
 	glib-compile-resources --generate-source --sourcedir=data/ui --target=$@ $<
 
-build/octovault-gtk: VERSION build/desktop-resources.c src/ui/presentation.c src/ui/main.c src/ui/activity-view.c src/ui/file-picker.c src/ui/folder-launcher.c src/ui/backup-setup.c src/ui/recovery-browser.c src/ui/unlock-flow.c src/ui/application-security.c src/service/client.c src/service/client.h src/service/security-policy.h | build
+build/octovault-gtk: VERSION build/desktop-resources.c src/ui/presentation.c src/ui/main.c src/ui/vault-shortcuts.c src/ui/key-picker.c src/service/desktop-shortcut.h src/ui/activity-view.c src/ui/file-picker.c src/ui/folder-launcher.c src/ui/backup-setup.c src/ui/recovery-browser.c src/ui/unlock-flow.c src/ui/application-security.c src/service/client.c src/service/client.h src/service/security-policy.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(GUI_CFLAGS) src/ui/main.c src/service/client.c build/desktop-resources.c -o $@ $(LDFLAGS) $(GUI_LIBS)
 
 build/octovault-session: src/session/main.c src/service/client.c src/service/client.h | build
@@ -69,8 +69,8 @@ build/text-carrier: src/service/text-carrier.c | build
 
 lint:
 	@while IFS= read -r -d '' source; do bash -n "$$source" || exit; done < <(find lib scripts tests -type f -name '*.sh' -print0)
-	@for source in lib/octovault/backend lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend; do bash -n "$$source" || exit; done
-	@shellcheck --severity=warning lib/octovault/*.sh lib/octovault/backend lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend scripts/*.sh tests/test-*.sh
+	@for source in lib/octovault/backend lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend lib/octovault/key-devices; do bash -n "$$source" || exit; done
+	@shellcheck --severity=warning lib/octovault/*.sh lib/octovault/backend lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend lib/octovault/key-devices scripts/*.sh tests/test-*.sh
 	@desktop-file-validate data/io.vdm.OctoVault.desktop data/io.vdm.OctoVault.Session.desktop
 	@xmllint --noout data/io.vdm.OctoVault.metainfo.xml data/io.vdm.octovault.policy data/io.vdm.OctoVault1.conf
 	@bash scripts/version.sh --check
@@ -89,7 +89,7 @@ install: all
 	install -m 0755 build/fido2 $(DESTDIR)$(PREFIX)/libexec/octovault/fido2
 	install -m 0755 build/close-window build/app-key build/unlock-prompt build/text-carrier build/tomb-mount build/restore-target $(DESTDIR)$(PREFIX)/libexec/octovault/
 	install -m 0755 lib/octovault/backend $(DESTDIR)$(PREFIX)/libexec/octovault/backend
-	install -m 0755 lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend $(DESTDIR)$(PREFIX)/libexec/octovault/
+	install -m 0755 lib/octovault/run-plan lib/octovault/event-system lib/octovault/secure-swap-boot lib/octovault/priority-backend lib/octovault/key-devices $(DESTDIR)$(PREFIX)/libexec/octovault/
 	install -m 0644 VERSION lib/octovault/*.sh lib/octovault/*.zsh lib/octovault/*.jq lib/octovault/close-apps.py $(DESTDIR)$(PREFIX)/lib/octovault/
 	install -d $(DESTDIR)$(PREFIX)/share/octovault/cloak-ciphers
 	install -m 0644 data/cloak-ciphers/words $(DESTDIR)$(PREFIX)/share/octovault/cloak-ciphers/

@@ -10,6 +10,8 @@ Polkit handles administrator authentication. OctoVault verifies PIN and FIDO2 ch
 
 Ending authorization prevents new protected work. It does not close a mounted vault, erase decryption keys already in use, or cancel active jobs. The UI displays vault state separately. Saved vault close policies continue to protect open vaults independently of management authorization.
 
+Connecting a selected device or pressing a shortcut only requests a vault prompt. A device identifier is a presence hint. Opening the vault still requires its configured credentials and any required system authorization. Choosing a shortcut suppresses login prompts for that vault. Anyone who can inspect your GNOME custom shortcuts can still see an OctoVault entry, its key combination and a command containing the vault UUID. The command contains no vault name or credentials.
+
 ## Personal access and execution scope
 
 An administrator can enroll eligible local accounts for personal operations. The root-owned, mode-0600 access policy binds grants to a UID and account name. Personal enrollment is independent of the account's dashboard policy. Revocation prevents future personal backups and ends current personal sessions. Already-running jobs and saved safety-close policies continue.

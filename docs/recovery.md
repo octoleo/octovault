@@ -44,6 +44,8 @@ Older versions displayed “Existing recovery material has been retained” for 
 
 ## FIDO2 security keys
 
+If connecting a key no longer opens a dialog, unlock the vault manually. In **Vault settings… → Advanced options → Offer to unlock**, select the device again. Earlier generic key prompts switch to manual on upgrade. USB FIDO keys without a stable serial number may still work for authentication even when unavailable as a prompt trigger.
+
 FIDO2 unlocking requires a device that advertises the `hmac-secret` extension. Register a dedicated OctoVault credential on the device; an existing SSH credential is not a Tomb decryption key. OpenPGP and FIDO2 are separate methods, and a FIDO-only key cannot pass an OpenPGP detection check.
 
 If the device is missing or has been reset, choose **Use the recovery passphrase instead** in the unlock dialog. Keep the encrypted container, the original Tomb key or carrier and its current passphrase available for recovery. Those three items also let you open the vault on another computer without the old registration.

@@ -14,6 +14,7 @@
 #include <errno.h>
 #include "../service/client.h"
 #include "../service/security-policy.h"
+#include "../service/desktop-shortcut.h"
 
 #define BUS_NAME "io.vdm.OctoVault1"
 #define BUS_PATH "/io/vdm/OctoVault1"
@@ -1267,6 +1268,14 @@ static void operation_done(GObject *source,GAsyncResult *result,gpointer data) {
     render_page(app);
     if(o->collection==0)g_idle_add(drain_unlocks,app);
   }else{
+    if(!strcmp(o->op,"vault.remove")||!strcmp(o->op,"vault.create")||
+       !strcmp(o->op,"vault.import")||!strcmp(o->op,"vault.update")){
+      JsonObject *record=payload&&JSON_NODE_HOLDS_OBJECT(payload)?json_node_get_object(payload):NULL;
+      const char *id=!strcmp(o->op,"vault.remove")?o->record_id:str(record,"id");
+      const char *binding=!strcmp(str(record,"open_on"),"shortcut")?str(record,"shortcut"):NULL;
+      if(!ov_shortcut_apply(id,binding))
+        error_window(app,"Check the keyboard shortcut","The vault change was saved, but GNOME could not update the shortcut. Check Keyboard settings and save the vault settings again.");
+    }
     char *message=!strcmp(o->op,"vault.close")?vault_close_warning_message(payload):NULL;
     const char *notification=message?"Vault locked with a warning":"OctoVault";
     if(!message){
@@ -1538,10 +1547,13 @@ static void diagnostics_window(App *app,JsonNode *node){
 #define S(k,l,t,o,h,r) {k,l,t,o,h,r}
 #define END {NULL,NULL,NULL,NULL,NULL,FALSE}
 #define VAULT_SWAP_SETTING S("swap_policy","When system _swap is active","choice","ask|secure|ignore|disable","Require secure swap to verify this computer before using the vault. Configure system swap in Settings.",FALSE)
+#define VAULT_PROMPT_SETTINGS \
+ S("open_on","_Offer to unlock","choice","login|manual|drive|token|screen-unlock|resume|shortcut","Select one trigger. You can always unlock this vault manually.",FALSE), \
+ S("drive_uuid","Key drive _UUID","text",NULL,"Choose the drive that will trigger an unlock prompt.",TRUE), \
+ S("token_id","_Security key","key-picker",NULL,"This key triggers the prompt. Unlocking still requires the vault’s credentials.",TRUE), \
+ S("shortcut","_Keyboard shortcut","shortcut",NULL,"Press the shortcut anywhere on your unlocked GNOME desktop.",TRUE)
 #define VAULT_LOCK_SETTINGS \
  S("close_on","_Lock automatically","flags","screen-lock|logout|sleep|shutdown",NULL,FALSE), \
- S("prompt_after_unlock","Offer to reopen after _screen unlock","boolean",NULL,"Prompt for this vault once your desktop is unlocked.",FALSE), \
- S("prompt_after_resume","Offer to reopen after _waking from sleep","boolean",NULL,"Prompt for this vault after waking, once your desktop is unlocked.",FALSE), \
  S("close_apps","_Applications to close before locking this vault","flags","firefox|chrome|chromium|ptyxis","Save your work first. This includes windows outside the vault. You may need to quit Firefox manually before the vault can lock.",FALSE), \
  S("force_close","Allow _force closing processes that keep this vault busy","boolean",NULL,"Force closing can discard unsaved work in processes using the vault.",FALSE)
 static const Spec vault_create[]={
@@ -1558,7 +1570,7 @@ static const Spec vault_create[]={
  VAULT_SWAP_SETTING,
  S("password","_Passphrase","password",NULL,"Remember this passphrase for recovery. FIDO2 can protect a separate copy of the Tomb key without saving your passphrase.",TRUE),
  S("_confirm_password","_Confirm passphrase","password",NULL,NULL,TRUE),
- S("open_on","_Offer to unlock","choice","login|manual|drive|token",NULL,FALSE),S("drive_uuid","Key drive _UUID","text",NULL,"Used for drive-triggered unlocking.",FALSE),
+ VAULT_PROMPT_SETTINGS,
  VAULT_LOCK_SETTINGS,END};
 static const Spec vault_import[]={
  S("name","_Display name","text",NULL,"A label shown in OctoVault. This does not rename the existing container or its files.",TRUE),S("file","_Existing encrypted vault","file",NULL,"Choose the existing encrypted vault file to register.",TRUE),
@@ -1566,7 +1578,7 @@ static const Spec vault_import[]={
  S("key_file","_Existing key or carrier","file",NULL,"Select its encrypted key file, image, or text carrier. Importing never generates a replacement key.",TRUE),
  S("recipient","OpenPGP _encryption key","text",NULL,"Software OpenPGP keys and compatible YubiKeys are supported.",FALSE),
  S("cipher_file","Text cipher _file (optional)","file",NULL,"Choose the original cipher for a custom text carrier; otherwise leave blank.",FALSE),
- S("open_on","_Offer to unlock","choice","login|manual|drive|token",NULL,FALSE),S("drive_uuid","Key drive _UUID","text",NULL,"Used for drive-triggered unlocking.",FALSE),
+ VAULT_PROMPT_SETTINGS,
  VAULT_SWAP_SETTING,
  VAULT_LOCK_SETTINGS,
  S("trust_native_hooks","Trust _scripts stored inside this vault","boolean",NULL,"Allows executable hooks from the vault to run as your account. Leave disabled for untrusted imported vaults.",FALSE),END};
@@ -1575,8 +1587,7 @@ static const Spec vault_settings[]={
  S("auth","_Authentication","choice","key|token|gpg|image|text","Select the method used by the existing key or carrier below.",TRUE),
  S("key_file","_Key file or image/text carrier","file",NULL,"Select an existing compatible key. Use Replace key to change the vault's encryption key.",TRUE),
  S("recipient","OpenPGP _recipient","text",NULL,NULL,FALSE),S("cipher_file","Text cipher _file","file",NULL,"Leave blank to use OctoVault's included word-list cipher. Existing text keys need their original cipher.",FALSE),
- S("open_on","_Offer to unlock","choice","login|manual|drive|token",NULL,FALSE),
- S("drive_uuid","Key drive _UUID","text",NULL,NULL,FALSE),
+ VAULT_PROMPT_SETTINGS,
  VAULT_SWAP_SETTING,
  VAULT_LOCK_SETTINGS,
  S("trust_native_hooks","Trust _scripts stored inside this vault","boolean",NULL,"Allows the vault's own executable hooks to run as your account. Enable only for a vault whose scripts you trust.",FALSE),
@@ -1584,6 +1595,7 @@ static const Spec vault_settings[]={
  S("native_scripts.close","Before _closing script","file",NULL,"Choose a script to copy inside this vault. Tomb runs it before unmounting. Clear this field to remove it.",FALSE),
  S("hooks.after_close","After confirmed _lock script","file",NULL,"Runs only after the vault has been verified closed.",FALSE),END};
 #undef VAULT_LOCK_SETTINGS
+#undef VAULT_PROMPT_SETTINGS
 #undef VAULT_SWAP_SETTING
 #define VAULT_SWAP_PROMPT S("swap_policy","System _swap is active","choice","secure|ignore|disable","Require secure swap to check every active area. If verification fails, configure system swap in Settings. Ignoring the check can expose vault data. Disabling swap turns it off for everyone.",TRUE)
 static const Spec vault_open[]={
@@ -1689,7 +1701,7 @@ static gboolean vault_automation_field(const char *key)
 {
   return !strcmp(key,"open_on") || !strcmp(key,"drive_uuid") || !strcmp(key,"close_on") ||
          !strcmp(key,"close_apps") || !strcmp(key,"force_close") ||
-         !strcmp(key,"prompt_after_unlock") || !strcmp(key,"prompt_after_resume");
+         !strcmp(key,"token_id") || !strcmp(key,"shortcut");
 }
 static const char *selected_value(Form *form,const char *key){
   for(guint i=0;i<form->fields->len;i++){
@@ -1708,27 +1720,6 @@ static const char *selected_value(Form *form,const char *key){
 static Field *find_field(Form *form,const char *key){
   for(guint i=0;i<form->fields->len;i++){Field*f=g_ptr_array_index(form->fields,i);if(!strcmp(f->spec->key,key))return f;}
   return NULL;
-}
-static const char *paired_close_event(const char *key)
-{
-  if (!strcmp(key, "prompt_after_unlock")) return "screen-lock";
-  if (!strcmp(key, "prompt_after_resume")) return "sleep";
-  return NULL;
-}
-static GtkCheckButton *flag_button(Field *field, const char *name)
-{
-  GtkWidget *button = gtk_widget_get_first_child(field->widget);
-  for (guint i = 0; i < field->values->len; i++) {
-    if (!strcmp(g_ptr_array_index(field->values, i), name)) return GTK_CHECK_BUTTON(button);
-    button = gtk_widget_get_next_sibling(button);
-  }
-  return NULL;
-}
-static gboolean form_closes_on(Form *form, const char *event)
-{
-  Field *field = find_field(form, "close_on");
-  GtkCheckButton *button = field ? flag_button(field, event) : NULL;
-  return button && gtk_check_button_get_active(button);
 }
 static gboolean advanced_field(const char*operation,const char*key){
   if(!strcmp(operation,"migration.add"))return !strcmp(key,"relative");
@@ -1818,6 +1809,9 @@ static void update_protection_preview(GtkEditable *editable,gpointer data){
   char*message=*path&&*destination?g_strdup_printf("Inside this vault: %s\nWhile unlocked: protected data appears at %s\nWhile locked: %s shows its separate placeholder.",destination,path,path):g_strdup("Choose a folder or file to see where its protected data will appear.");
   gtk_label_set_text(f->location_preview,message);g_free(message);
 }
+#include "vault-shortcuts.c"
+#include "key-picker.c"
+
 static void update_form_visibility(GObject *object,GParamSpec *pspec,gpointer data){
   (void)object;(void)pspec;Form*form=data;
   const char*type=selected_value(form,"type"),*auth=selected_value(form,"auth");
@@ -1851,8 +1845,14 @@ static void update_form_visibility(GObject *object,GParamSpec *pspec,gpointer da
     }
     if(!strcmp(form->operation,"vault.create"))visible=vault_create_field_visible(k,auth,existing);
     if(*format&&!strcmp(k,"cipher_file"))visible=!strcmp(format,"text");
-    const char *close_event = paired_close_event(k);
-    if (close_event) visible = form_closes_on(form, close_event);
+    if (!strcmp(k,"token_id")) visible = !strcmp(open,"token");
+    if (!strcmp(k,"shortcut")) visible = !strcmp(open,"shortcut");
+    if (!strcmp(k,"open_on")) {
+      const char *hint = !strcmp(open,"screen-unlock") ? "Only if OctoVault locked this vault when the screen locked." :
+                         !strcmp(open,"resume") ? "Only if OctoVault locked this vault for sleep. The prompt waits for an unlocked desktop." :
+                         f->spec->hint;
+      gtk_label_set_text(f->hint,hint);
+    }
     if(*open&&!strcmp(k,"drive_uuid"))visible=!strcmp(open,"drive");
     if(!strcmp(form->operation,"backup.save")){
       if(!strcmp(k,"calendar")||!strcmp(k,"_calendar_expression"))visible=!strcmp(trigger,"calendar");
@@ -2107,6 +2107,12 @@ static char *choice_label(const char *s){
   return humanize(s);
 }
 static char *field_choice_label(const Spec *spec, const char *option){
+  if(!strcmp(spec->key,"open_on")){
+    if(!strcmp(option,"resume"))return g_strdup("After waking from sleep");
+    if(!strcmp(option,"screen-unlock"))return g_strdup("After screen unlock");
+    if(!strcmp(option,"shortcut"))return g_strdup("When I press a keyboard shortcut");
+    if(!strcmp(option,"token"))return g_strdup("When the selected security key appears");
+  }
   if(!strcmp(spec->key,"fido2_method"))
     return g_strdup(!strcmp(option,"tomb-key")?"Independent Tomb key (recommended)":"Encrypted passphrase");
   if(!strcmp(spec->key,"vault_mode")&&!strcmp(option,"none"))return g_strdup("Selected files");
@@ -2150,6 +2156,29 @@ static Field *create_field(Form*form,const Spec*spec,JsonObject*record){
       gtk_grid_attach(GTK_GRID(f->widget),button,i%2,i/2,1,1);
       g_ptr_array_add(f->values,g_strdup(options[i]));
     }
+    gtk_box_append(row,f->widget);
+  }else if(!strcmp(kind,"key-picker")){
+    GtkStringList *model=gtk_string_list_new(NULL);
+    f->values=g_ptr_array_new_with_free_func(g_free);
+    gtk_string_list_append(model,"Select a security key…");
+    g_ptr_array_add(f->values,g_strdup(""));
+    if(*initial){
+      g_autofree char *saved=g_strdup_printf("Saved %s …%s",g_str_has_prefix(initial,"pgp-")?"OpenPGP card":"USB key",
+                                             initial+(strlen(initial)>8?strlen(initial)-8:0));
+      gtk_string_list_append(model,saved);
+      g_ptr_array_add(f->values,g_strdup(initial));
+    }
+    f->widget=gtk_drop_down_new(G_LIST_MODEL(model),NULL);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(f->widget),*initial?1:0);
+    gtk_box_append(row,f->widget);
+    f->picker=gtk_button_new_with_label("Detect connected keys…");
+    gtk_widget_set_halign(f->picker,GTK_ALIGN_START);
+    g_signal_connect(f->picker,"clicked",G_CALLBACK(detect_keys),form);
+    gtk_box_append(row,f->picker);
+  }else if(!strcmp(kind,"shortcut")){
+    f->widget=gtk_button_new();
+    show_shortcut(f->widget,initial);
+    g_signal_connect(f->widget,"clicked",G_CALLBACK(record_shortcut),form);
     gtk_box_append(row,f->widget);
   }else if(!strcmp(kind,"choice")||!strcmp(kind,"schedule")||!strcmp(kind,"reference")){
     GtkStringList*model=gtk_string_list_new(NULL);f->values=g_ptr_array_new_with_free_func(g_free);guint selected=0;
@@ -2299,8 +2328,6 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
       json_node_free(n);
       if (backup_plan&&!strcmp(s->key,"vault_id"))
         json_object_set_string_member(params,"vault_id","");
-      else if (!field->context_visible && paired_close_event(s->key))
-        json_object_set_boolean_member(params, s->key, FALSE);
       else if(field->context_visible&&advanced_field(f->operation,s->key))set_nested(params,s->key,hidden_advanced_value(f,s));
       continue;
     }
@@ -2322,6 +2349,7 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
     }else{
       char*value=NULL;
       if(GTK_IS_DROP_DOWN(field->widget)){guint selected=gtk_drop_down_get_selected(GTK_DROP_DOWN(field->widget));value=g_strdup(selected<field->values->len?g_ptr_array_index(field->values,selected):"");}
+      else if(!strcmp(s->kind,"shortcut"))value=g_strdup(g_object_get_data(G_OBJECT(field->widget),"binding"));
       else value=field_text(field);
       if(!*value&&!strcmp(s->key,"mountpoint")){g_free(value);json_node_free(n);continue;}
       if(s->required&&!*value){char*caption=g_strdup(s->label);for(char*p=caption;*p;p++)if(*p=='_')memmove(p,p+1,strlen(p));char*msg=g_strdup_printf("Please complete %s.",caption);gtk_label_set_text(f->error,msg);g_free(msg);g_free(caption);gtk_widget_grab_focus(field->widget);valid=FALSE;wipe(value);g_free(value);json_node_free(n);break;}
@@ -2331,6 +2359,10 @@ static JsonObject *form_parameters(Form*f,gboolean*accepted){
       wipe(value);g_free(value);
     }
     set_nested(params,s->key,n);
+  }
+  if(valid&&!strcmp(str(params,"open_on"),"shortcut")){
+    const char *problem=shortcut_error(str(f->original,"id"),str(params,"shortcut"));
+    if(problem){gtk_label_set_text(f->error,problem);valid=FALSE;}
   }
   if(valid){
     Field*custom_schedule=find_field(f,"_calendar_expression");
@@ -2651,7 +2683,8 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
     column+=span;
     if(column==2){column=0;row++;}
     if(!strcmp(key,"auth"))form_section(field,"Keys and access","dialog-password-symbolic");
-    else if(!strcmp(key,"open_on"))form_section(field,"Automation","alarm-symbolic");
+    else if(!strcmp(key,"open_on"))form_section(field,"Unlocking","changes-allow-symbolic");
+    else if(!strcmp(key,"close_on"))form_section(field,"Automatic locking","changes-prevent-symbolic");
     else if(!strcmp(key,"trust_native_hooks"))form_section(field,"Scripts and trust","utilities-terminal-symbolic");
     else if(!strcmp(key,"trigger"))form_section(field,"Schedule","alarm-symbolic");
     else if(!strcmp(key,"excludes"))form_section(field,"Backup options","preferences-system-symbolic");
@@ -2666,11 +2699,6 @@ static Form *open_form(App*app,const char*operation,const char*title,JsonObject*
   }
   if(!strcmp(operation,"migration.add")){f->location_preview=GTK_LABEL(label("","dim-label"));gtk_label_set_selectable(f->location_preview,TRUE);gtk_box_append(content,GTK_WIDGET(f->location_preview));g_signal_connect(find_field(f,"source")->widget,"changed",G_CALLBACK(update_protection_preview),f);g_signal_connect(find_field(f,"relative")->widget,"changed",G_CALLBACK(update_protection_preview),f);update_protection_preview(GTK_EDITABLE(find_field(f,"source")->widget),f);}
   for(guint i=0;i<f->fields->len;i++){Field*field=g_ptr_array_index(f->fields,i);if(!strcmp(field->spec->key,"_shared_key"))g_signal_connect(field->widget,"notify::selected",G_CALLBACK(shared_key_selected),f);if(!strcmp(field->spec->key,"_use_passphrase"))g_signal_connect(field->widget,"notify::active",G_CALLBACK(update_form_visibility),f);if(GTK_IS_DROP_DOWN(field->widget))g_signal_connect(field->widget,"notify::selected",G_CALLBACK(update_form_visibility),f);if(!strcmp(field->spec->key,"use_existing_key"))g_signal_connect(field->widget,"notify::active",G_CALLBACK(update_form_visibility),f);if(creating&&(!strcmp(field->spec->key,"name")||!strcmp(field->spec->key,"directory")))g_signal_connect(field->widget,"changed",G_CALLBACK(update_location_preview),f);}
-  Field *close_events = find_field(f, "close_on");
-  if (close_events) {
-    for (GtkWidget *button = gtk_widget_get_first_child(close_events->widget); button; button = gtk_widget_get_next_sibling(button))
-      g_signal_connect(button, "notify::active", G_CALLBACK(update_form_visibility), f);
-  }
   update_form_visibility(NULL,NULL,f);
   if(creating)update_location_preview(NULL,f);
   f->error=GTK_LABEL(label("","error"));gtk_box_append(root,GTK_WIDGET(f->error));

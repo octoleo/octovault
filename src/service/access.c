@@ -290,7 +290,7 @@ static void access_error(Pending *p, const gchar *code, const gchar *message)
         /* No worker starts on denial. Keep a timestamped journal entry even
          * for an old observer. Never log caller-supplied strings or paths. */
         static const gchar *const events[] = { "login", "logout", "screen-lock", "screen-unlock",
-            "sleep", "resume", "shutdown", "drive", "token", "idle", NULL };
+            "sleep", "resume", "shutdown", "drive", "token", "shortcut", "idle", NULL };
         g_autoptr(JsonObject) params = access_params(p);
         const gchar *event = access_string(params, "event");
         g_message("Desktop authorization failed event=%s code=%s", g_strv_contains(events, event) ? event : "unknown", code);

@@ -8,17 +8,20 @@
  * Keep their on-disk meaning unchanged across upgrades. */
 static inline gboolean ov_mode_pin(const char *mode)
 {
-    return !g_strcmp0(mode, "pin") || !g_strcmp0(mode, "pin-only") || !g_strcmp0(mode, "pin-key");
+    return !g_strcmp0(mode, "pin") || !g_strcmp0(mode, "pin-only") ||
+        !g_strcmp0(mode, "pin-key") || !g_strcmp0(mode, "admin-pin-key");
 }
 
 static inline gboolean ov_mode_key(const char *mode)
 {
-    return !g_strcmp0(mode, "key") || !g_strcmp0(mode, "key-only") || !g_strcmp0(mode, "pin-key");
+    return !g_strcmp0(mode, "key") || !g_strcmp0(mode, "key-only") ||
+        !g_strcmp0(mode, "pin-key") || !g_strcmp0(mode, "admin-pin-key");
 }
 
 static inline gboolean ov_mode_admin(const char *mode)
 {
-    return !g_strcmp0(mode, "admin") || !g_strcmp0(mode, "pin") || !g_strcmp0(mode, "key");
+    return !g_strcmp0(mode, "admin") || !g_strcmp0(mode, "pin") ||
+        !g_strcmp0(mode, "key") || !g_strcmp0(mode, "admin-pin-key");
 }
 
 static inline gboolean ov_mode_valid(const char *mode)

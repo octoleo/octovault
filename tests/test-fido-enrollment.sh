@@ -97,7 +97,7 @@ cp "$WORK/tomb.key" "$WORK/original.key"
     cmp "$WORK/tomb.key" "$WORK/original.key"
 )
 ov_vault_update >/dev/null
-jq -e '.fido2.version==2 and .prompt_after_unlock and .prompt_after_resume and
+jq -e '.fido2.version==2 and .open_on=="login" and (has("prompt_after_unlock") or has("prompt_after_resume") | not) and
     (.fido2|keys==["credential","key","salt","vault_id","version"])' <<< "$SAVED" >/dev/null
 V2=$SAVED
 cmp "$WORK/tomb.key" "$WORK/original.key"
@@ -124,7 +124,7 @@ cmp "$WORK/saved.json" "$WORK/before-switch.json"
     ov_vault_tomb() { exit 1; }
     ov_vault_update >/dev/null
     jq -e --arg g "$old_generation" '.fido2.version==1 and (.fido2 | has("key")|not) and
-        .fido2_generation!=$g and .prompt_after_unlock and .prompt_after_resume' <<<"$SAVED" >/dev/null
+        .fido2_generation!=$g and .open_on=="login"' <<<"$SAVED" >/dev/null
     cmp "$WORK/tomb.key" "$WORK/original.key"
 )
 SAVED=$(<"$WORK/saved.json")

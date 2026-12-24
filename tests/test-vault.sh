@@ -84,7 +84,34 @@ test_validation() {
     ln -s source "$OV_HOME/link"
     assert_fails ov_vault_user_path "$OV_HOME/link"
     printf 'ok - decimal sizes and safe paths\n'
+    test_unlock_policy
 }
+
+test_unlock_policy() (
+    local OV_ROOT="$WORK/policies" OV_PARAMS OV_RECORD record
+    mkdir -p "$OV_ROOT"
+    OV_PARAMS=$(jq -cn --arg home "$OV_HOME" '{name:"Vault",file:($home+"/test.tomb"),key_file:($home+"/test.key"),
+        close_on:["screen-lock","sleep","shutdown"],open_on:"shortcut",shortcut:"<Control><Alt>v"}')
+    ov_vault_new_record first
+    ov_save vaults first "$OV_RECORD"
+    assert_fails ov_vault_new_record duplicate
+    assert_fails ov_vault_validate_record "$(jq 'del(.shortcut)' <<< "$OV_RECORD")"
+    assert_fails ov_vault_validate_record "$(jq '.shortcut="<Shift>x"' <<< "$OV_RECORD")"
+    assert_fails ov_vault_validate_record "$(jq '.open_on="token"' <<< "$OV_RECORD")"
+    assert_fails ov_vault_validate_record "$(jq '.open_on="token" | .token_id="any"' <<< "$OV_RECORD")"
+    record=$(jq '.open_on="manual" | .prompt_after_unlock=true | .prompt_after_resume=false' <<< "$OV_RECORD")
+    ov_save vaults first "$record"
+    OV_VAULT_INVENTORY_BUSY=true
+    ov_vault_status "$record" | jq -e '.open_on=="screen-unlock" and (has("prompt_after_unlock")|not)' >/dev/null
+    OV_PARAMS='{"id":"first","open_on":"token","token_id":"pgp-D2760001240100000000000001230000"}'
+    ov_vault_update | jq -e '.data | .open_on=="token" and .token_id=="pgp-D2760001240100000000000001230000" and
+        (has("shortcut")|not) and .close_on==["screen-lock","sleep","shutdown"]' >/dev/null
+    OV_PARAMS='{"id":"first","open_on":"manual"}'
+    ov_vault_update >/dev/null
+    jq -e '.open_on=="manual" and (has("prompt_after_unlock") or has("prompt_after_resume") or has("token_id") | not)' \
+        "$OV_ROOT/vaults/first.json" >/dev/null
+    printf 'ok - one prompt selector, rejected conflicts, independent automatic closing and legacy reads\n'
+)
 
 test_native_binds() {
     local dir="$WORK/native"

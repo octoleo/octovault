@@ -1,4 +1,4 @@
-.TH OCTOVAULT 1 "December 2026" "OctoVault 1.5.6" "User Commands"
+.TH OCTOVAULT 1 "24 December 2026" "OctoVault 1.6.0" "User Commands"
 .SH NAME
 octovault \- manage encrypted local vaults and independent backups
 .SH SYNOPSIS
@@ -70,8 +70,10 @@ to review the current policy. Use
 .B octovault access configure --mode MODE
 to change it. The modes are admin (administrator password), pin
 (administrator password and OctoVault PIN), key (administrator password and
-security key), pin-only, key-only, pin-key (OctoVault PIN and security key),
-and none (open without an application prompt).
+security key), admin-pin-key (all three), pin-only, key-only, pin-key
+(OctoVault PIN and security key), and none (open without an application prompt).
+With admin-pin-key, approve the system sign-in prompt, enter the OctoVault
+PIN and the security key PIN, then touch the enrolled application key.
 An application PIN or key alone grants no administrator privileges.
 Use the personal access granted by an administrator for personal resources.
 .PP
@@ -218,17 +220,48 @@ The vault option
 .B --swap-policy secure
 requires verified swap whenever the vault handles keys.
 .SH DESKTOP UNLOCKING
-A saved login unlock policy opens a separate dialog for each eligible vault
-when the local graphical session is ready, active and unlocked.
-On GNOME, the observer waits for the session manager to finish startup.
-Enter the vault passphrase or use the configured token. Required
-operating-system approval applies only to the mount. Dashboard access
-requires its own authorization. Cancel dismisses the current offer.
+Choose one prompt in Vault settings, Advanced options, Offer to unlock.
+On vault create, import or update, use
+.B --open-on
+with one of the following values.
+.TP
+.B login
+Offer the vault when the desktop is ready after sign-in.
+.TP
+.B manual
+Leave automatic prompts off. Use Unlock or vault open when needed.
+.TP
+.B drive
+Supply --drive-uuid UUID for the filesystem whose mount triggers the prompt.
+.TP
+.B token
+Run /usr/libexec/octovault/key-devices as your regular user and pass the
+selected device's id with --token-id ID. Supported devices include OpenPGP
+cards and USB FIDO keys with a stable serial number. This setting controls
+prompt timing only. It works even for a passphrase-only vault.
+.TP
+.B shortcut
+Set a unique keyboard shortcut in your GNOME session. For example, use
+.B --shortcut '<Control><Alt>v'
+for Ctrl+Alt+V. Press it to request the vault dialog without starting the
+dashboard. After cancelling, press the shortcut again to retry.
+.TP
+.B screen-unlock
+Offer the vault after unlocking the screen if OctoVault closed it for
+--close-on screen-lock.
+.TP
+.B resume
+Offer the vault after waking if OctoVault closed it for --close-on sleep.
+A vault closed manually before sleep remains closed on return.
 .PP
-In Vault settings, open Advanced options and select Lock automatically on
-sleep or screen lock to enable its corresponding offer to reopen.
-A vault closed manually before that event remains closed on return.
-If the desktop locks during sleep, OctoVault waits for screen unlock.
+The local graphical session must be active and unlocked. Enter the usual
+vault credentials. Required operating-system approval applies only to the
+mount. Dashboard access requires its own authorization.
+.PP
+On upgrade from 1.5, login and drive take precedence over old reopen flags.
+A generic key prompt becomes manual until you select a device. For a manual
+choice with old reopen flags, resume takes precedence over screen-unlock.
+Restart the computer after upgrading.
 .PP
 Under Applications to close before locking this vault, select Firefox,
 Google Chrome, Chromium or Ptyxis individually.
@@ -311,7 +344,8 @@ The most recent 100 private failure summaries. Read them with diagnostic list
 or diagnostic get --id ID, or through Activity in the desktop application.
 .TP
 .B /usr/libexec/octovault
-Fixed privileged workers; not a public invocation interface.
+Internal workers and desktop helpers. The key-devices helper lists eligible
+prompt devices for your account.
 .SH EXIT STATUS
 Zero indicates success. Failed, rejected, or cancelled operations return nonzero.
 .SH RECOVERY

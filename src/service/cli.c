@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "client.h"
 #include "security-policy.h"
+#include "desktop-shortcut.h"
 #include <errno.h>
 #include <math.h>
 #include <signal.h>
@@ -46,11 +47,16 @@ static void usage(void)
          "copy of your vault passphrase. Both require a PIN, touch and hmac-secret.\n"
          "Use vault update --id ID --password --remove-fido2 to remove the enrollment.\n"
          "Use vault auth-check with --recipient and --require-token to test authentication before creation.\n"
+         "Choose one vault prompt with --open-on login|manual|drive|token|screen-unlock|resume|shortcut.\n"
+         "For drive use --drive-uuid UUID. For token use --token-id ID from /usr/libexec/octovault/key-devices.\n"
+         "For shortcut use a unique GNOME binding such as --shortcut '<Control><Alt>v'.\n"
+         "Pair screen-unlock with --close-on screen-lock and resume with --close-on sleep.\n"
          "Use system secure-swap-status to inspect swap. With --system, secure-swap-enable or secure-swap-undo requires --confirmed.\n"
          "Use diagnostic list or diagnostic get --id ID to inspect saved failure details.\n"
          "Use access status to inspect permissions; access grant|revoke --user LOGIN changes personal access.\n"
          "Use access configure --mode MODE [--actions JSON] [--replace-factors] [--use-recovery-code].\n"
-         "Modes: admin, pin (admin + PIN), key (admin + key), pin-only, key-only, pin-key, none.\n"
+         "Modes: admin, pin (admin + PIN), key (admin + key), admin-pin-key (admin + PIN + key),\n"
+         "       pin-only, key-only, pin-key, none.\n"
          "Action rules use a mode or inherit. See the octovault manual for the action names.\n"
          "Approved personal access is used automatically. Use --system for administrator-managed resources.\n"
          "Authorization belongs to this command's connection and ends when it exits.\n"
@@ -786,10 +792,22 @@ int main(int argc, char **argv)
     GError *error = NULL;
     gboolean job_command = args->len == 3 && g_str_equal(args->pdata[0], "job");
     gchar *request = NULL;
+    gboolean save_shortcut = FALSE;
+    g_autofree char *removed_vault = NULL;
     if (!job_command) {
         request = make_request((int)args->len, (char **)args->pdata, &error);
     }
     if (error) goto failed;
+    if (request && g_getenv("DBUS_SESSION_BUS_ADDRESS")) {
+        g_autoptr(CommandParser) parser = json_parser_new();
+        if (json_parser_load_from_data(parser, request, -1, NULL)) {
+            JsonObject *body = json_node_get_object(json_parser_get_root(parser));
+            const char *op = string_field(body, "op");
+            if (!strcmp(op, "vault.remove"))
+                removed_vault = g_strdup(string_field(object_field(body, "params"), "id"));
+            save_shortcut = !strcmp(op, "vault.create") || !strcmp(op, "vault.update") || !strcmp(op, "vault.import");
+        }
+    }
     GPid agent = start_agent();
     GDBusConnection *bus = ov_client_connect(&error);
     if (!bus) { if (agent) { kill(agent, SIGTERM); waitpid(agent, NULL, 0); } goto failed; }
@@ -850,6 +868,14 @@ int main(int argc, char **argv)
             print_response(result, json);
             JsonObject *result_obj = json_node_get_object(result);
             exit_code = json_object_get_boolean_member(result_obj, "ok") ? 0 : cancellation_sent ? 130 : 1;
+            if (!exit_code && (save_shortcut || removed_vault)) {
+                JsonObject *record = object_field(result_obj, "data");
+                const char *vault_id = removed_vault ? removed_vault : string_field(record, "id");
+                const char *binding = !strcmp(string_field(record, "open_on"), "shortcut") ?
+                    string_field(record, "shortcut") : NULL;
+                if (!ov_shortcut_apply(vault_id, binding))
+                    g_printerr("The vault change was saved, but GNOME could not update the keyboard shortcut.\n");
+            }
             json_node_unref(job); break;
         }
         if (completed_without_result(obj, &error)) { json_node_unref(job); break; }

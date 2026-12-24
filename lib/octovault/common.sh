@@ -349,7 +349,7 @@ ov_operation_lock() {
     # Backups and vault operations can overlap. Configuration changes take both
     # locks. The per-Tomb resource lock stops only a conflicting reader.
     case "$operation" in
-        vault.list|vault.get|vault.auth-check|vault.open|vault.close|event.handle.sleep|event.handle.shutdown|event.session.screen-lock|event.session.logout|event.session.login|event.session.screen-unlock|event.session.resume|event.session.drive|event.session.token|event.session.idle) ;;
+        vault.list|vault.get|vault.auth-check|vault.open|vault.close|event.handle.sleep|event.handle.shutdown|event.session.screen-lock|event.session.logout|event.session.login|event.session.screen-unlock|event.session.resume|event.session.drive|event.session.token|event.session.shortcut|event.session.idle) ;;
         *)
             exec {OV_BACKUP_LOCK_FD}>"$OV_ROOT/backup.lock"
             if [[ $operation == event.handle.timer ]]; then

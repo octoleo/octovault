@@ -250,7 +250,8 @@ ov_event_offer_records() {
         [[ -e $file || -L $file ]] || continue
         id=${file##*/}; id=${id%.json}
         if record=$(ov_event_record_for_close "$file" "$id"); then
-            printf '%s\n' "$record"
+            jq -L "${BASH_SOURCE[0]%/*}" -c --arg event "$event" \
+                'include "vault-prompt"; saved_prompt | select(.open_on == $event)' <<< "$record"
         else
             [[ $id =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || id=unidentified
             ov_event_close_report "$event" "$id" 'offer unavailable' invalid_record >&2 || true
@@ -259,7 +260,8 @@ ov_event_offer_records() {
 }
 
 ov_event_dispatch() {
-    local event id record mode state return_reason='' state_dir batch offers_only=false failures=0 count=0 drive idle threshold trigger now marker queue_status records unlock_requests='[]'
+    local event id record state return_reason='' state_dir batch offers_only=false failures=0 count=0 drive idle threshold trigger now marker queue_status records unlock_requests='[]'
+    local token_id shortcut_id
     case "$OV_OP" in
         schedule.sync)
             ov_schedule_sync
@@ -271,16 +273,16 @@ ov_event_dispatch() {
         *) ov_fail invalid_operation 'Unknown automation operation.' ;;
     esac
     event=$(ov_require event)
-    case "$event" in login|resume|screen-unlock|screen-lock|logout|sleep|shutdown|idle|drive|token|vault-open|vault-close|timer) ;;
+    case "$event" in login|resume|screen-unlock|screen-lock|logout|sleep|shutdown|idle|drive|token|shortcut|vault-open|vault-close|timer) ;;
         *) ov_fail invalid_event 'Unsupported event.' ;; esac
     if [[ "$OV_OP" == event.session ]]; then
         case "$event" in vault-open|vault-close|timer) ov_fail forbidden 'This event cannot originate in a desktop session.' ;; esac
-        jq -e 'keys | all(.[]; IN("event","drive_uuid","idle_seconds","offers_only"))' <<<"$OV_PARAMS" >/dev/null ||
+        jq -e 'keys | all(.[]; IN("event","drive_uuid","token_id","shortcut_id","idle_seconds","offers_only"))' <<<"$OV_PARAMS" >/dev/null ||
             ov_fail invalid_event 'Desktop events cannot include operation or configuration overrides.'
     fi
     if jq -e 'has("offers_only")' <<<"$OV_PARAMS" >/dev/null; then
         case "$OV_OP/$event" in
-            event.session/login|event.session/resume|event.session/screen-unlock|event.session/drive|event.session/token) ;;
+            event.session/login|event.session/resume|event.session/screen-unlock|event.session/drive|event.session/token|event.session/shortcut) ;;
             *) ov_fail invalid_event 'This event cannot refresh vault offers.' ;;
         esac
         jq -e '.offers_only | type == "boolean"' <<<"$OV_PARAMS" >/dev/null || ov_fail invalid_event 'Invalid offer refresh.'
@@ -335,10 +337,16 @@ ov_event_dispatch() {
         findmnt --noheadings --output TARGET --source "UUID=$drive" >/dev/null 2>&1 || ov_fail missing_drive 'The configured drive is not mounted.'
     fi
     if [[ "$event" == token ]]; then
-        # Device notification is a trigger, never an authentication substitute.
-        ov_as_user timeout --signal=TERM --kill-after=1s 6s /usr/bin/gpg --batch --with-colons --card-status </dev/null >/dev/null 2>&1 || {
-            ov_ok '{"skipped":true,"reason":"no-openpgp-card"}'; return
-        }
+        # Confirm presence as the vault owner. This never grants access.
+        token_id=$(ov_param token_id)
+        [[ $token_id =~ ^(pgp-[0-9A-F]{32}|usb-[0-9a-f]{64})$ ]] || ov_fail invalid_event 'Invalid security key identifier.'
+        if ! ov_as_user timeout --kill-after=1s 6s /usr/libexec/octovault/key-devices </dev/null |
+            jq -e --arg id "$token_id" 'type=="array" and any(.[]; .id == $id)' >/dev/null; then
+            ov_ok '{"skipped":true,"reason":"key-unavailable"}'; return
+        fi
+    elif [[ "$event" == shortcut ]]; then
+        shortcut_id=$(ov_param shortcut_id)
+        ov_id "$shortcut_id"
     fi
     if [[ $offers_only == false ]]; then
         case "$event" in
@@ -349,19 +357,15 @@ ov_event_dispatch() {
     fi
     records=
     case "$event" in
-        login|screen-unlock|resume|drive|token) records=$(ov_event_offer_records "$event") ;;
+        login|screen-unlock|resume|drive|token|shortcut) records=$(ov_event_offer_records "$event") ;;
     esac
     while IFS= read -r record; do
         [[ -n "$record" ]] || continue
         id=$(jq -er '.id' <<<"$record") || continue
         case "$event" in
-            login|screen-unlock|resume|drive|token)
-                mode=$(jq -r '.open_on // "manual"' <<<"$record")
-                case "$event" in
-                    screen-unlock) [[ $(jq -r '.prompt_after_unlock // false' <<<"$record") == true ]] || continue ;;
-                    resume) [[ $(jq -r '.prompt_after_resume // false' <<<"$record") == true ]] || continue ;;
-                    *) [[ "$mode" == "$event" ]] || continue ;;
-                esac
+            login|screen-unlock|resume|drive|token|shortcut)
+                if [[ $event == shortcut && $id != "$shortcut_id" ]]; then continue; fi
+                if [[ $event == token && $(jq -r '.token_id' <<<"$record") != "$token_id" ]]; then continue; fi
                 if [[ -n $return_reason ]]; then
                     [[ $id =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || continue
                     [[ -f $state_dir/$return_reason/$id.closed || -f $state_dir/$return_reason/$id.closing ]] || continue

@@ -82,6 +82,10 @@ static void test_bus_call(GDBusConnection *connection, const gchar *name, const 
             }
         }
         JsonObject *params = json_object_get_object_member(request, "params");
+        if (g_str_equal(json_object_get_string_member(params, "event"), "token")) {
+            g_assert_cmpstr(json_object_get_string_member(params, "token_id"), ==, ((EventJob *)data)->uuid);
+            g_assert_false(json_object_has_member(params, "drive_uuid"));
+        }
         if (json_object_get_boolean_member_with_default(params, "offers_only", FALSE)) discovery_only++;
         g_ptr_array_add(events, g_strdup(json_object_get_string_member(params, "event")));
         g_object_unref(parser);
@@ -185,6 +189,27 @@ static void run_retry(void) {
     g_source_remove(retry_source);
     retry_discovery(NULL);
 }
+static void security_key_arrivals(void) {
+    reset();
+    const gchar *pgp = "{\"id\":\"pgp-D2760001240102010006000000010000\"}";
+    const gchar *usb = "{\"id\":\"usb-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
+    g_autofree gchar *single = g_strdup_printf("[%s]", pgp);
+    g_autofree gchar *both = g_strdup_printf("[%s,%s]", pgp, usb);
+    g_autofree gchar *reordered = g_strdup_printf("[%s,%s]", usb, pgp);
+    card_scan(single);
+    g_assert_cmpuint(events->len, ==, 1);
+    g_assert_cmpstr(g_ptr_array_index(events, 0), ==, "token");
+    card_scan(both);
+    card_scan("[{\"id\":\"invalid\"}]");
+    card_scan(reordered);
+    g_assert_cmpuint(events->len, ==, 2);
+    card_scan(single);
+    g_assert_cmpuint(events->len, ==, 2);
+    card_scan(both);
+    g_assert_cmpuint(events->len, ==, 3);
+    g_clear_pointer(&card_identities, g_hash_table_unref);
+}
+
 static void login_waits_for_desktop(void) {
     reset(); properties(FALSE, TRUE); properties(TRUE, TRUE); g_assert_cmpuint(events->len, ==, 0);
     properties(TRUE, FALSE); properties(TRUE, FALSE); g_assert_cmpuint(events->len, ==, 1);
@@ -672,6 +697,7 @@ int main(int argc, char **argv) {
     finished_login_keys = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     retry_events = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     g_test_add_func("/session/partial-pages-honor-dismissals", partial_offer_page_waits_and_continues);
+    g_test_add_func("/session/security-key-arrivals", security_key_arrivals);
     g_test_add_func("/session/gnome-ready-and-fallback", gnome_phase_controls_first_offer);
     g_test_add_func("/session/wake-without-screen-lock", wake_without_lock_uses_current_desktop_state);
     g_test_add_func("/session/accepted-login-transient-result", failed_login_job_retries);

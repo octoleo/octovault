@@ -153,6 +153,18 @@ static JsonObject *sign_challenge(EVP_PKEY *key, const gchar *challenge)
     return signed_proof(key, OV_APP_RP, 5, g_bytes_get_data(nonce, NULL));
 }
 
+static void assert_combined_proof(AppChallenge *c, JsonObject *profile, EVP_PKEY *key)
+{
+    g_assert_nonnull(c);
+    g_autoptr(JsonObject) proof = json_object_new();
+    json_object_set_string_member(proof, "pin", "914203");
+    g_assert_false(app_factor_match(c, profile, proof));
+    json_object_set_object_member(proof, "assertion", sign_challenge(key, c->nonce));
+    g_assert_true(app_factor_match(c, profile, proof));
+    json_object_remove_member(proof, "pin");
+    g_assert_false(app_factor_match(c, profile, proof));
+}
+
 static void action_policy(void)
 {
     Pending p = caller();
@@ -173,6 +185,7 @@ static void action_policy(void)
     json_object_set_string_member(actions, "recovery", "pin-key");
     json_object_set_string_member(actions, "restore", "pin-only");
     json_object_set_string_member(actions, "delete", "key-only");
+    json_object_set_string_member(actions, "credentials", "admin-pin-key");
     json_object_set_string_member(actions, "export", "inherit");
 
     /* Registration is needed for both action factors even without a login
@@ -210,6 +223,7 @@ static void action_policy(void)
     g_assert_cmpstr(app_factor_action_mode(store, p.uid, "recovery"), ==, "pin-key");
     g_assert_cmpstr(app_factor_action_mode(store, p.uid, "restore"), ==, "pin-only");
     g_assert_cmpstr(app_factor_action_mode(store, p.uid, "delete"), ==, "key-only");
+    g_assert_cmpstr(app_factor_action_mode(store, p.uid, "credentials"), ==, "admin-pin-key");
     g_assert_cmpstr(app_factor_action_mode(store, p.uid, "export"), ==, "none");
     g_autoptr(JsonObject) status = json_object_new();
     app_factor_status(status, store, p.uid);
@@ -227,13 +241,7 @@ static void action_policy(void)
         g_autoptr(GError) error = NULL;
         if (!i) {
             c = app_factor_take(&p, store, proof, FALSE);
-            g_assert_nonnull(c);
-            json_object_set_string_member(proof, "pin", "914203");
-            g_assert_false(app_factor_match(c, profile, proof));
-            json_object_set_object_member(proof, "assertion", sign_challenge(key, nonce));
-            g_assert_true(app_factor_match(c, profile, proof));
-            json_object_remove_member(proof, "pin");
-            g_assert_false(app_factor_match(c, profile, proof));
+            assert_combined_proof(c, profile, key);
             app_factor_challenge_free(c);
         } else if (i == 1) {
             g_assert_null(app_factor_verify(&p, store, proof, &error));
@@ -263,6 +271,19 @@ static void action_policy(void)
     g_assert_cmpstr(app_key_string(retained, "credential"), ==, app_key_string(profile, "credential"));
     g_assert_cmpstr(app_key_string(retained, "recovery_hash"), ==, app_key_string(profile, "recovery_hash"));
     app_factor_challenge_free(c);
+
+    /* The administrator check is separate from the two application proofs.
+     * An inherited action must retain all three requirements. */
+    json_object_set_string_member(profile, "mode", "admin-pin-key");
+    g_assert_true(ov_mode_admin(app_factor_mode(store, p.uid)));
+    g_assert_cmpstr(app_factor_action_mode(store, p.uid, "export"), ==, "admin-pin-key");
+    g_assert_false(ov_mode_admin(app_factor_action_mode(store, p.uid, "recovery")));
+    g_autoptr(JsonNode) login = app_factor_begin(&p, store, "system");
+    g_assert_cmpstr(app_key_string(data_of(login), "factor_required"), ==, "admin-pin-key");
+    c = app_factor_take(&p, store, data_of(login), FALSE);
+    assert_combined_proof(c, profile, key);
+    app_factor_challenge_free(c);
+
     json_object_remove_member(profile, "public_key");
     g_assert_null(app_factor_mode(store, p.uid));
     EVP_PKEY_free(key);

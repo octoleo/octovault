@@ -22,10 +22,10 @@ static guint64 inhibitor_generation;
 static gboolean exiting;
 static gboolean card_pending;
 static guint card_timeout_id;
-static gchar *card_identity;
+static GHashTable *card_identities;
 static gchar *session_client;
 static guint pending_jobs;
-static gboolean idle_pending;
+static gboolean idle_pending, shortcut_pending;
 static gchar *login_session_path, *bound_graphical_path, *display_user_path;
 static gboolean session_known, desktop_active, logind_locked = TRUE, screensaver_locked;
 static gboolean login_offered, was_locked, unlock_due, resume_pending, preparing_transition;
@@ -49,6 +49,7 @@ typedef struct {
     gchar *id;
     gchar *event;
     gchar *uuid;
+    gboolean fresh_trigger;
     gint64 deadline;
     gboolean release_inhibitor;
     guint64 inhibitor_generation;
@@ -93,6 +94,7 @@ static void notify_failure(EventJob *job, const gchar *code) {
     else if (g_str_equal(event, "sleep")) action = "Could not report sleep to OctoVault. The system checks vaults separately.";
     else if (g_str_equal(event, "shutdown")) action = "Could not report shutdown to OctoVault.";
     else if (g_str_equal(event, "drive")) action = "Could not process the drive connection.";
+    else if (g_str_equal(event, "shortcut")) action = "Could not request a vault unlock.";
     else action = "Could not process the security token connection.";
     g_autofree gchar *body = g_strconcat(action,
         protection ? " Check and manually lock any open vaults." : "",
@@ -150,6 +152,7 @@ static void event_job_free(EventJob *job) {
     if (job->release_inhibitor && job->inhibitor_generation == inhibitor_generation) release_inhibitor();
     if (job->end_session) end_session_response();
     if (g_str_equal(job->event, "idle")) idle_pending = FALSE;
+    if (g_str_equal(job->event, "shortcut")) shortcut_pending = FALSE;
     if (g_str_equal(job->event, "login") && job->desktop_generation == desktop_generation) pending_login_events--;
     g_free(job->id); g_free(job->event); g_free(job->uuid); g_free(job);
     if (pending_jobs > 0) pending_jobs--;
@@ -168,7 +171,8 @@ static void submit_desktop_event(const gchar *event, const gchar *uuid, guint64 
 
 static gboolean unlock_event(const gchar *event) {
     return g_str_equal(event, "login") || g_str_equal(event, "resume") ||
-           g_str_equal(event, "screen-unlock") || g_str_equal(event, "drive") || g_str_equal(event, "token");
+           g_str_equal(event, "screen-unlock") || g_str_equal(event, "drive") ||
+           g_str_equal(event, "token") || g_str_equal(event, "shortcut");
 }
 
 static void offer_free(gpointer data) {
@@ -204,7 +208,8 @@ static void arm_retry(void) {
 }
 
 static void retry_event(const gchar *event, const gchar *uuid, guint64 generation) {
-    if (exiting || !unlock_event(event) || generation != desktop_generation) return;
+    /* A shortcut belongs to the current keystroke. Never replay it later. */
+    if (exiting || !unlock_event(event) || generation != desktop_generation || g_str_equal(event, "shortcut")) return;
     g_hash_table_add(retry_events, uuid ? g_strconcat(event, ":", uuid, NULL) : g_strdup(event));
     arm_retry();
 }
@@ -215,7 +220,8 @@ static gboolean valid_ref(const gchar *ref) {
 
 static void queue_offer(EventJob *job, const gchar *key, const gchar *ref) {
     if (!valid_ref(ref) || !key || (strlen(key) != 32 && strlen(key) != 64) ||
-        strspn(key, "0123456789abcdef") != strlen(key) || g_hash_table_contains(finished_unlock_keys, key) ||
+        strspn(key, "0123456789abcdef") != strlen(key) ||
+        (!job->fresh_trigger && g_hash_table_contains(finished_unlock_keys, key)) ||
         (g_str_equal(job->event, "login") && g_hash_table_contains(finished_login_keys, key))) return;
     gboolean active = active_offer && active_offer->generation == job->desktop_generation && g_str_equal(active_offer->key, key);
     UnlockOffer *existing = active ? active_offer : g_hash_table_lookup(pending_unlock_ids, key);
@@ -392,6 +398,8 @@ static void submit_desktop_event(const gchar *event, const gchar *uuid, guint64 
     gchar *document;
     EventJob *job = g_new0(EventJob, 1);
     job->event = g_strdup(event);
+    /* A fresh press or reinsertion is independent of an earlier dismissal. */
+    job->fresh_trigger = !offers_only && (g_str_equal(event, "shortcut") || g_str_equal(event, "token"));
     job->uuid = g_strdup(uuid);
     job->deadline = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
     job->release_inhibitor = release_after;
@@ -407,7 +415,12 @@ static void submit_desktop_event(const gchar *event, const gchar *uuid, guint64 
     if (offers_only) {
         json_builder_set_member_name(builder, "offers_only"); json_builder_add_boolean_value(builder, TRUE);
     }
-    if (uuid) { json_builder_set_member_name(builder, "drive_uuid"); json_builder_add_string_value(builder, uuid); }
+    if (uuid) {
+        const char *field = g_str_equal(event, "token") ? "token_id" :
+                            g_str_equal(event, "shortcut") ? "shortcut_id" : "drive_uuid";
+        json_builder_set_member_name(builder, field);
+        json_builder_add_string_value(builder, uuid);
+    }
     if (g_str_equal(event, "idle")) {
         json_builder_set_member_name(builder, "idle_seconds"); json_builder_add_int_value(builder, (gint64)idle);
     }
@@ -433,6 +446,31 @@ static void submit_event(const gchar *event, const gchar *uuid, guint64 idle,
 static gboolean desktop_ready(void) {
     return session_known && desktop_active && session_state_active && gnome_ready && !screen_check_pending && !preparing_transition &&
            !logind_locked && !screensaver_locked && !exiting;
+}
+
+/* GNOME launches a short-lived client. Only the existing desktop observer
+ * requests an offer, subject to the same session and vault checks as login. */
+#define SESSION_NAME "io.vdm.OctoVault.Session"
+#define SESSION_PATH "/io/vdm/OctoVault/Session"
+
+static void shortcut_requested(GDBusConnection *connection, const gchar *sender, const gchar *path,
+                               const gchar *interface, const gchar *signal, GVariant *args, gpointer data)
+{
+    (void)connection; (void)sender; (void)path; (void)interface; (void)signal; (void)data;
+    if (!g_variant_is_of_type(args, G_VARIANT_TYPE("(s)")) || shortcut_pending || !ready_for_discovery()) return;
+    const gchar *id;
+    g_variant_get(args, "(&s)", &id);
+    if (!g_uuid_string_is_valid(id)) return;
+    shortcut_pending = TRUE;
+    submit_event("shortcut", id, 0, FALSE, FALSE);
+}
+
+static int request_shortcut(const char *id)
+{
+    if (!g_uuid_string_is_valid(id)) return 2;
+    g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    return bus && g_dbus_connection_emit_signal(bus, SESSION_NAME, SESSION_PATH, SESSION_NAME,
+        "Shortcut", g_variant_new("(s)", id), NULL) && g_dbus_connection_flush_sync(bus, NULL, NULL) ? 0 : 1;
 }
 
 static void unlock_prompt_finished(GObject *source, GAsyncResult *result, gpointer unused) {
@@ -817,25 +855,39 @@ static gboolean idle_tick(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
+/* Keep the previous set on a failed scan. Order changes are not insertions. */
+static void card_scan(const gchar *output) {
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, output, -1, NULL)) return;
+    JsonNode *root = json_parser_get_root(parser);
+    if (!root || !JSON_NODE_HOLDS_ARRAY(root)) return;
+    JsonArray *devices = json_node_get_array(root);
+    g_autoptr(GHashTable) current = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    for (guint i = 0; i < json_array_get_length(devices); i++) {
+        JsonNode *item = json_array_get_element(devices, i);
+        if (!JSON_NODE_HOLDS_OBJECT(item)) return;
+        const gchar *id = json_object_get_string_member_with_default(json_node_get_object(item), "id", "");
+        if (!g_regex_match_simple("^(pgp-[0-9A-F]{32}|usb-[0-9a-f]{64})\\z", id, 0, 0)) return;
+        g_hash_table_add(current, g_strdup(id));
+    }
+    GHashTableIter iter;
+    gpointer id;
+    g_hash_table_iter_init(&iter, current);
+    while (g_hash_table_iter_next(&iter, &id, NULL)) {
+        if (!card_identities || !g_hash_table_contains(card_identities, id))
+            submit_event("token", id, 0, FALSE, FALSE);
+    }
+    g_clear_pointer(&card_identities, g_hash_table_unref);
+    card_identities = g_steal_pointer(&current);
+}
+
 static void card_finished(GObject *source, GAsyncResult *async, gpointer data) {
-    gchar *output = NULL;
-    gchar *identity = NULL;
-    gchar **lines;
-    GError *error = NULL;
+    g_autofree gchar *output = NULL;
     (void)data;
     if (card_timeout_id) { g_source_remove(card_timeout_id); card_timeout_id = 0; }
-    if (g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), async, &output, NULL, &error) &&
-        g_subprocess_get_successful(G_SUBPROCESS(source)) && output) {
-        lines = g_strsplit(output, "\n", -1);
-        for (guint i = 0; lines[i]; i++) {
-            if (g_str_has_prefix(lines[i], "serialno:")) { identity = g_strdup(lines[i]); break; }
-        }
-        g_strfreev(lines);
-    }
-    if (identity && g_strcmp0(identity, card_identity) != 0 && !exiting)
-        submit_event("token", NULL, 0, FALSE, FALSE);
-    g_free(card_identity); card_identity = identity;
-    g_free(output); g_clear_error(&error);
+    if (g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), async, &output, NULL, NULL) &&
+        g_subprocess_get_successful(G_SUBPROCESS(source)) && output && !exiting)
+        card_scan(output);
     card_pending = FALSE; g_object_unref(source);
 }
 
@@ -851,10 +903,10 @@ static gboolean card_tick(gpointer data) {
     if (exiting) return G_SOURCE_REMOVE;
     if (card_pending) return G_SOURCE_CONTINUE;
     process = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
-        NULL, "/usr/bin/gpg", "--batch", "--with-colons", "--card-status", NULL);
+        NULL, "/usr/libexec/octovault/key-devices", NULL);
     if (process) {
         card_pending = TRUE;
-        card_timeout_id = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT, 5, card_timeout,
+        card_timeout_id = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT, 6, card_timeout,
                                                      g_object_ref(process), g_object_unref);
         g_subprocess_communicate_utf8_async(process, NULL, NULL, card_finished, NULL);
     }
@@ -885,7 +937,8 @@ int main(int argc, char **argv) {
     GError *error = NULL;
     GVariant *reply;
     GList *mounts;
-    (void)argc; (void)argv;
+    if (argc == 3 && !strcmp(argv[1], "--shortcut")) return request_shortcut(argv[2]);
+    if (argc != 1) return 2;
     system_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
     if (!system_bus) { g_printerr("OctoVault: %s\n", error->message); g_error_free(error); return 1; }
     session_bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
@@ -915,6 +968,8 @@ int main(int argc, char **argv) {
         "PrepareForSleep", "/org/freedesktop/login1", NULL, G_DBUS_SIGNAL_FLAGS_NONE, login_signal, NULL, NULL);
     g_dbus_connection_signal_subscribe(system_bus, "org.freedesktop.login1", "org.freedesktop.login1.Manager",
         "PrepareForShutdown", "/org/freedesktop/login1", NULL, G_DBUS_SIGNAL_FLAGS_NONE, login_signal, NULL, NULL);
+    g_dbus_connection_signal_subscribe(session_bus, NULL, SESSION_NAME, "Shortcut", SESSION_PATH, NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE, shortcut_requested, NULL, NULL);
     g_dbus_connection_signal_subscribe(session_bus, "org.gnome.ScreenSaver", "org.gnome.ScreenSaver",
         "ActiveChanged", "/org/gnome/ScreenSaver", NULL, G_DBUS_SIGNAL_FLAGS_NONE, lock_signal, NULL, NULL);
     const gchar *desktop = g_getenv("XDG_CURRENT_DESKTOP");
@@ -955,7 +1010,8 @@ int main(int argc, char **argv) {
     release_inhibitor();
     g_bus_unwatch_name(gnome_watch); g_free(gnome_owner);
     if (retry_source) g_source_remove(retry_source);
-    g_free(card_identity); g_free(session_client); g_free(login_session_path); g_free(bound_graphical_path); g_free(display_user_path);
+    g_clear_pointer(&card_identities, g_hash_table_unref);
+    g_free(session_client); g_free(login_session_path); g_free(bound_graphical_path); g_free(display_user_path);
     if (unlock_prompt) g_subprocess_force_exit(unlock_prompt);
     g_clear_object(&unlock_prompt);
     g_clear_pointer(&active_offer, offer_free);

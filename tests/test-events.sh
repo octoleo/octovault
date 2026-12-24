@@ -74,8 +74,9 @@ OV_OP=event.session OV_PARAMS='{"event":"login"}'
 out=$(ov_event_dispatch)
 assert_json "$out" '.ok and .data.unlock_requests == ["login"]'
 # A previously closed vault must never receive an offer just because it has
-# a return policy. Sleep and desktop lock can both own the same closure.
+# a return policy. Overlapping lock events still produce only one trigger.
 ov_save vaults paired '{"open_on":"manual","close_on":["screen-lock","sleep"],"prompt_after_unlock":true,"prompt_after_resume":true,"test_open":true}'
+ov_save vaults screen '{"open_on":"screen-unlock","close_on":["screen-lock","sleep"],"test_open":true}'
 ov_save vaults already_closed '{"close_on":["screen-lock","sleep"],"prompt_after_unlock":true,"prompt_after_resume":true}'
 ov_save vaults unpaired '{"close_on":[],"prompt_after_resume":true}'
 OV_PARAMS='{"event":"screen-lock"}'
@@ -87,14 +88,14 @@ out=$(
     ov_event_dispatch
 )
 [[ $(grep -Fxc inventory "$log") == 1 ]]
-assert_json "$out" '.ok and (.data | .scanned==6 and .selected==3 and .already_closed==2 and .completed==1 and .failed==0)'
+assert_json "$out" '.ok and (.data | .scanned==7 and .selected==4 and .already_closed==2 and .completed==2 and .failed==0)'
 assert_contains "$log" 'vault.close paired'
 OV_PARAMS='{"event":"sleep"}'
 out=$(ov_event_dispatch); assert_json "$out" '.data.delegated_to_system_guard'
 out=$(ov_event_close_batch sleep "")
-assert_json "$out" '.ok and (.data | .selected==3 and .already_closed==3 and .completed==0 and .failed==0)'
+assert_json "$out" '.ok and (.data | .selected==4 and .already_closed==4 and .completed==0 and .failed==0)'
 OV_PARAMS='{"event":"screen-unlock"}'
-out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == ["paired"]'
+out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == ["screen"]'
 OV_PARAMS='{"event":"resume"}'
 out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == ["paired"]'
 out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == ["paired"]'
@@ -111,7 +112,7 @@ assert_json "$out" '.data.unlock_requests == []'
 ov_event_forget_vault paired
 OV_PARAMS='{"event":"screen-unlock"}'
 out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == []'
-rm "$OV_ROOT/vaults/paired.json" "$OV_ROOT/vaults/already_closed.json" "$OV_ROOT/vaults/unpaired.json"
+rm "$OV_ROOT/vaults/paired.json" "$OV_ROOT/vaults/already_closed.json" "$OV_ROOT/vaults/unpaired.json" "$OV_ROOT/vaults/screen.json"
 OV_PARAMS='{"event":"login","force":true}'
 if (ov_event_dispatch > "$work/rejected"); then exit 1; fi
 assert_json "$(cat "$work/rejected")" '.error.code == "invalid_event"'
@@ -180,6 +181,32 @@ ov_save vaults drive '{"name":"Drive","open_on":"drive","drive_uuid":"SAFE-1234"
 OV_PARAMS='{"event":"drive","drive_uuid":"SAFE-1234"}'
 out=$(ov_event_dispatch)
 assert_json "$out" '.ok and .data.unlock_requests == ["drive"]'
+# A shortcut targets exactly one closed vault. Generic card triggers from
+# older releases and other connected keys must never reveal a vault.
+(
+    OV_ROOT="$work/triggers"
+    ov_save vaults hotkey '{"open_on":"shortcut","shortcut":"<Control><Alt>v"}'
+    ov_save vaults other '{"open_on":"shortcut","shortcut":"<Control><Alt>p"}'
+    ov_save vaults unbound '{"open_on":"token"}'
+    ov_save vaults key '{"open_on":"token","token_id":"pgp-D2760001240100000000000001230000"}'
+    ov_save vaults unrelated '{"open_on":"token","token_id":"pgp-D2760001240100000000000004560000"}'
+    OV_PARAMS='{"event":"login"}'
+    out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == []'
+    OV_PARAMS='{"event":"shortcut","shortcut_id":"hotkey"}'
+    out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == ["hotkey"]'
+    ov_save vaults hotkey '{"open_on":"shortcut","shortcut":"<Control><Alt>v","test_open":true}'
+    out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == []'
+    OV_PARAMS='{"event":"shortcut","shortcut_id":"key"}'
+    out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == []'
+    ov_as_user() {
+        [[ ${*: -1} == /usr/libexec/octovault/key-devices ]] || return 1
+        printf '[{"id":"pgp-D2760001240100000000000001230000"}]\n'
+    }
+    OV_PARAMS='{"event":"token","token_id":"pgp-D2760001240100000000000001230000"}'
+    out=$(ov_event_dispatch); assert_json "$out" '.data.unlock_requests == ["key"]'
+    OV_PARAMS='{"event":"token","token_id":"pgp-D2760001240100000000000004560000"}'
+    out=$(ov_event_dispatch); assert_json "$out" '.data.skipped and .data.reason == "key-unavailable"'
+)
 # Vault events queue without waiting for another worker under the same user lock.
 ov_save plans attached '{"name":"After open","trigger":"vault-open","vault_id":"login"}'
 : > "$log"

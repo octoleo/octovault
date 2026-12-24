@@ -578,7 +578,7 @@ static void update_power_close(const gchar *signal, gboolean preparing)
 static void classify_vault_job(Job *j)
 {
     static const gchar *const vault_ops[] = { "vault.open", "vault.get", "vault.auth-check", NULL };
-    static const gchar *const observers[] = { "login", "resume", "screen-unlock", "drive", "token", "idle",
+    static const gchar *const observers[] = { "login", "resume", "screen-unlock", "drive", "token", "shortcut", "idle",
                                               "sleep", "shutdown", NULL };
     j->priority = g_str_equal(j->op, "vault.close");
     j->can_share_backup = g_strv_contains(vault_ops, j->op);
