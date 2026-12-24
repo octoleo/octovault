@@ -43,10 +43,10 @@ if [[ -n $prior ]]; then
     sudo apt-get install -y "octovault=$prior"
 else
     # Exercise upgrades from the previous stable release, including its existing vault records.
-    prior=1.5.5
+    prior=1.5.6
     case "$VERSION_ID" in
-        24.04) hash=4a4dfc495883d3b27e856d9811d846ce983b7bd77016f3b09cd9269a4d08bc89 ;;
-        26.04) hash=f4e12831b014033c102ad4edc036a97d9ea17018f7e8033bc1bc704abd8b2b60 ;;
+        24.04) hash=d6fc8d0810397bd23e8f7ef392e31b2ac97885c2abcbd0ace67820fe2e83b949 ;;
+        26.04) hash=d1a0853fc7eefecfc8fcb0a22b19b7cf180b8f1c4f8ace3ae0401336df6e52d1 ;;
     esac
     asset="octovault_${prior}_ubuntu${VERSION_ID}_amd64.deb"
     curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
@@ -99,7 +99,8 @@ sudo systemctl start octovault-sleep.service
 if mountpoint -q "$mountpoint"; then echo 'The upgraded vault is still mounted.' >&2; exit 1; fi
 devices=$(sudo losetup -j "$container")
 test -z "$devices"
-request vault.get "$close" | jq -e '.status == "closed" and .prompt_after_resume and .prompt_after_unlock'
+request vault.get "$close" | jq -e '.status == "closed" and .open_on == "login" and
+    .close_on == ["sleep","screen-lock"] and (has("prompt_after_resume") or has("prompt_after_unlock") | not)'
 sudo systemctl start octovault-sleep.service
 # Exercise the packaged workers invoked by operation-only requests, using the
 # unchanged records created by the old package. The real PAM integration

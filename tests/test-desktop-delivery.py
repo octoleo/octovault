@@ -17,6 +17,7 @@ DESKTOP = "org.gnome.SessionManager"
 SERVICE = "io.vdm.OctoVault1"
 SESSION = "/org/freedesktop/login1/session/test"
 OFFER = "a" * 32
+VAULT = "1d2c91f6-a9b1-4b8f-9c86-7347eb1f2163"
 PASSWORD = "disposable-input"
 PROPERTIES = "org.freedesktop.DBus.Properties"
 VAR = GLib.Variant
@@ -31,7 +32,7 @@ class Services:
         self.locked = False
         self.phase_queried = False
         self.session_queries = 0
-        self.logins = 0
+        self.logins = self.shortcuts = 0
         self.sleeps = self.resumes = self.opened = self.sent_details = 0
         self.jobs = {}
         self.error = None
@@ -114,7 +115,10 @@ class Services:
             elif params["event"] == "resume":
                 assert not self.locked, "Resume discovery preceded screen unlock"
                 self.resumes += 1
-            if params["event"] in ("login", "resume"):
+            elif params["event"] == "shortcut":
+                assert not self.locked and params == {"event": "shortcut", "shortcut_id": VAULT}
+                self.shortcuts += 1
+            if params["event"] in ("login", "resume", "shortcut"):
                 data["unlock_offers"] = [{"offer": OFFER, "key": "e" * 64}]
         elif operation == "task.prompt":
             assert params == {"offer": OFFER}
@@ -205,6 +209,8 @@ def exercise():
         services.set_locked(True)
         services.prepare_for_sleep(True)
         until(lambda: services.sleeps == 1, "sleep delivered")
+        shortcut = ["octovault-session", "--shortcut", VAULT]
+        subprocess.run(shortcut, check=True, timeout=5)
         queries_before_wake = services.session_queries
         services.prepare_for_sleep(False)
         until(lambda: services.session_queries > queries_before_wake, "session state checked on wake")
@@ -217,7 +223,15 @@ def exercise():
         until(lambda: services.sleeps == 2, "second sleep delivered")
         services.prepare_for_sleep(False)
         enter_password(3)
-        assert services.resumes == 2
+        assert services.resumes == 2 and services.shortcuts == 0
+        # The previous window must finish exiting before a fresh activation.
+        deadline = time.monotonic() + 0.5
+        until(lambda: time.monotonic() >= deadline, "previous helper exit")
+        subprocess.run(shortcut, check=True, timeout=5)
+        until(lambda: services.sent_details == 4 and visible_windows(), "shortcut prompt")
+        subprocess.run(shortcut, check=True, timeout=5)
+        enter_password(4)
+        assert services.shortcuts == 1
         print("ok - desktop-ready login and both locked-screen and no-lock-screen resumes deliver the installed standalone GTK password prompt")
     finally:
         # The process group belongs exclusively to this fixture, including any

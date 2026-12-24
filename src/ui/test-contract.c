@@ -723,6 +723,16 @@ static void test_close_application_names(void)
     }
 }
 
+static GtkCheckButton *flag_button(Field *field, const char *name)
+{
+  GtkWidget *button = gtk_widget_get_first_child(field->widget);
+  for (guint i = 0; i < field->values->len; i++) {
+    if (!strcmp(g_ptr_array_index(field->values, i), name)) return GTK_CHECK_BUTTON(button);
+    button = gtk_widget_get_next_sibling(button);
+  }
+  return NULL;
+}
+
 static void test_native_vault_lock_settings(void)
 {
     if (!g_getenv("OCTOVAULT_NATIVE_AUTH_TEST")) { g_test_skip("Native GTK test requires a display."); return; }
@@ -733,7 +743,7 @@ static void test_native_vault_lock_settings(void)
     g_autoptr(JsonNode) grant = parse_json("{\"authorized\":true,\"scope\":\"system\",\"capabilities\":[\"vault.create\",\"vault.import\",\"vault.update\",\"vault.close\"]}", NULL);
     access_apply(&app, json_node_get_object(grant));
     g_autoptr(JsonNode) saved = parse_json("{\"id\":\"saved\",\"name\":\"Work\",\"auth\":\"key\",\"key_file\":\"/tmp/vault.key\","
-        "\"close_on\":[\"sleep\"],\"prompt_after_resume\":true,\"prompt_after_unlock\":true,\"close_apps\":[\"browsers\"]}", NULL);
+        "\"close_on\":[\"sleep\"],\"open_on\":\"resume\",\"close_apps\":[\"browsers\"]}", NULL);
     const char *operations[] = {"vault.create", "vault.import", "vault.update"};
     for (guint i = 0; i < G_N_ELEMENTS(operations); i++) {
         gboolean editing = !strcmp(operations[i], "vault.update");
@@ -752,10 +762,35 @@ static void test_native_vault_lock_settings(void)
         }
 
         Field *apps = find_field(form, "close_apps"), *events = find_field(form, "close_on");
-        Field *wake = find_field(form, "prompt_after_resume"), *unlock = find_field(form, "prompt_after_unlock");
+        Field *open = find_field(form, "open_on"), *key = find_field(form, "token_id");
+        Field *shortcut = find_field(form, "shortcut");
+        g_assert_null(find_field(form, "prompt_after_resume"));
+        g_assert_null(find_field(form, "prompt_after_unlock"));
         gtk_check_button_set_active(form->advanced, TRUE);
-        g_assert_cmpint(gtk_widget_get_visible(wake->row), ==, editing);
-        g_assert_false(gtk_widget_get_visible(unlock->row));
+        g_assert_cmpuint(open->values->len, ==, 7);
+        g_assert_cmpstr(selected_value(form, "open_on"), ==, editing ? "resume" : "login");
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(open->widget), 3);
+        g_assert_true(gtk_widget_get_visible(key->row));
+        g_assert_false(gtk_widget_get_visible(shortcut->row));
+        gboolean accepted;
+        g_autoptr(JsonObject) missing = form_parameters(form, &accepted);
+        g_assert_false(accepted);
+        g_autoptr(JsonNode) devices = parse_json("[{\"id\":\"pgp-D2760001240103040006112233440000\","
+            "\"label\":\"OpenPGP card\",\"fingerprint\":\"1111111111111111111111111111111111111111\"}]",NULL);
+        populate_keys(form, json_node_get_array(devices));
+        g_assert_cmpstr(selected_value(form, "token_id"), ==, "");
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(key->widget), 1);
+        g_autoptr(JsonArray) absent = json_array_new();
+        populate_keys(form, absent);
+        g_autoptr(JsonObject) token = form_parameters(form, &accepted);
+        g_assert_true(accepted);
+        g_assert_cmpstr(str(token, "token_id"), ==, "pgp-D2760001240103040006112233440000");
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(open->widget), 6);
+        g_assert_true(gtk_widget_get_visible(shortcut->row));
+        g_assert_false(gtk_widget_get_visible(key->row));
+        g_autoptr(JsonObject) empty_shortcut = form_parameters(form, &accepted);
+        g_assert_false(accepted);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(open->widget), 4);
         const char *browsers[] = {"firefox", "chrome", "chromium"};
         g_assert_cmpuint(apps->values->len, ==, 4);
         for (guint j = 0; j < G_N_ELEMENTS(browsers); j++)
@@ -764,21 +799,20 @@ static void test_native_vault_lock_settings(void)
 
         gtk_check_button_set_active(flag_button(events, "screen-lock"), TRUE);
         gtk_check_button_set_active(flag_button(events, "sleep"), TRUE);
-        g_assert_true(gtk_widget_get_visible(wake->row));
-        g_assert_true(gtk_widget_get_visible(unlock->row));
-        gtk_check_button_set_active(GTK_CHECK_BUTTON(wake->widget), TRUE);
-        gtk_check_button_set_active(GTK_CHECK_BUTTON(unlock->widget), TRUE);
+        g_assert_cmpstr(selected_value(form, "open_on"), ==, "screen-unlock");
         gtk_check_button_set_active(flag_button(apps, "firefox"), TRUE);
         gtk_check_button_set_active(flag_button(apps, "chrome"), FALSE);
         gtk_check_button_set_active(flag_button(apps, "chromium"), FALSE);
         gtk_check_button_set_active(flag_button(apps, "ptyxis"), TRUE);
         gtk_check_button_set_active(flag_button(events, "sleep"), FALSE);
-        g_assert_false(gtk_widget_get_visible(wake->row));
+        g_assert_false(gtk_widget_get_visible(shortcut->row));
         gboolean valid;
         g_autoptr(JsonObject) params = form_parameters(form, &valid);
         g_assert_true(valid);
-        g_assert_false(json_object_get_boolean_member(params, "prompt_after_resume"));
-        g_assert_true(json_object_get_boolean_member(params, "prompt_after_unlock"));
+        g_assert_cmpstr(str(params, "open_on"), ==, "screen-unlock");
+        g_assert_false(json_object_has_member(params, "prompt_after_resume"));
+        g_assert_false(json_object_has_member(params, "prompt_after_unlock"));
+        g_assert_false(json_object_has_member(params, "token_id"));
         JsonNode *selected = json_object_get_member(params, "close_apps");
         g_assert_cmpuint(json_array_get_length(json_node_get_array(selected)), ==, 2);
         g_assert_true(string_array_has(selected, "firefox"));
@@ -788,8 +822,10 @@ static void test_native_vault_lock_settings(void)
         gtk_check_button_set_active(form->advanced, FALSE);
         g_autoptr(JsonObject) basic = form_parameters(form, &valid);
         g_assert_true(valid);
-        g_assert_false(json_object_get_boolean_member(basic, "prompt_after_resume"));
-        g_assert_true(json_object_get_boolean_member(basic, "prompt_after_unlock"));
+        g_assert_cmpstr(str(basic, "open_on"), ==, "screen-unlock");
+        g_assert_false(json_object_has_member(basic, "prompt_after_resume"));
+        g_assert_false(json_object_has_member(basic, "prompt_after_unlock"));
+        g_assert_false(json_object_has_member(basic, "token_id"));
         g_assert_true(json_node_equal(selected, json_object_get_member(basic, "close_apps")));
         g_assert_true(string_array_has(json_object_get_member(basic, "close_on"), "screen-lock"));
         g_assert_false(string_array_has(json_object_get_member(basic, "close_on"), "sleep"));
@@ -799,7 +835,8 @@ static void test_native_vault_lock_settings(void)
         g_autoptr(JsonObject) folded = form_parameters(form, &valid);
         g_assert_true(valid);
         g_assert_true(string_array_has(json_object_get_member(folded, "close_on"), "sleep"));
-        g_assert_true(json_object_get_boolean_member(folded, "prompt_after_resume"));
+        g_assert_true(string_array_has(json_object_get_member(folded, "close_on"), "screen-lock"));
+        g_assert_cmpstr(str(folded, "open_on"), ==, "screen-unlock");
         gtk_window_destroy(form->window);
     }
     /* A saved terminal alias plus just Chrome must leave Firefox and Chromium alone. */
@@ -1585,6 +1622,7 @@ static void test_dashboard_overview(void)
 }
 
 #include "test-application-security.c"
+#include "test-shortcut.c"
 
 int main(int argc, char **argv)
 {
@@ -1596,6 +1634,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ui/unknown-vault-keeps-registration",test_unknown_vault_status_keeps_registration);
     g_test_add_func("/ui/fido-shared-key-contract",test_fido_and_shared_key_contract);
     g_test_add_func("/ui/native-vault-lock-settings",test_native_vault_lock_settings);
+    g_test_add_func("/ui/native-vault-shortcut",test_native_vault_shortcut);
     g_test_add_func("/ui/native-fido-method-selection",test_native_fido_method_selection);
     g_test_add_func("/ui/native-vault-credential-removal",test_native_vault_credential_removal);
     g_test_add_func("/ui/native-personal-backup-recovery",test_native_personal_backup_recovery);

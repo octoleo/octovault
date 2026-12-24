@@ -214,10 +214,10 @@ static void access_options(void)
 
 static void application_security_options(void)
 {
-    const gchar *modes[] = { "admin", "pin", "key", "pin-only", "key-only", "pin-key", "none" };
+    const gchar *modes[] = { "admin", "pin", "key", "admin-pin-key", "pin-only", "key-only", "pin-key", "none" };
     for (guint i = 0; i < G_N_ELEMENTS(modes); i++) {
         gchar *args[] = { "access", "configure", "--mode", (gchar *)modes[i], "--actions",
-            "{\"recovery\":\"pin-key\",\"restore\":\"inherit\",\"delete\":\"none\"}" };
+            "{\"recovery\":\"pin-key\",\"restore\":\"inherit\",\"delete\":\"none\",\"export\":\"admin-pin-key\"}" };
         g_autoptr(GError) error = NULL;
         g_autofree gchar *encoded = make_request(G_N_ELEMENTS(args), args, &error);
         g_assert_no_error(error);
@@ -232,6 +232,7 @@ static void application_security_options(void)
         g_assert_cmpstr(string_field(actions, "recovery"), ==, "pin-key");
         g_assert_cmpstr(string_field(actions, "restore"), ==, "inherit");
         g_assert_cmpstr(string_field(actions, "delete"), ==, "none");
+        g_assert_cmpstr(string_field(actions, "export"), ==, "admin-pin-key");
     }
     gchar *recover[] = { "access", "configure", "--mode", "admin", "--use-recovery-code" };
     g_autoptr(GError) error = NULL;

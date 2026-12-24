@@ -24,12 +24,12 @@ typedef struct {
 } SecurityForm;
 
 static const char *const security_modes[] = {
-  "admin", "pin", "key", "pin-only", "key-only", "pin-key", "none"
+  "admin", "pin", "key", "admin-pin-key", "pin-only", "key-only", "pin-key", "none"
 };
 static const char *const security_titles[] = {
   "Administrator password", "Administrator password + OctoVault PIN",
-  "Administrator password + security key", "OctoVault PIN", "Security key",
-  "OctoVault PIN + security key", "No application prompt", NULL
+  "Administrator password + security key", "Administrator password + OctoVault PIN + security key",
+  "OctoVault PIN", "Security key", "OctoVault PIN + security key", "No application prompt", NULL
 };
 G_STATIC_ASSERT(G_N_ELEMENTS(security_titles) == G_N_ELEMENTS(security_modes) + 1);
 

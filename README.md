@@ -29,14 +29,14 @@ Download the `.deb` and checksum manifest matching **your Ubuntu release and CPU
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu24.04
-sudo apt install ./octovault_1.5.6_ubuntu24.04_amd64.deb
+sudo apt install ./octovault_1.6.0_ubuntu24.04_amd64.deb
 ```
 
 **Ubuntu 26.04:**
 
 ```bash
 sha256sum --check SHA256SUMS-ubuntu26.04
-sudo apt install ./octovault_1.5.6_ubuntu26.04_amd64.deb
+sudo apt install ./octovault_1.6.0_ubuntu26.04_amd64.deb
 ```
 
 APT installs the required encryption, backup, desktop, and system-integration dependencies. The checksum detects damaged or changed downloads; it is not an independent publisher signature. A downloaded Debian package does not enroll the computer into an automatic update repository.
@@ -51,7 +51,7 @@ New accounts start with the administrator prompt. Upgrading keeps your existing 
 
 Dashboard vault cards start collapsed. Select a vault's heading to see its mounted paths and other details. Actions and warnings stay visible while collapsed, and each vault remembers its expanded state through dashboard refreshes until the application locks.
 
-Open **Settings → Application security…** to choose how this account opens OctoVault. Use the administrator password alone, with an OctoVault PIN or with a FIDO2 security key. You can also use a PIN alone, a security key alone, a PIN and key together, or no application prompt. The last four choices give you personal access when granted, otherwise a view-only dashboard. System management still requires administrator authorization.
+In **Settings → Application security… → Open OctoVault with**, choose any combination of administrator password, OctoVault PIN and FIDO2 security key, or no application prompt. To require all three, select **Administrator password + OctoVault PIN + security key**. Approve the system prompt, then enter your OctoVault PIN and the security key's own PIN and touch the key when it flashes. Methods without administrator approval give you personal access when granted, otherwise a view-only dashboard.
 
 Under **Authenticate again**, choose **Same as opening OctoVault**, a different method or **No extra prompt** for each action. The default repeats your opening method for backup recovery, credential edits, restores and snapshot copies, deletion and pruning, vault key export or replacement, passphrase changes, security key management and security settings. For example, you can open the dashboard with your PIN and require both PIN and security key to reveal recovery information. With no prompt, anyone at your unlocked desktop can perform those actions within your existing permissions. Scheduling and vault unlock requirements stay independent.
 
@@ -112,13 +112,24 @@ You can switch either way by entering the current vault passphrase and device PI
 
 To share a key when creating another vault, select **Use the key from another vault** and choose the existing vault. Both containers then use that encrypted key and its passphrase. The unlock dialog can **Also unlock other vaults using this key** and lists the matching vaults. This choice applies only to the current sequence; the passphrase stays in memory while those unlocks run and is cleared afterward. For vaults with different keys but the same passphrase, explicitly select **Use this passphrase for the remaining vaults** in the current sequence. A failed unlock returns to that vault's own prompt.
 
-OctoVault chooses the folder where the unlocked contents appear automatically. This is the vault's mount location; it is separate from the folder holding the encrypted container and does not need to be configured in the creation form. An existing vault can be registered without converting its format. Automatic unlock and lock policies are available in the creation form's **Advanced options** and later in vault settings.
+OctoVault chooses the folder where the unlocked contents appear automatically. This is the vault's mount location; it is separate from the folder holding the encrypted container and does not need to be configured in the creation form. An existing vault can be registered without converting its format. Unlock prompts and automatic lock policies are available in the creation form's **Advanced options** and later in vault settings.
 
 Keep a separate recovery copy of the generated key or carrier using **Export key**, together with the passphrase in your password manager. Automatic key management means you do not have to locate the key for everyday unlocking; the passphrase alone cannot recover a vault if its only key copy is lost. Software OpenPGP keys and hardware tokens need their own recovery arrangements.
 
-**Offer to unlock → After desktop login** opens a separate dialog when your desktop is active and unlocked. On GNOME, OctoVault waits for the session manager to report that startup has finished. Enter the vault passphrase, use the configured security key or choose the available recovery method. A system-managed vault may also ask for operating-system approval for this mount. The dashboard keeps its own authentication. When multiple vaults qualify, their dialogs appear one at a time. Cancel dismisses the current vault for that event. A temporary service or display interruption keeps the offer pending.
+### Choose when a vault asks to unlock
 
-In **Vault settings… → Advanced options → Lock automatically**, select the events that should close this vault. Selecting **Suspend or hibernate** makes the wake-up offer available. Selecting **Screen locks** makes the screen-unlock offer available. Leave either offer unchecked to reopen the vault manually. OctoVault remembers which vaults it closed. A vault you closed yourself before sleep stays closed on wake. If Ubuntu requires a screen login after sleep, the prompt waits until you unlock the desktop. A wake into an already unlocked desktop can show the prompt immediately.
+Under **Vault settings… → Advanced options → Offer to unlock**, choose one option per vault. You can still unlock it manually at any time.
+
+- **Keyboard shortcut** skips the login prompt for this vault. Choose **Record shortcut…**, press a unique combination such as Ctrl+Alt+V and save. Press it on your unlocked GNOME desktop to open the vault dialog even with the dashboard closed. Cancel dismisses it until you press the shortcut again. The binding is visible in GNOME's custom shortcuts.
+- **Security key** prompts when OctoVault detects the device you select. Connect an OpenPGP card or a USB FIDO key with a stable serial number and choose it from the list. You can use this with a passphrase-only vault. The device triggers the prompt only. The vault keeps its existing unlock method.
+- **Selected drive** prompts when the chosen filesystem mounts. **After desktop login** waits for the desktop to be ready. **Only when I choose** leaves prompting off.
+- **Screen unlock** and **wake from sleep** apply only when OctoVault closed this vault for the matching event. Enable **Screen locks** or **Suspend or hibernate** under **Lock automatically** as appropriate. A vault you locked yourself stays closed. Prompts wait for an active, unlocked desktop.
+
+Each dialog asks for the vault's usual credentials and any required system approval for the mount. The dashboard keeps its own sign-in requirements. Multiple prompts appear one at a time.
+
+**Upgrading from 1.5** keeps a saved login or drive choice. A generic key prompt switches to manual until you choose a specific device. If the previous choice was manual, a saved wake or screen-unlock offer becomes the trigger, with wake taking priority when both were enabled.
+
+### Locking a vault and protecting folders
 
 Under **Applications to close before locking this vault**, select **Firefox**, **Google Chrome**, **Chromium**, or **Ptyxis** individually. For example, if the vault holds only your Firefox profile, select Firefox alone. The same choices are available in **Advanced options** when creating or importing a vault. All four start unchecked for new vaults and vaults upgraded from 1.5.0. Save your work first. Selecting an application can close all its windows in the vault owner's account, including windows working outside the vault.
 
@@ -188,6 +199,8 @@ octovault repository list
 octovault backup list
 octovault --json vault list
 ```
+
+Use `octovault access configure --mode admin-pin-key` to require all three sign-in credentials. For vault prompts, `--open-on` selects one trigger. For example, use `--open-on shortcut --shortcut '<Control><Alt>v'` in your GNOME session. For `--open-on token`, run `/usr/libexec/octovault/key-devices` as your regular user and pass the chosen device's `id` with `--token-id`. See `man octovault` for the other choices.
 
 For a new passphrase-protected vault, the CLI can also generate and manage the key:
 

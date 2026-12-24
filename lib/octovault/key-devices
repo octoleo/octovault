@@ -1,0 +1,50 @@
+#!/bin/bash -p
+# SPDX-License-Identifier: Apache-2.0
+# Unprivileged presence hints only. No PIN, touch, or credential operation.
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+
+openpgp_cards() {
+    local status line aid='' fingerprint
+    status=$(timeout --kill-after=1 4 gpg --no-options --batch --no-tty --pinentry-mode error \
+        --with-colons --card-status all </dev/null 2>/dev/null) || return 0
+    while IFS= read -r line; do
+        if [[ $line == Reader:* || $line == AID:* ]]; then
+            aid=
+            # Reader names can contain colons. The full AID includes the issuer
+            # and card serial, while the encryption subkey may be shared.
+            if [[ $line =~ ^(Reader:.*:)?AID:([[:xdigit:]]{32}):(openpgp-card:)?$ ]]; then
+                aid=${BASH_REMATCH[2]^^}
+                [[ $aid == D27600012401* && ${aid:20:8} != 00000000 && ${aid:20:8} != FFFFFFFF ]] || aid=
+            fi
+        elif [[ -n $aid && $line == fpr:* ]]; then
+            IFS=: read -r _ _ fingerprint _ <<< "$line"
+            [[ $fingerprint =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ && -n ${fingerprint//0/} ]] || fingerprint=
+            printf 'pgp-%s\tOpenPGP card …%s\t%s\n' "$aid" "${aid:24:4}" "${fingerprint^^}"
+            aid=
+        fi
+    done <<< "$status"
+}
+
+usb_fido_keys() {
+    local node properties usb vendor serial digest
+    for node in /sys/class/hidraw/hidraw*; do
+        [[ -d $node ]] || continue
+        properties=$(udevadm info --query=property --path="$node" 2>/dev/null) || continue
+        [[ $'\n'$properties$'\n' == *$'\nID_FIDO_TOKEN=1\n'* ]] || continue
+        # Only the USB device directly above the HID interface is relevant.
+        # Never fall back to a hub serial, path, model, or transient hidraw ID.
+        usb=$(realpath -e "$node/device/../.." 2>/dev/null) || continue
+        IFS= read -r vendor 2>/dev/null < "$usb/idVendor" || continue
+        IFS= read -r serial 2>/dev/null < "$usb/serial" || continue
+        [[ $vendor =~ ^[[:xdigit:]]{4}$ && $serial =~ ^[[:alnum:].:_-]{4,126}$ ]] || continue
+        [[ ! $serial =~ ^(0+|[fF]+)$ ]] || continue
+        digest=$(printf '%s:%s' "${vendor,,}" "$serial" | sha256sum)
+        printf 'usb-%s\tUSB FIDO key …%s\t\n' "${digest%% *}" "${serial: -4}"
+    done
+}
+
+# Suppress ambiguous identities, even if two connected keys claim the same serial.
+{ openpgp_cards; usb_fido_keys; } | jq -Rsc '
+    split("\n") | map(select(length > 0) | split("\t") | {id:.[0], label:.[1], fingerprint:.[2]})
+    | group_by(.id) | map(select(length == 1) | first)'

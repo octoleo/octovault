@@ -74,7 +74,7 @@ static void test_application_security(void)
     g_assert_nonnull(settings);
     SecuritySettings *dashboard = g_object_get_data(G_OBJECT(settings), "security-settings");
     GtkDropDown *choices = dashboard->login;
-    g_assert_cmpuint(g_list_model_get_n_items(gtk_drop_down_get_model(choices)), ==, 7);
+    g_assert_cmpuint(g_list_model_get_n_items(gtk_drop_down_get_model(choices)), ==, 8);
     g_assert_cmpstr(security_modes[gtk_drop_down_get_selected(choices)], ==, "key");
     g_assert_true(gtk_widget_get_visible(dashboard->warning));
     g_assert_true(gtk_widget_get_visible(GTK_WIDGET(dashboard->replace)));
@@ -83,6 +83,8 @@ static void test_application_security(void)
         AdwComboRow *rule = dashboard->rules[i];
         if (!strcmp(ov_action_ids[i], "restore"))
             adw_combo_row_set_selected(rule, security_mode_index("key-only") + 1);
+        if (!strcmp(ov_action_ids[i], "delete"))
+            adw_combo_row_set_selected(rule, security_mode_index("admin-pin-key") + 1);
         /* Inherited choices must be visible even before the first selection. */
         GtkStringObject *choice = GTK_STRING_OBJECT(adw_combo_row_get_selected_item(rule));
         g_assert_cmpstr(adw_action_row_get_subtitle(ADW_ACTION_ROW(rule)), ==, gtk_string_object_get_string(choice));
@@ -94,7 +96,11 @@ static void test_application_security(void)
     g_assert_cmpstr(str(saved, "recovery"), ==, "pin-key");
     g_assert_cmpstr(str(saved, "export"), ==, "none");
     g_assert_cmpstr(str(saved, "restore"), ==, "key-only");
+    g_assert_cmpstr(str(saved, "delete"), ==, "admin-pin-key");
     g_assert_cmpstr(str(saved, "passphrase"), ==, "inherit");
+    gtk_drop_down_set_selected(choices, security_mode_index("admin-pin-key"));
+    g_autoptr(JsonObject) combined = security_settings_parameters(dashboard);
+    g_assert_cmpstr(str(combined, "mode"), ==, "admin-pin-key");
     gtk_window_destroy(settings);
     g_object_unref(settings);
 
@@ -130,7 +136,7 @@ static void test_application_security(void)
     /* A one-time prompt is bound to the requested action. An empty second
      * factor must not submit a PIN-only proof or re-open the dashboard. */
     Operation action = {.app = &app, .security_action = "recovery", .title = "Recovery information"};
-    json_object_set_string_member(challenge, "factor_required", "pin-key");
+    json_object_set_string_member(challenge, "factor_required", "admin-pin-key");
     json_object_set_int_member(challenge, "expires_monotonic_usec", g_get_monotonic_time() + G_TIME_SPAN_MINUTE);
     json_object_set_string_member(challenge, "action", "delete");
     g_assert_false(security_action_open(&action, challenge));
@@ -168,6 +174,17 @@ static void test_application_security(void)
     json_object_remove_member(challenge, "can_recover");
 
     json_object_set_boolean_member(app.access_state, "authorized", FALSE);
+    json_object_set_string_member(challenge, "factor_required", "admin-pin-key");
+    security_prompt_open(&app, challenge);
+    window = security_test_window(app.window);
+    g_assert_nonnull(window);
+    form = g_object_get_data(G_OBJECT(window), "security-form");
+    g_assert_cmpint(form->step, ==, SECURITY_LOGIN);
+    g_assert_true(GTK_IS_PASSWORD_ENTRY(form->secret));
+    g_assert_true(GTK_IS_PASSWORD_ENTRY(form->key_pin));
+    gtk_window_destroy(window);
+    g_object_unref(window);
+
     json_object_set_string_member(challenge, "factor_required", "key");
     security_prompt_open(&app, challenge);
     window = security_test_window(app.window);

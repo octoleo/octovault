@@ -44,7 +44,11 @@ ov_as_user() {
             [[ $SCENARIO != missing_card ]] || return 2
             [[ $SCENARIO != wrong_card ]] || fingerprint=$OTHER
             [[ $SCENARIO != empty_card ]] || fingerprint=0000000000000000000000000000000000000000
-            printf 'AID:%s:\n' "$SERIAL"
+            if [[ $SCENARIO == bare_aid ]]; then
+                printf 'AID:%s:\n' "$SERIAL"
+            else
+                printf 'Reader:USB:Test reader:AID:%s:openpgp-card:\n' "$SERIAL"
+            fi
             printf 'fpr:%s:%s:%s:\n' "$PRIMARY" "$fingerprint" "$OTHER"
             ;;
         --list-secret-keys)
@@ -115,7 +119,7 @@ jq -e --arg recipient "$ENCRYPTION!" '.ok and .data.verified and .data.recipient
 printf 'ok - software and exact security-key recipient challenge verification\n'
 
 # Primary recipients are narrowed to the verified card encryption subkey.
-ov_vault_auth_preflight "$PRIMARY" true
+SCENARIO=bare_aid ov_vault_auth_preflight "$PRIMARY" true
 [[ $OV_VAULT_AUTH_RECIPIENT == "$ENCRYPTION!" ]]
 
 # Reuse authenticates the ciphertext without requiring the recipient again.

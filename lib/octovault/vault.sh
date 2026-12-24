@@ -398,7 +398,12 @@ ov_vault_require_token() {
         ov_fail token_missing "No usable OpenPGP security key was found. Connect a key with its OpenPGP application enabled, then try again."
     fi
     fingerprint=$(awk -F: '$1=="fpr" {print toupper($3);exit}' <<< "$card")
-    serial=$(awk -F: '$1=="AID" {print toupper($2);exit}' <<< "$card")
+    # GnuPG can prefix the AID with a reader name containing colons.
+    serial=$(awk -F: '
+      $1=="AID" {print toupper($2);exit}
+      $1=="Reader" && NF>=6 && $(NF-3)=="AID" && $(NF-1)=="openpgp-card" {
+          print toupper($(NF-2));exit
+      }' <<< "$card")
     [[ $fingerprint =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ && -n ${fingerprint//0/} ]] ||
         ov_fail token_unconfigured "The connected security key has no OpenPGP encryption key. Set up or restore that key with your OpenPGP key manager first."
     [[ $serial =~ ^[[:xdigit:]]{16,64}$ ]] || ov_fail token_unconfigured "The connected OpenPGP security key could not be identified. Check its setup in your OpenPGP key manager."
@@ -677,8 +682,9 @@ ov_vault_status() {
     active=$(ov_vault_swap_active) || active=null
     # The hardware wrapper is private even after dashboard authorization.
     # Show which method is active without revealing the protected copy.
-    record=$(jq --argjson active "$active" '
-        .swap_active=$active | if (.fido2|type)=="object" then
+    record=$(jq -L "${BASH_SOURCE[0]%/*}" --argjson active "$active" '
+        include "vault-prompt";
+        saved_prompt | .swap_active=$active | if (.fido2|type)=="object" then
             .fido2_credential=.fido2.credential | .fido2_generation=(.fido2_generation // .fido2.credential) |
             .fido2_version=.fido2.version
         else del(.fido2_credential,.fido2_generation,.fido2_version) end | del(.fido2)' <<< "$record")
@@ -889,8 +895,8 @@ ov_vault_validate_record() {
       (.file|type=="string") and (.key_file|type=="string") and
       (.auth|IN("key","gpg","image","text")) and
       (.swap_policy == null or (.swap_policy|IN("ask","ignore","disable","secure"))) and
-      (.open_on|IN("manual","login","drive","token")) and
-      ((.prompt_after_unlock//false)|type=="boolean") and ((.prompt_after_resume//false)|type=="boolean") and
+      (.open_on|IN("manual","login","drive","token","shortcut","screen-unlock","resume")) and
+      (has("prompt_after_unlock") or has("prompt_after_resume") | not) and
       (.close_on|type=="array" and all(.[];IN("screen-lock","logout","sleep","shutdown"))) and
       (.force_close|type=="boolean") and ((.trust_native_hooks//false)|type=="boolean") and
       ((.require_token//false)|type=="boolean") and
@@ -902,6 +908,19 @@ ov_vault_validate_record() {
         ov_fail invalid_auth "Security-key authentication requires OpenPGP protection."
     [[ $(ov_vault_field "$record" open_on) != drive || -n $(ov_vault_field "$record" drive_uuid) ]] ||
         ov_fail invalid_event "Select a drive UUID before enabling drive-triggered unlocking."
+    jq -e '.open_on != "token" or (.token_id | type=="string" and test("^(pgp-[0-9A-F]{32}|usb-[0-9a-f]{64})\\z"))' <<< "$record" >/dev/null ||
+        ov_fail invalid_event 'Select a security key before enabling security-key prompts.'
+    if [[ $(ov_vault_field "$record" open_on) == shortcut ]]; then
+        local shortcut id
+        shortcut=$(jq -er '.shortcut | select(type=="string" and length<=128 and
+            test("^(<(Control|Primary|Ctrl|Shift|Alt|Super|Meta|Hyper)>)+[a-zA-Z0-9_]+\\z") and
+            test("<(Control|Primary|Ctrl|Alt|Super|Meta|Hyper)>"))' <<< "$record") ||
+            ov_fail invalid_event 'Choose a keyboard shortcut with a modifier such as Ctrl, Alt or Super.'
+        id=$(ov_vault_field "$record" id)
+        ov_list vaults | jq -e --arg id "$id" --arg key "$shortcut" \
+            'all(.[]; .id == $id or .open_on != "shortcut" or .shortcut != $key)' >/dev/null ||
+            ov_fail shortcut_conflict 'Choose a different shortcut. Another vault already uses this combination.'
+    fi
     local hook
     while IFS= read -r hook; do
         [[ -z $hook ]] || ov_vault_user_path "$hook" >/dev/null
@@ -1344,14 +1363,16 @@ ov_vault_new_record() {
     [[ $mountpoint != *' '* && $mountpoint != *';'* && $mountpoint != *'['* && $mountpoint != *']'* ]] ||
         ov_fail invalid_mount "Choose a mountpoint without spaces, semicolons or brackets; mapped user locations may contain spaces."
     [[ $file != "$key" && $file != "$mountpoint" && $key != "$mountpoint" ]] || ov_fail invalid_path "Container, key and mountpoint must be separate paths."
-    OV_RECORD=$(jq --arg id "$id" --arg name "$name" --arg file "$file" --arg key "$key" --arg mount "$mountpoint" \
+    OV_RECORD=$(jq -L "${BASH_SOURCE[0]%/*}" --arg id "$id" --arg name "$name" --arg file "$file" --arg key "$key" --arg mount "$mountpoint" \
         --arg auth "$auth" --arg time "$(ov_now)" --arg scope "${OV_EXECUTION_SCOPE:-system}" --argjson trust_default "${3:-false}" \
-        '. as $p | {schema_version:1,id:$id,name:$name,file:$file,key_file:$key,mountpoint:$mount,auth:$auth,execution_scope:$scope,
+        'include "vault-prompt";
+        . as $p | {schema_version:1,id:$id,name:$name,file:$file,key_file:$key,mountpoint:$mount,auth:$auth,execution_scope:$scope,
         recipient:($p.recipient//""),require_token:($p.require_token//false),cipher_file:(if ($p.cipher_file//"")=="" then "/usr/share/octovault/cloak-ciphers/words" else $p.cipher_file end),size_gb:($p.size_gb//null),
         swap_policy:($p|if has("swap_policy") then .swap_policy else "ask" end),
-        open_on:($p.open_on//"login"),prompt_after_unlock:($p.prompt_after_unlock//false),prompt_after_resume:($p.prompt_after_resume//false),drive_uuid:($p.drive_uuid//""),close_on:($p.close_on//["shutdown"]),
+        open_on:($p.open_on//"login"),drive_uuid:($p.drive_uuid//""),token_id:$p.token_id,shortcut:$p.shortcut,
+        close_on:($p.close_on//["shutdown"]),
         close_apps:(if ($p|has("close_apps")) then $p.close_apps else [] end),
-        force_close:($p.force_close//false),trust_native_hooks:(if ($p|has("trust_native_hooks")) then $p.trust_native_hooks else $trust_default end),hooks:($p.hooks//{}),created_at:$time,updated_at:$time}' <<< "$OV_PARAMS")
+        force_close:($p.force_close//false),trust_native_hooks:(if ($p|has("trust_native_hooks")) then $p.trust_native_hooks else $trust_default end),hooks:($p.hooks//{}),created_at:$time,updated_at:$time} | selected_prompt' <<< "$OV_PARAMS")
     ov_vault_validate_record "$OV_RECORD"
     ov_as_user install -d -m 0700 -- "$mountpoint" || ov_fail permission_denied "Could not create the vault mountpoint."
     mountpoint=$(ov_vault_user_path "$mountpoint")
@@ -1511,7 +1532,8 @@ ov_vault_import() {
 
 ov_vault_update() {
     local id record scripts generation enrolled=false credential_change=false
-    id=$(ov_require id); ov_load vaults "$id"; record=$OV_RECORD
+    id=$(ov_require id); ov_load vaults "$id"
+    record=$(jq -L "${BASH_SOURCE[0]%/*}" 'include "vault-prompt"; saved_prompt' <<< "$OV_RECORD")
     if jq -e '.fido2 != null' <<< "$record" >/dev/null; then enrolled=true; fi
     if jq -e 'has("fido2") and .fido2 != null' <<< "$OV_PARAMS" >/dev/null; then
         ov_vault_fido_enroll "$record"
@@ -1535,9 +1557,10 @@ ov_vault_update() {
     fi
     jq -e 'has("file") or has("mountpoint")' <<< "$OV_PARAMS" >/dev/null &&
         ov_fail immutable "Container and mountpoint paths cannot be changed on a registered vault."
-    record=$(printf '%s\n%s\n' "$OV_PARAMS" "$record" | jq -s --arg time "$(ov_now)" '
-        .[0] as $p | .[1] as $record | $record + ($p | with_entries(select(.key|IN("name","key_file","auth","recipient","require_token","cipher_file","swap_policy","open_on","prompt_after_unlock","prompt_after_resume","drive_uuid","close_on","close_apps","force_close","trust_native_hooks")))) |
-        .hooks=(($record.hooks // {}) + ($p.hooks // {})) | .updated_at=$time')
+    record=$(printf '%s\n%s\n' "$OV_PARAMS" "$record" | jq -L "${BASH_SOURCE[0]%/*}" -s --arg time "$(ov_now)" '
+        include "vault-prompt";
+        .[0] as $p | .[1] as $record | $record + ($p | with_entries(select(.key|IN("name","key_file","auth","recipient","require_token","cipher_file","swap_policy","open_on","token_id","shortcut","drive_uuid","close_on","close_apps","force_close","trust_native_hooks")))) |
+        selected_prompt | .hooks=(($record.hooks // {}) + ($p.hooks // {})) | .updated_at=$time')
     if [[ $(ov_vault_field "$record" key_file) != "$(ov_vault_field "$OV_RECORD" key_file)" ||
           $(ov_vault_field "$record" auth) != "$(ov_vault_field "$OV_RECORD" auth)" ||
           $(ov_vault_field "$record" cipher_file) != "$(ov_vault_field "$OV_RECORD" cipher_file)" ]]; then
@@ -2141,6 +2164,12 @@ ov_migration_recover() {
 
 ov_vault_dispatch() {
     local id record items result size
+    case $OV_OP in
+        vault.create|vault.import|vault.update)
+            if jq -e 'has("prompt_after_unlock") or has("prompt_after_resume")' <<< "$OV_PARAMS" >/dev/null; then
+                ov_fail invalid_event 'Choose one unlock prompt using open_on.'
+            fi ;;
+    esac
     if [[ $OV_OP == vault.close ]]; then
         ov_validate_close_request
     fi
