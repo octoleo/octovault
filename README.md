@@ -10,6 +10,12 @@ OctoVault provides two independent tracks. Vaults protect local working folders;
 
 When `octovault` appears in the [OctoLeo installation guide](https://get.vastdevelopmentmethod.com/assets/install.html?owner=octoleo), select Ubuntu 24.04 (`noble`) or 26.04 (`resolute`), component `main`, architecture `amd64`. Compare the registry key’s full primary fingerprint with the [fingerprint in this repository](.github/vdm-apt-fingerprint) before enrolling. OctoVault and OctoShield share this source, so a computer enrolled for either application needs only one subscription.
 
+Keep a single OctoLeo entry in `/etc/apt/sources.list.d/`. To avoid requests
+for the `i386` index, check its format and keep the suite and keyring unchanged.
+
+- In a `.sources` file, add `Architectures: amd64` above `Signed-By:` if missing.
+- In `gitea.list`, put `arch=amd64` before `signed-by=` inside the brackets on the OctoLeo line.
+
 After enrolling, these commands show the selected feed, install OctoVault, and upgrade it on subsequent releases:
 
 ```bash
